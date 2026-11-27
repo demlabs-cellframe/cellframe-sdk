@@ -268,6 +268,17 @@ json_object * dap_db_history_tx(json_object* a_json_arr_reply,
             return l_json_mempool;
         }
         DAP_DELETE(l_mempool_datum);
+        // A ledger that knows the transaction but cannot produce its datum body
+        // is a degraded index, not a missing transaction - say so instead of
+        // sending the operator hunting for a datum that is simply not readable.
+        dap_ledger_t *l_ledger = l_net ? l_net->pub.ledger : NULL;
+        if (l_ledger && dap_ledger_tx_is_known(l_ledger, a_tx_hash)) {
+            dap_json_rpc_error_add(a_json_arr_reply, -1, "TX hash %s is known to the ledger but its datum is unavailable (ledger index degraded)",
+                dap_strcmp(a_hash_out_type, "hex")
+                    ? dap_enc_base58_encode_hash_to_str_static(a_tx_hash)
+                    : dap_chain_hash_fast_to_str_static(a_tx_hash));
+            return NULL;
+        }
         dap_json_rpc_error_add(a_json_arr_reply, -1, "TX hash %s not found in chains and mempool", dap_strcmp(a_hash_out_type, "hex")
             ? dap_enc_base58_encode_hash_to_str_static(a_tx_hash)
             : dap_chain_hash_fast_to_str_static(a_tx_hash));

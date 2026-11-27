@@ -123,7 +123,12 @@ typedef enum dap_ledger_check_error {
     DAP_LEDGER_TX_CHECK_INVALID_ADDR_TYPE,
     /* Girdled stake-lock emission guards */
     DAP_LEDGER_TX_CHECK_STAKE_LOCK_EMIT_FLAG_REQUIRED,
-    DAP_LEDGER_TX_CHECK_STAKE_LOCK_GIRDLED_BASE_TX_CONFLICT
+    DAP_LEDGER_TX_CHECK_STAKE_LOCK_GIRDLED_BASE_TX_CONFLICT,
+    /* Local emergency, never a chain verdict: the ledger knows the previous
+     * transaction but cannot produce its datum body (a snapshot started with an
+     * incomplete index). Must never be reported as PREV_TX_NOT_FOUND - that one
+     * is a shared network verdict, this one means OUR index is broken. */
+    DAP_LEDGER_TX_CHECK_PREV_DATUM_UNAVAILABLE
 } dap_ledger_check_error_t;
 
 typedef struct dap_ledger_datum_iter {
@@ -238,6 +243,7 @@ DAP_STATIC_INLINE const char *dap_ledger_check_error_str(dap_ledger_check_error_
     case DAP_LEDGER_TX_CHECK_INVALID_ADDR_TYPE: return "Standard output cannot target a non-regular address type";
     case DAP_LEDGER_TX_CHECK_STAKE_LOCK_EMIT_FLAG_REQUIRED: return "Self-minting stake-lock condition must carry the EMIT flag";
     case DAP_LEDGER_TX_CHECK_STAKE_LOCK_GIRDLED_BASE_TX_CONFLICT: return "Self-minting stake-lock TX must not register itself as a base TX for a later mint";
+    case DAP_LEDGER_TX_CHECK_PREV_DATUM_UNAVAILABLE: return "Previous transaction is known to the ledger but its datum is unavailable (ledger index degraded)";
     /* Emisssion check return codes */
     case DAP_LEDGER_EMISSION_CHECK_VALUE_EXCEEDS_CURRENT_SUPPLY: return "Value of emission execeeds current token supply";
     case DAP_LEDGER_EMISSION_CHECK_LEGACY_FORBIDDEN: return "Legacy type of emissions are present for old chains comliance only";

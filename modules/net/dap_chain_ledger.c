@@ -4830,6 +4830,10 @@ static void s_snapshot_wallet_record_put(void *a_arg, const dap_chain_addr_t *a_
     ++*l_ctx->count;
 }
 
+// Local emergencies of the no-scan start: a restored item whose datum body the
+// index cannot supply (declared before the save, whose gate consumes it).
+static _Atomic uint64_t s_replay_fail_datum_unavailable;
+
 int dap_ledger_snapshot_save(dap_ledger_t *a_ledger, bool a_shutdown)
 {
     dap_return_val_if_fail(a_ledger && PVT(a_ledger)->snapshot_mode, -1);
@@ -5131,6 +5135,17 @@ int dap_ledger_snapshot_save(dap_ledger_t *a_ledger, bool a_shutdown)
     l_header.n_balances = l_n_balances;
     l_header.payload_size = l_buf.size;
     l_header.crc64 = crc64(l_buf.data, l_buf.size);
+    // A run that could not produce datum bodies for restored items does not
+    // hold a complete ledger state, whatever the sections say: the next start
+    // must not treat this file as authoritative (the coverage gate above is the
+    // index-side half of the same contract).
+    uint64_t l_datum_unavail = atomic_load(&s_replay_fail_datum_unavailable);
+    if (l_full_state && l_datum_unavail) {
+        l_full_state = false;
+        log_it(L_CRITICAL, "Ledger snapshot: %" DAP_UINT64_FORMAT_U " datum body(s) were"
+               " unavailable during this run - the complete-state claim is withdrawn,"
+               " the next start re-derives the state", l_datum_unavail);
+    }
     l_header.flags = (l_n_wallet_outs ? 0x1u : 0u) | (l_n_sections ? 0x2u : 0u)
             | (l_full_state ? 0x4u : 0u);
     l_header.n_wallet_outs = l_n_wallet_outs;
@@ -5377,6 +5392,23 @@ void dap_ledger_replay_datum_failed_ex(dap_ledger_t *a_ledger, uint64_t a_block_
     bool l_intrinsic = false;
     dap_hash_fast_t l_datum_hash = {};
     dap_chain_datum_calc_hash(a_datum, &l_datum_hash);
+
+    // Local emergency, never a chain verdict: the ledger knows the parent but
+    // cannot produce its datum body. Holding the anchor back would re-run the
+    // same failure on every start, and anchoring at the tip would persist an
+    // incomplete ledger - so count it loudly and let the save gate withdraw the
+    // complete-state claim.
+    if (a_code == DAP_LEDGER_TX_CHECK_PREV_DATUM_UNAVAILABLE) {
+        atomic_fetch_add(&s_replay_fail_datum_unavailable, 1);
+        static _Atomic uint32_t s_datum_unavail_listed;
+        if (atomic_fetch_add(&s_datum_unavail_listed, 1) < 8)
+            log_it(L_CRITICAL, "Ledger: block %" DAP_UINT64_FORMAT_U " datum %s needs a datum"
+                   " body the restored index cannot supply - the ledger is incomplete;"
+                   " 'ledger reload' (or a network resync) re-derives it",
+                   a_block_num, dap_hash_fast_to_str_static(&l_datum_hash));
+        dap_ledger_replay_datum_failed(a_ledger, a_block_num);
+        return;
+    }
 
     switch (a_code) {
     case DAP_LEDGER_TX_CHECK_PREV_TX_NOT_FOUND: {
@@ -8041,6 +8073,28 @@ static int s_tx_cache_check(dap_ledger_t *a_ledger,
             char l_tx_prev_hash_str[DAP_HASH_FAST_STR_SIZE];
             dap_hash_fast_to_str(l_tx_prev_hash, l_tx_prev_hash_str, DAP_HASH_FAST_STR_SIZE);
             if (!l_tx_prev) { // Unchained transaction or previous TX was already spent and removed from ledger
+                // The ledger KNOWS the previous transaction but cannot produce
+                // its datum body: a snapshot-restored item whose lazy attach
+                // failed (a degraded start). That is our index, not the chain -
+                // it must never travel under the shared "previous not found"
+                // verdict, which is what told the 0-rpc cascade apart from a
+                // rule disagreement.
+                if (l_item_out) {
+                    REPLAY_DIAG(DAP_LEDGER_TX_CHECK_PREV_DATUM_UNAVAILABLE,
+                                "tx %s: previous %s is known to the ledger but its datum is unattached%s",
+                                dap_hash_fast_to_str_static(a_tx_hash), l_tx_prev_hash_str,
+                                a_from_threshold ? " (threshold pass)" : "");
+                    static _Atomic uint32_t s_datum_unavail_listed;
+                    if (atomic_fetch_add(&s_datum_unavail_listed, 1) < 16)
+                        log_it(L_CRITICAL, "LEDGER INDEX DEGRADED: block %" DAP_UINT64_FORMAT_U
+                               ": tx %s spends %s whose datum body is unavailable - the item is"
+                               " restored, its datum is not; such rejections are local emergencies,"
+                               " not chain verdicts ('ledger reload' re-derives the state)",
+                               dap_chain_net_replay_block_num(),
+                               dap_hash_fast_to_str_static(a_tx_hash), l_tx_prev_hash_str);
+                    l_err_num = DAP_LEDGER_TX_CHECK_PREV_DATUM_UNAVAILABLE;
+                    break;
+                }
                 debug_if(s_debug_more && !a_from_threshold, L_DEBUG, "No previous transaction was found for hash %s", l_tx_prev_hash_str);
                 REPLAY_DIAG(DAP_CHAIN_CS_VERIFY_CODE_TX_NO_PREVIOUS, "tx %s: previous %s is absent%s",
                             dap_hash_fast_to_str_static(a_tx_hash), l_tx_prev_hash_str,
@@ -9590,6 +9644,48 @@ void dap_ledger_load_end(dap_ledger_t *a_ledger)
             // The chain TX counter (all TX datums, not only ledger items) is
             // restored from the chain-state header by the index restore.
             DAP_DEL_Z(l_links);
+        }
+        // Self-check (P7): a sample of the linked items must resolve to their
+        // datum bodies now - block cache and datum index are both in place, so
+        // any failure here is exactly the degraded-start symptom that used to
+        // surface weeks later as "previous transaction not found" cascades
+        // (reproduced on 0-rpc). Each probe warms the block cache, the cost is
+        // a pointwise block read per probe.
+        {
+            const size_t l_probe_max = 256;
+            dap_chain_hash_fast_t *l_probes = DAP_NEW_Z_COUNT(dap_chain_hash_fast_t, l_probe_max);
+            size_t l_probed = 0, l_ok = 0;
+            if (l_probes) {
+                dap_ledger_tx_item_t *l_it = NULL, *l_tmp = NULL;
+                pthread_rwlock_rdlock(&l_ledger_pvt->ledger_rwlock);
+                HASH_ITER (hh, l_ledger_pvt->ledger_items, l_it, l_tmp) {
+                    if (!l_it->atom_link_valid || l_it->tx)
+                        continue;
+                    l_probes[l_probed++] = l_it->tx_hash_fast;
+                    if (l_probed >= l_probe_max)
+                        break;
+                }
+                pthread_rwlock_unlock(&l_ledger_pvt->ledger_rwlock);
+                for (size_t i = 0; i < l_probed; ++i) {
+                    dap_ledger_tx_item_t *l_probe_item = NULL;
+                    if (dap_ledger_tx_find_datum_by_hash(a_ledger, &l_probes[i], &l_probe_item, false)
+                            && l_probe_item && l_probe_item->tx)
+                        ++l_ok;
+                }
+            }
+            DAP_DEL_Z(l_probes);
+            log_it(l_probed && l_ok == l_probed ? L_NOTICE : L_WARNING,
+                   "Ledger snapshot: self-check probed %zu restored item(s) without a datum"
+                   " body, %zu resolved (%" DAP_UINT64_FORMAT_U " datum-unavailable verdicts"
+                   " recorded so far)", l_probed, l_ok,
+                   atomic_load(&s_replay_fail_datum_unavailable));
+            if (l_probed && l_ok != l_probed) {
+                PVT(a_ledger)->snapshot_sections_broken = true;
+                PVT(a_ledger)->snapshot_full = false;
+                log_it(L_CRITICAL, "Ledger snapshot: the restored index cannot supply every"
+                       " datum - the complete-state claim is withdrawn, the next snapshot"
+                       " will be written incomplete and the next start re-derives the state");
+            }
         }
     }
     // The cell-scan window is over: disarm the snapshot chain-scan skip. It
