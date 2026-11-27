@@ -9740,8 +9740,25 @@ void dap_ledger_load_end(dap_ledger_t *a_ledger)
     // the tip. Without this the last few indexed blocks stayed in the buffer and
     // the next start saw an index ending BELOW the snapshot anchor (refused with
     // -12 and a full rescan, repeating after every scan).
-    for (dap_chain_t *l_c = a_ledger->net ? a_ledger->net->pub.chains : NULL; l_c; l_c = l_c->next)
+    for (dap_chain_t *l_c = a_ledger->net ? a_ledger->net->pub.chains : NULL; l_c; l_c = l_c->next) {
         dap_chain_cs_blocks_state_flush(l_c);
+        // A load that ended without a restored block index leaves the datum
+        // index empty: the snapshot written right after would carry no atom
+        // links, and the next no-scan start would be back to unavailable
+        // datums - the exact cycle that took 0-rpc weeks to notice. Rebuild the
+        // index from the in-memory block cache; the datums are already applied,
+        // so this is bookkeeping (already-cached transactions are no-ops), not
+        // a second replay. Runs once per node: the scan itself re-indexes the
+        // sidecar, and a restored index skips this branch.
+        const char *l_cs_type = dap_chain_get_cs_type(l_c);
+        if (l_cs_type && !dap_strcmp(l_cs_type, "esbocs")
+                && !dap_chain_cs_blocks_index_was_restored(l_c)) {
+            log_it(L_NOTICE, "Chain %s: the load ended without a restored block index -"
+                   " rebuilding the datum index from the block cache so the snapshot"
+                   " carries complete atom links", l_c->name);
+            dap_chain_cs_blocks_state_rebuild(l_c);
+        }
+    }
     dap_chain_net_tx_replay_summary();
     {
         // Trusted replay observability: how many check consultations the loader
