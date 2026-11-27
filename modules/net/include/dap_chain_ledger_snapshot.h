@@ -122,6 +122,17 @@ bool dap_ledger_snapshot_full_apply_enabled(dap_ledger_t *a_ledger);
  */
 void dap_ledger_snapshot_skip_consume(dap_ledger_t *a_ledger);
 
+// The ledger snapshot's blocks_index section: the block index the snapshot was
+// written from, as an array of dap_chain_cs_blocks_index_rec_t (layout owned by
+// the blocks layer, see dap_chain_cs_blocks.h). The no-scan start consumes it
+// through dap_chain_cs_blocks_restore_index() when the chain-state sidecar is
+// missing or refuses - a fork switch drops that sidecar, and a snapshot-armed
+// scan skip would otherwise prevent the rebuild-by-scan its removal assumes.
+// Hands the buffer over: the caller owns it. Returns the record count.
+struct dap_chain_cs_blocks_index_rec;
+size_t dap_ledger_snapshot_blocks_index_take(dap_ledger_t *a_ledger,
+        struct dap_chain_cs_blocks_index_rec **a_records);
+
 /**
  * @brief Record that a datum of block @a a_block_num did not apply to the
  *        ledger. Keeps the lowest such block; the snapshot save anchors before

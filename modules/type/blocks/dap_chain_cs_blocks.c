@@ -2776,7 +2776,7 @@ static bool s_blocks_first_rec_cb(void *a_arg, const dap_chain_state_rec_t *a_re
     return false;   // only the first record is needed
 }
 
-int64_t dap_chain_cs_blocks_restore_index(dap_chain_t *a_chain, uint64_t *a_resume_offset)
+static int64_t s_restore_index_sidecar(dap_chain_t *a_chain, uint64_t *a_resume_offset)
 {
     if (!a_chain || !a_resume_offset || !s_is_blocks_chain(a_chain))
         return -1;
@@ -2861,6 +2861,197 @@ int64_t dap_chain_cs_blocks_restore_index(dap_chain_t *a_chain, uint64_t *a_resu
     }
     s_blocks_unlock(PVT(l_blocks));
     return l_rc ? -8 : (int64_t)l_ctx.count;
+}
+
+// The records the ledger snapshot's blocks_index section carried are taken from
+// the ledger (dap_ledger_snapshot_blocks_index_take) inside the dispatcher
+// below: the section's load callback runs while the snapshot payload is parsed -
+// before the chains start - so the buffer is ready when the cell loader asks for
+// the no-scan resume point (the same lifecycle the datum_links section has).
+
+static int s_blocks_index_rec_cmp(const void *a_a, const void *a_b)
+{
+    const dap_chain_cs_blocks_index_rec_t *l_a = a_a, *l_b = a_b;
+    return l_a->num < l_b->num ? -1 : (l_a->num > l_b->num ? 1 : 0);
+}
+
+int dap_chain_cs_blocks_index_dump_records(dap_chain_t *a_chain,
+        dap_chain_cs_blocks_index_dump_cb_t a_cb, void *a_arg)
+{
+    if (!a_chain || !a_cb || !s_is_blocks_chain(a_chain))
+        return -1;
+    dap_chain_cs_blocks_t *l_blocks = DAP_CHAIN_CS_BLOCKS(a_chain);
+    dap_chain_block_cache_t *l_bc = NULL, *l_tmp = NULL;
+    int l_ret = 0;
+    s_blocks_rdlock(PVT(l_blocks));
+    HASH_ITER (hh, PVT(l_blocks)->blocks, l_bc, l_tmp) {
+        // A body nobody can locate on demand is dead weight in the section: the
+        // restored cache would carry an entry it cannot serve. Blocks accepted
+        // from the network before the loader published their offset are such a
+        // case; the tail above the anchor is re-indexed on the next save anyway.
+        if (!l_bc->file_offset || !l_bc->cell)
+            continue;
+        dap_chain_cs_blocks_index_rec_t l_rec = {
+            .num = l_bc->block_number,
+            .ts = (uint64_t)l_bc->ts_created,
+            .offset = l_bc->file_offset,
+            .size = (uint32_t)l_bc->block_size,
+            .datum_count = (uint16_t)l_bc->datum_count,
+        };
+        memcpy(l_rec.hash, &l_bc->block_hash, sizeof(l_rec.hash));
+        memcpy(l_rec.prev_hash, &l_bc->prev_hash, sizeof(l_rec.prev_hash));
+        if (!a_cb(&l_rec, a_arg)) {
+            l_ret = -2;
+            break;
+        }
+    }
+    s_blocks_unlock(PVT(l_blocks));
+    return l_ret;
+}
+
+// Second source for the no-scan start: the ledger snapshot's own block index.
+// Validates the records against the snapshot anchor and the cell file, rebuilds
+// the thin block cache, marks the index restored (the datum index is then
+// rebuilt from the snapshot's atom links by the regular post-load path) and
+// self-heals a missing sidecar by re-indexing the restored records into it.
+int64_t dap_chain_cs_blocks_restore_index_from_records(dap_chain_t *a_chain,
+        dap_chain_cs_blocks_index_rec_t *a_records, size_t a_count,
+        uint64_t *a_resume_offset)
+{
+    if (!a_chain || !a_resume_offset || !s_is_blocks_chain(a_chain))
+        return -1;
+    if (!a_records || !a_count)
+        return -21;   // this snapshot carries no blocks_index section
+    dap_chain_cs_blocks_t *l_blocks = DAP_CHAIN_CS_BLOCKS(a_chain);
+    dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
+    dap_ledger_t *l_ledger = l_net ? l_net->pub.ledger : NULL;
+    if (!l_ledger || !dap_ledger_snapshot_full_apply_enabled(l_ledger))
+        return -22;
+    dap_chain_cell_t *l_cell = dap_chain_cell_find_by_id(a_chain, a_chain->active_cell_id);
+    if (!l_cell || !l_cell->file_storage)
+        return -23;
+    uint64_t l_anchor_num = 0;
+    dap_chain_hash_fast_t l_anchor_hash = {};
+    if (!dap_ledger_snapshot_skip_get(l_ledger, &l_anchor_num, &l_anchor_hash) || !l_anchor_num)
+        return -24;   // the ledger snapshot carries no anchor to restore up to
+
+    dap_chain_cs_blocks_index_rec_t *l_records = a_records;
+    qsort(l_records, a_count, sizeof(*l_records), s_blocks_index_rec_cmp);
+    dap_chain_cs_blocks_index_rec_t *l_last = &l_records[a_count - 1];
+    dap_chain_hash_fast_t l_last_hash = {};
+    memcpy(&l_last_hash, l_last->hash, sizeof(l_last_hash));
+    // Consecutive from block N to the anchor; the last record must BE the
+    // anchor (the section is written anchored at the tip).
+    for (size_t i = 0; i < a_count; ++i) {
+        if (!l_records[i].num || !l_records[i].size || !l_records[i].offset) {
+            log_it(L_WARNING, "Chain state: the snapshot's block index has an empty record "
+                   "at position %zu - refusing it", i);
+            return -25;
+        }
+        if (i && l_records[i].num != l_records[i - 1].num + 1) {
+            log_it(L_WARNING, "Chain state: the snapshot's block index is not contiguous "
+                   "at position %zu (block %" DAP_UINT64_FORMAT_U " after %" DAP_UINT64_FORMAT_U ")"
+                   " - refusing it", i, l_records[i].num, l_records[i - 1].num);
+            return -26;
+        }
+    }
+    if (l_last->num != l_anchor_num || !dap_hash_fast_compare(&l_last_hash, &l_anchor_hash)) {
+        log_it(L_WARNING, "Chain state: the snapshot's block index ends at block %"
+               DAP_UINT64_FORMAT_U " but the ledger anchor is %" DAP_UINT64_FORMAT_U
+               " - refusing it", l_last->num, l_anchor_num);
+        return -27;
+    }
+    if (fseeko(l_cell->file_storage, 0, SEEK_END)
+            || ftello(l_cell->file_storage) < (off_t)(l_last->offset + l_last->size))
+        return -28;   // the cell file is shorter than the index describes
+
+    s_blocks_wrlock(PVT(l_blocks));
+    for (size_t i = 0; i < a_count; ++i) {
+        const dap_chain_cs_blocks_index_rec_t *l_rec = &l_records[i];
+        dap_chain_block_cache_t *l_bc = DAP_NEW_Z(dap_chain_block_cache_t);
+        if (!l_bc)
+            break;
+        memcpy(&l_bc->block_hash, l_rec->hash, sizeof(l_bc->block_hash));
+        dap_chain_hash_fast_to_str(&l_bc->block_hash, l_bc->block_hash_str, sizeof(l_bc->block_hash_str));
+        memcpy(&l_bc->prev_hash, l_rec->prev_hash, sizeof(l_bc->prev_hash));
+        l_bc->block_number = l_rec->num;
+        l_bc->block_size = l_rec->size;
+        l_bc->ts_created = (time_t)l_rec->ts;
+        l_bc->datum_count = l_rec->datum_count;
+        // No body parse and no datum parse: dap_chain_block_cache_ensure() reads
+        // the body from the cell file and parses datums on first use.
+        l_bc->block = NULL;
+        l_bc->file_offset = l_rec->offset;
+        l_bc->cell = l_cell;
+        HASH_ADD(hh, PVT(l_blocks)->blocks, block_hash, sizeof(l_bc->block_hash), l_bc);
+        HASH_ADD_BYHASHVALUE(hh2, PVT(l_blocks)->blocks_num, block_number,
+                             sizeof(l_bc->block_number), l_bc->block_number, l_bc);
+    }
+    atomic_store(&PVT(l_blocks)->blocks_count, l_anchor_num);
+    a_chain->atom_num_last = l_anchor_num;
+    PVT(l_blocks)->index_restored = true;
+    s_blocks_unlock(PVT(l_blocks));
+
+    // The section ends at the anchor; whatever the file holds above it is the
+    // regular tail the loader reads and applies from here. When the file holds
+    // nothing above the anchor, consume the skip right away: the whole chain the
+    // snapshot covers is indexed, and the ledger must not read a silent
+    // "the scan ended below the anchor" into that.
+    *a_resume_offset = l_last->offset + l_last->size;
+    if (fseeko(l_cell->file_storage, 0, SEEK_END) == 0
+            && (uint64_t)ftello(l_cell->file_storage) <= *a_resume_offset)
+        dap_ledger_snapshot_skip_consume(l_ledger);
+
+    // Self-heal the sidecar: a fork switch drops it (dap_chain_state_drop), and
+    // a snapshot-armed skip would prevent the rebuild-by-scan its removal
+    // assumes. Re-index the restored records into a fresh sidecar so the next
+    // start has both sources again. The ledger state file is buffered stdio;
+    // the header catches up on its periodic flush and on shutdown.
+    dap_chain_state_t *l_state = s_chain_state_get(l_blocks);
+    dap_chain_state_hdr_t l_hdr = {};
+    if (l_state && dap_chain_state_read(l_state, &l_hdr)) {
+        for (size_t i = 0; i < a_count; ++i) {
+            const dap_chain_cs_blocks_index_rec_t *l_rec = &l_records[i];
+            dap_chain_hash_fast_t l_hash = {}, l_prev = {};
+            memcpy(&l_hash, l_rec->hash, sizeof(l_hash));
+            memcpy(&l_prev, l_rec->prev_hash, sizeof(l_prev));
+            dap_chain_state_note_block(l_state, l_rec->num, l_anchor_num,
+                    (time_t)l_rec->ts, l_rec->size, l_rec->offset,
+                    &l_hash, &l_prev, true, l_rec->datum_count);
+        }
+        dap_chain_state_tx_count_set(l_state, 0);
+        log_it(L_NOTICE, "Chain state: the sidecar was missing, re-indexed %zu restored "
+               "records into it from the ledger snapshot's block index", a_count);
+    }
+    return (int64_t)a_count;
+}
+
+int64_t dap_chain_cs_blocks_restore_index(dap_chain_t *a_chain, uint64_t *a_resume_offset)
+{
+    int64_t l_rc = s_restore_index_sidecar(a_chain, a_resume_offset);
+    dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
+    dap_ledger_t *l_ledger = l_net ? l_net->pub.ledger : NULL;
+    dap_chain_cs_blocks_index_rec_t *l_records = NULL;
+    size_t l_count = l_ledger ? dap_ledger_snapshot_blocks_index_take(l_ledger, &l_records) : 0;
+    if (l_rc >= 0) {
+        DAP_DEL_Z(l_records);   // the sidecar won; the section is redundant this start
+        return l_rc;
+    }
+    // The sidecar is missing or disagrees. The snapshot's own block index is
+    // the second source: without it a snapshot-armed scan skip would leave the
+    // restored ledger items without datums (reproduced on 0-rpc: a fork switch
+    // dropped the sidecar, every start then rejected weeks of collector
+    // transactions with "previous transaction not found").
+    int64_t l_rc_snap = dap_chain_cs_blocks_restore_index_from_records(a_chain,
+            l_records, l_count, a_resume_offset);
+    DAP_DEL_Z(l_records);
+    if (l_rc_snap >= 0) {
+        log_it(L_NOTICE, "Chain %s: the sidecar index was refused (code %lld), restored "
+               "%lld atoms from the ledger snapshot's block index instead",
+               a_chain->name, (long long)l_rc, (long long)l_rc_snap);
+        return l_rc_snap;
+    }
+    return l_rc;   // the sidecar's own refusal code is the more specific one
 }
 
 uint64_t dap_chain_cs_blocks_number_by_hash(dap_chain_t *a_chain, const dap_hash_fast_t *a_block_hash)

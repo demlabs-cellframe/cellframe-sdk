@@ -340,6 +340,8 @@ static int s_snapshot_decrees_dump(void *a_ctx, uint64_t a_net_id, dap_string_t 
 static int s_snapshot_decrees_load(void *a_ctx, const uint8_t *a_data, size_t a_size);
 static int s_snapshot_datum_links_dump(void *a_ctx, uint64_t a_net_id, dap_string_t *a_out);
 static int s_snapshot_datum_links_load(void *a_ctx, const uint8_t *a_data, size_t a_size);
+static int s_snapshot_blocks_index_dump(void *a_ctx, uint64_t a_net_id, dap_string_t *a_out);
+static int s_snapshot_blocks_index_load(void *a_ctx, const uint8_t *a_data, size_t a_size);
 static bool s_snapshot_append(dap_string_t *a_out, const void *a_data, size_t a_size);
 // Cache writers used when a restored record was missing from GlobalDB.
 static void s_ledger_emission_cache_update(dap_ledger_t *a_ledger, dap_ledger_token_emission_item_t *a_emission_item);
@@ -603,6 +605,10 @@ int dap_ledger_init()
     // Atom links for non-TX datums: the TX part comes from the tx records.
     dap_ledger_add_snapshot_section("datum_links", 0,
             s_snapshot_datum_links_dump, s_snapshot_datum_links_load, NULL);
+    // The block index the snapshot was written from: the no-scan start restores
+    // the block cache from it when the chain-state sidecar is missing or refuses.
+    dap_ledger_add_snapshot_section("blocks_index", 0,
+            s_snapshot_blocks_index_dump, s_snapshot_blocks_index_load, NULL);
     // Approval-state registries of the decree system (active grants, explicit
     // deactivations, last approved number, operator exceptions): a decree replay
     // produces them only as its final step, so the state itself is persisted.
@@ -3638,6 +3644,73 @@ static dap_chain_t *s_snapshot_link_chain(dap_ledger_t *a_ledger)
     return NULL;
 }
 
+// The blocks_index section: the block index the snapshot was written from. The
+// blocks layer takes it over at cell-load time (dap_chain_cs_blocks_restore_index)
+// - that is the second source for the no-scan start when the chain-state sidecar
+// is missing or refuses (a fork switch drops that sidecar, and a snapshot-armed
+// scan skip would prevent the rebuild-by-scan its removal assumes).
+static dap_chain_cs_blocks_index_rec_t *s_pending_blocks_index;
+static size_t s_pending_blocks_index_n;
+
+static int s_blocks_index_rec_cmp(const void *a_a, const void *a_b)
+{
+    const dap_chain_cs_blocks_index_rec_t *l_a = a_a, *l_b = a_b;
+    return l_a->num < l_b->num ? -1 : (l_a->num > l_b->num ? 1 : 0);
+}
+
+static bool s_snapshot_blocks_index_put_cb(const dap_chain_cs_blocks_index_rec_t *a_rec, void *a_arg)
+{
+    return s_snapshot_append((dap_string_t *)a_arg, a_rec, sizeof(*a_rec));
+}
+
+static int s_snapshot_blocks_index_dump(void *a_ctx, uint64_t a_net_id, dap_string_t *a_out)
+{
+    (void)a_ctx;
+    dap_chain_net_t *l_net = dap_chain_net_by_id((dap_chain_net_id_t){ .uint64 = a_net_id });
+    dap_ledger_t *l_ledger = l_net ? l_net->pub.ledger : NULL;
+    dap_chain_t *l_chain = s_snapshot_link_chain(l_ledger);
+    if (!l_chain)
+        return 0;
+    dap_string_t *l_body = dap_string_new("");
+    if (!l_body)
+        return -2;
+    // The block cache is walked in hash order; the section must read in block
+    // order (the restore validates continuity against the anchor).
+    int l_rc = dap_chain_cs_blocks_index_dump_records(l_chain, s_snapshot_blocks_index_put_cb, l_body);
+    if (l_rc) {
+        dap_string_free(l_body, true);
+        return -2;
+    }
+    size_t l_n = l_body->len / sizeof(dap_chain_cs_blocks_index_rec_t);
+    qsort(l_body->str, l_n, sizeof(dap_chain_cs_blocks_index_rec_t), s_blocks_index_rec_cmp);
+    uint64_t l_hdr[2] = { a_net_id, l_n };
+    bool l_ok = s_snapshot_append(a_out, l_hdr, sizeof(l_hdr))
+            && s_snapshot_append(a_out, l_body->str, l_body->len);
+    dap_string_free(l_body, true);
+    return l_ok ? 0 : -2;
+}
+
+static int s_snapshot_blocks_index_load(void *a_ctx, const uint8_t *a_data, size_t a_size)
+{
+    (void)a_ctx;
+    if (a_size < sizeof(uint64_t) * 2)
+        return -1;
+    uint64_t l_recs = 0;
+    memcpy(&l_recs, a_data + sizeof(uint64_t), sizeof(l_recs));
+    if (!l_recs || a_size != sizeof(uint64_t) * 2 + (size_t)l_recs * sizeof(dap_chain_cs_blocks_index_rec_t))
+        return -1;
+    dap_chain_cs_blocks_index_rec_t *l_buf = DAP_NEW_Z_COUNT(dap_chain_cs_blocks_index_rec_t, l_recs);
+    if (!l_buf)
+        return -2;
+    memcpy(l_buf, a_data + sizeof(uint64_t) * 2, (size_t)l_recs * sizeof(*l_buf));
+    DAP_DEL_Z(s_pending_blocks_index);
+    s_pending_blocks_index = l_buf;
+    s_pending_blocks_index_n = l_recs;
+    log_it(L_NOTICE, "Ledger snapshot: blocks_index section loaded (%" DAP_UINT64_FORMAT_U
+           " record(s))", l_recs);
+    return 0;
+}
+
 // Non-TX datums are not in the ledger tx records; their atom links let a no-scan
 // start rebuild the datum index for them too. Emissions carry their datum hash,
 // so this covers the bulk of the index (tokens/decrees keep their own stores).
@@ -4873,6 +4946,7 @@ int dap_ledger_snapshot_save(dap_ledger_t *a_ledger, bool a_shutdown)
 
     s_snapshot_buf_t l_buf = {};
     uint64_t l_n_tx = 0, l_n_balances = 0;
+    uint64_t l_n_links = 0;   // items whose datum locator the index could resolve
     int l_ret = 0;
     uint64_t l_n_wallet_outs = 0;
 
@@ -4901,6 +4975,8 @@ int dap_ledger_snapshot_save(dap_ledger_t *a_ledger, bool a_shutdown)
             l_rec.datum_index = l_datum_idx;
             l_rec.atom_link_valid = 1;
         }
+        if (l_rec.atom_link_valid)
+            ++l_n_links;
         if (s_snapshot_buf_put(&l_buf, &l_rec, sizeof(l_rec)) || s_snapshot_buf_put(&l_buf, &l_item->cache_data, l_cache_size)) {
             l_ret = -2;
             break;
@@ -5013,6 +5089,19 @@ int dap_ledger_snapshot_save(dap_ledger_t *a_ledger, bool a_shutdown)
             if ((l_sec->flags & DAP_LEDGER_SNAPSHOT_SECTION_FLAG_FULL)
                     && !PVT(a_ledger)->snapshot_sections_broken)
                 l_full_state = true;
+            // Bit2 also vouches for the datum links: a snapshot that cannot say
+            // where every restored transaction's datum lives must not arm the
+            // scan skip on the next start - the restored items would fail their
+            // lookups with "previous transaction not found" and the ledger
+            // would drift from the network for weeks (0-rpc, Nov 2026).
+            if (l_full_state && l_n_tx && l_n_links != l_n_tx) {
+                l_full_state = false;
+                log_it(L_CRITICAL, "Ledger snapshot: atom links cover only %"
+                       DAP_UINT64_FORMAT_U " of %" DAP_UINT64_FORMAT_U " transactions - the"
+                       " complete-state claim is withdrawn, the next start re-derives the"
+                       " state (this file was written by a degraded start: the chain-state"
+                       " index was not restored)", l_n_links, l_n_tx);
+            }
             ++l_n_sections;
         }
         pthread_mutex_unlock(&s_snapshot_sections_lock);
@@ -5154,6 +5243,18 @@ void dap_ledger_snapshot_skip_consume(dap_ledger_t *a_ledger)
     PVT(a_ledger)->snapshot_skip_active = false;
     PVT(a_ledger)->snapshot_skip_num = 0;
     memset(&PVT(a_ledger)->snapshot_skip_hash, 0, sizeof(PVT(a_ledger)->snapshot_skip_hash));
+}
+
+size_t dap_ledger_snapshot_blocks_index_take(dap_ledger_t *a_ledger,
+        struct dap_chain_cs_blocks_index_rec **a_records)
+{
+    // The pending buffer is process-global, like the section it was loaded from.
+    (void)a_ledger;
+    *a_records = (struct dap_chain_cs_blocks_index_rec *)s_pending_blocks_index;
+    size_t l_n = s_pending_blocks_index_n;
+    s_pending_blocks_index = NULL;
+    s_pending_blocks_index_n = 0;
+    return l_n;
 }
 
 /* *** Anchor holdback classification ***
@@ -5478,6 +5579,7 @@ int dap_ledger_snapshot_load(dap_ledger_t *a_ledger)
     dap_ledger_snapshot_header_t l_header = {};
     int l_ret = 0;
     uint64_t l_loaded_tx = 0, l_loaded_balances = 0;
+    uint64_t l_loaded_links = 0;   // restored items that carry a datum locator
     const dap_nanotime_t l_t_start = dap_nanotime_now();
     uint8_t *l_payload = NULL;
     // Mapping of this snapshot's payload, when serviced by mmap: extension
@@ -5667,6 +5769,8 @@ int dap_ledger_snapshot_load(dap_ledger_t *a_ledger)
                 memcpy(&l_item->atom_hash, l_atom_hash, sizeof(l_item->atom_hash));
                 l_item->datum_index = l_datum_index;
                 l_item->atom_link_valid = l_atom_link_valid;
+                if (l_atom_link_valid)
+                    ++l_loaded_links;
             }
             memcpy(&l_item->cache_data, l_ptr, l_cache_size);
             l_ptr += l_cache_size;
@@ -5801,6 +5905,22 @@ int dap_ledger_snapshot_load(dap_ledger_t *a_ledger)
         // cause is in the load path - revive under a dedicated debugging
         // session. Enable together with the cs-blocks helper by defining
         // DAP_LEDGER_SNAPSHOT_SKIP_EXPERIMENTAL in that module as well.
+        // A v4 snapshot that vouches for the complete state must also carry a
+        // datum locator for every transaction it restores: the no-scan start
+        // only works when every restored item's datum can be found on demand.
+        // Anything less (a snapshot written by a degraded start, whose chain
+        // index was not restored) withdraws the claim here - the chain scan
+        // re-derives the state instead of leaving the restored items unable to
+        // answer their lookups (reproduced on 0-rpc: weeks of collector
+        // transactions rejected with "previous transaction not found").
+        if (l_ledger_pvt->snapshot_full && l_v4 && l_loaded_tx
+                && l_loaded_links != l_loaded_tx) {
+            l_ledger_pvt->snapshot_full = false;
+            log_it(L_CRITICAL, "Ledger snapshot: atom links cover only %"
+                   DAP_UINT64_FORMAT_U " of %" DAP_UINT64_FORMAT_U " restored transactions"
+                   " - the complete-state claim is withdrawn, the chain scan re-derives"
+                   " the state (written by a degraded start)", l_loaded_links, l_loaded_tx);
+        }
 #ifdef DAP_LEDGER_SNAPSHOT_SKIP_EXPERIMENTAL
         if (l_header.block_num && !dap_hash_fast_is_blank((dap_chain_hash_fast_t *)l_header.block_hash)) {
             l_ledger_pvt->snapshot_skip_active = true;

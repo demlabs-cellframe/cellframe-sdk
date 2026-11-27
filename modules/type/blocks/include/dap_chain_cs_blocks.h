@@ -142,6 +142,47 @@ bool dap_chain_cs_blocks_hash_by_num(dap_chain_t *a_chain, uint64_t a_block_num,
 // are thin until dap_chain_block_cache_ensure() parses them. Returns the number
 // of restored blocks or <0.
 int64_t dap_chain_cs_blocks_restore_index(dap_chain_t *a_chain, uint64_t *a_resume_offset);
+
+// ---- The ledger snapshot's blocks_index section ---------------------------
+// A second source for restore_index(): when the sidecar is missing or refuses
+// (a fork switch drops it, and a snapshot-armed scan skip would prevent the
+// rebuild-by-scan its removal assumes), the snapshot itself carries the block
+// index it was written from. The ledger parses the section at payload load and
+// hands the records over through dap_ledger_snapshot_blocks_index_take().
+
+// One block of the index, as the section carries it. 96 bytes; ~60 MB for a
+// 620k-block chain. The ledger snapshot's blocks_index section (see
+// dap_chain_ledger_snapshot.h) carries an array of these.
+typedef struct dap_chain_cs_blocks_index_rec {
+    uint64_t num;
+    uint64_t ts;
+    uint8_t  hash[sizeof(dap_chain_hash_fast_t)];
+    uint8_t  prev_hash[sizeof(dap_chain_hash_fast_t)];
+    uint64_t offset;        // absolute file offset of the atom BODY
+    uint32_t size;          // atom body size
+    uint16_t datum_count;
+    uint16_t _pad;
+} DAP_ALIGN_PACKED dap_chain_cs_blocks_index_rec_t;
+
+// Walk the in-memory block index: everything the next snapshot's blocks_index
+// section would carry. Entries without a resolvable file offset are skipped -
+// the restored cache must be able to serve every body on demand. The callback
+// returns false to stop (the dump then reports -2). Returns 0 or <0.
+typedef bool (*dap_chain_cs_blocks_index_dump_cb_t)(const dap_chain_cs_blocks_index_rec_t *a_rec,
+                                                    void *a_arg);
+int dap_chain_cs_blocks_index_dump_records(dap_chain_t *a_chain,
+        dap_chain_cs_blocks_index_dump_cb_t a_cb, void *a_arg);
+
+// Restore thin block-cache entries from the section records (no cell-body
+// reads). The records must run consecutively from block N to the snapshot
+// anchor (the section is written anchored at the tip) and fit the cell file;
+// on success the block index is marked restored, so the datum index is rebuilt
+// from the snapshot's atom links and the lazy datum attach works with no
+// sidecar at all. *a_resume_offset points at the first atom above the anchor.
+// The records are sorted in place. Returns the restored count, <0 on refusal.
+int64_t dap_chain_cs_blocks_restore_index_from_records(dap_chain_t *a_chain,
+        dap_chain_cs_blocks_index_rec_t *a_records, size_t a_count,
+        uint64_t *a_resume_offset);
 // Datum-index entries for the no-scan start: the ledger snapshot carries the
 // atom links, the block cache provides block_ref (thin entry is enough).
 int dap_chain_cs_blocks_index_restored_datum(dap_chain_t *a_chain, const dap_hash_fast_t *a_datum_hash,
