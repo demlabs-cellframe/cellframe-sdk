@@ -9225,6 +9225,25 @@ int dap_ledger_tx_add(dap_ledger_t *a_ledger, dap_chain_datum_tx_t *a_tx, dap_ha
                 l_outs_used--;
                 continue;
             }
+            // A grandfathered historical double spend reaches here with its
+            // out already spent by another transaction (accept_double_spend_list).
+            // The owner must not be debited twice: the competing spend already
+            // took this value, so credit the recipients without the second
+            // deduction - exactly the legacy ledger's arithmetic. Leaving the
+            // first spender's record in place also keeps n_outs_used <= n_outs.
+            if (s_accept_spent_out(a_ledger, a_tx_hash)
+                    && !dap_hash_fast_is_blank(&l_bound_item->prev_item->cache_data.tx_hash_spent_fast
+                        [l_bound_item->prev_out_idx])) {
+                static _Atomic uint32_t s_tol_no_debit_logged;
+                if (atomic_fetch_add(&s_tol_no_debit_logged, 1) < 32)
+                    log_it(L_WARNING, "Historical double spend tolerated at block %"
+                           DAP_UINT64_FORMAT_U ": out %u of %s is already spent - crediting"
+                           " without a second deduction", dap_chain_net_replay_block_num(),
+                           l_bound_item->prev_out_idx,
+                           dap_hash_fast_to_str_static(&l_bound_item->prev_item->tx_hash_fast));
+                l_outs_used--;
+                continue;
+            }
             l_spent_idx++;
         }
 
