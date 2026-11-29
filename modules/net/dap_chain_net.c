@@ -78,6 +78,7 @@
 #include "dap_enc_http.h"
 #include "dap_chain_common.h"
 #include "dap_chain_cell.h"
+#include "dap_chain_cs_blocks.h"
 #include "dap_chain_datum_decree.h"
 #include "dap_chain_datum_anchor.h"
 #include "dap_chain_net.h"
@@ -2515,6 +2516,14 @@ static void *s_net_load(void *a_arg)
     }
     if (l_replay_ordered)
         dap_chain_net_replay_defer_end(l_net);
+    // Deferred replay of [ledger] replay_retry_list: the chain file keeps atoms in
+    // arrival order, so the walk can meet a child before its parent and reject it
+    // with "previous not found" even though the rest of the network applied it.
+    // Every chain is in the ledger now - apply those datums before the net leaves
+    // load mode, so the state matches the legacy fleet's.
+    if (l_replay_ordered)
+        for (dap_chain_t *l_retry_chain = l_net->pub.chains; l_retry_chain; l_retry_chain = l_retry_chain->next)
+            dap_chain_cs_blocks_replay_retry(l_retry_chain);
     dap_ledger_load_end(l_net->pub.ledger);
     
     // Load fee_addr from main.cfg configuration

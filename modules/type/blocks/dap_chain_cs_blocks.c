@@ -3245,6 +3245,134 @@ int dap_chain_cs_blocks_datum_location(dap_chain_t *a_chain, const dap_hash_fast
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Deferred replay of the datums the legacy fleet applied and this replay did
+// not. The chain file keeps atoms in ARRIVAL order, so a transaction whose
+// parent sits in an earlier block can be replayed before that parent - the walk
+// then answers "previous not found" (code 24) and the datum, and everything
+// spending its outputs, is lost even though the rest of the network applied it
+// long ago (the legacy nodes process live arrival, where the parent was there).
+//
+// [ledger] replay_retry_list names the datums the legacy ledgers carry. Once
+// the whole file is in the ledger their parents are present, so each is applied
+// again: a parent that was replayed later is found, a parent that was itself
+// deferred is applied first in an earlier round. Rounds repeat until a pass
+// makes no progress; whatever still fails is named and left rejected.
+// ---------------------------------------------------------------------------
+typedef struct s_replay_retry_key {
+    uint64_t num;
+    size_t idx;
+} dap_chain_cs_blocks_retry_key_t;
+
+static int s_replay_retry_key_cmp(const void *a_a, const void *a_b)
+{
+    const dap_chain_cs_blocks_retry_key_t *l_a = a_a, *l_b = a_b;
+    return l_a->num < l_b->num ? -1 : (l_a->num > l_b->num ? 1 : 0);
+}
+
+int dap_chain_cs_blocks_replay_retry(dap_chain_t *a_chain)
+{
+    if (!a_chain || !s_is_blocks_chain(a_chain))
+        return 0;
+    uint16_t l_n = 0;
+    const char **l_list = dap_config_get_array_str(a_chain->config, "ledger", "replay_retry_list", &l_n);
+    if (!l_list || !l_n)
+        return 0;
+    dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
+    dap_ledger_t *l_ledger = l_net ? l_net->pub.ledger : NULL;
+    dap_hash_fast_t *l_hashes = DAP_NEW_Z_COUNT(dap_hash_fast_t, l_n);
+    dap_hash_fast_t *l_atoms = DAP_NEW_Z_COUNT(dap_hash_fast_t, l_n);
+    uint32_t *l_idxs = DAP_NEW_Z_COUNT(uint32_t, l_n);
+    uint8_t *l_state = DAP_NEW_Z_COUNT(uint8_t, l_n);      // 0 todo, 1 applied, 2 hopeless
+    if (!l_hashes || !l_atoms || !l_idxs || !l_state) {
+        log_it(L_CRITICAL, "%s", c_error_memory_alloc);
+        DAP_DELETE(l_hashes); DAP_DELETE(l_atoms); DAP_DELETE(l_idxs); DAP_DELETE(l_state);
+        return -1;
+    }
+    size_t l_parsed = 0;
+    for (uint16_t i = 0; i < l_n; ++i) {
+        if (!dap_chain_hash_fast_from_str(l_list[i], &l_hashes[l_parsed]))
+            continue;
+        if (dap_chain_cs_blocks_datum_location(a_chain, &l_hashes[l_parsed], &l_atoms[l_parsed], &l_idxs[l_parsed]))
+            l_state[l_parsed] = 2;             // no index record: nothing to locate it by
+        ++l_parsed;
+    }
+    size_t l_applied = 0, l_pending = l_parsed;
+    for (size_t i = 0; i < l_parsed; ++i)
+        if (l_state[i] == 2) --l_pending;
+    // Apply in block order: a parent lives in an earlier block than the child
+    // that spends it, so this is the dependency order the walk failed to see.
+    // A file whose numbers were reordered too still converges, one parent level
+    // per extra round.
+    dap_chain_cs_blocks_retry_key_t *l_keys = DAP_NEW_Z_COUNT(dap_chain_cs_blocks_retry_key_t, l_parsed);
+    if (l_keys) {
+        for (size_t i = 0; i < l_parsed; ++i) {
+            l_keys[i].idx = i;
+            l_keys[i].num = l_state[i] ? UINT64_MAX : dap_chain_cs_blocks_number_by_hash(a_chain, &l_atoms[i]);
+        }
+        qsort(l_keys, l_parsed, sizeof(*l_keys), s_replay_retry_key_cmp);
+    }
+    int l_rounds = 0;
+    while (l_pending && l_rounds < 64) {
+        size_t l_progress = 0;
+        ++l_rounds;
+        for (size_t k = 0; k < l_parsed; ++k) {
+            size_t i = l_keys ? l_keys[k].idx : k;
+            if (l_state[i]) continue;
+            dap_chain_datum_t *l_datum = NULL;
+            size_t l_datum_size = 0;
+            if (dap_chain_cs_blocks_datum_at(a_chain, &l_atoms[i], l_idxs[i], &l_datum, &l_datum_size)) {
+                l_state[i] = 2;
+                --l_pending;
+                continue;
+            }
+            dap_ledger_datum_iter_data_t l_index_data = {
+                .token_ticker = "0", .action = DAP_CHAIN_TX_TAG_ACTION_UNKNOWN,
+                .uid.uint64 = 0, .atom_hash = l_atoms[i] };
+            // Same context as the walk: trusted replay keys its bypasses on it.
+            dap_chain_net_replay_loader_push();
+            dap_chain_net_replay_note_block(dap_chain_cs_blocks_number_by_hash(a_chain, &l_atoms[i]));
+            int l_res = dap_chain_datum_add(a_chain, l_datum, l_datum_size, &l_hashes[i], &l_index_data);
+            dap_chain_net_replay_loader_pop();
+            if (!l_res || l_res == DAP_LEDGER_CHECK_ALREADY_CACHED) {
+                l_state[i] = 1;
+                ++l_applied;
+                ++l_progress;
+                --l_pending;
+                if (l_ledger)
+                    dap_ledger_replay_datum_recovered(l_ledger, &l_hashes[i]);
+            } else if (l_res != DAP_CHAIN_CS_VERIFY_CODE_TX_NO_PREVIOUS) {
+                // A different verdict now: the list is stale for this datum.
+                l_state[i] = 2;
+                --l_pending;
+                if (l_applied + 8 < l_parsed)
+                    log_it(L_WARNING, "Replay retry: datum %s still rejected, code %d",
+                           dap_hash_fast_to_str_static(&l_hashes[i]), l_res);
+            }
+        }
+        if (!l_progress)
+            break;
+    }
+    size_t l_still = 0, l_named = 0;
+    for (size_t i = 0; i < l_parsed; ++i)
+        if (l_state[i] != 1) {
+            ++l_still;
+            if (l_named++ < 8)
+                log_it(L_WARNING, "Replay retry: datum %s from block %s not applied (code 24 persists)",
+                       dap_hash_fast_to_str_static(&l_hashes[i]),
+                       dap_hash_fast_to_str_static(&l_atoms[i]));
+        }
+    log_it(l_still ? L_WARNING : L_NOTICE,
+           "Replay retry: %zu of %zu listed datums applied after the walk in %d round(s), %zu left rejected",
+           l_applied, l_parsed, l_rounds, l_still);
+    DAP_DELETE(l_hashes);
+    DAP_DELETE(l_atoms);
+    DAP_DELETE(l_idxs);
+    DAP_DELETE(l_state);
+    DAP_DELETE(l_keys);
+    return (int)l_applied;
+}
+
 int dap_chain_cs_blocks_state_info(dap_chain_t *a_chain, char *a_buf, size_t a_buf_size)
 {
     if (!a_chain)

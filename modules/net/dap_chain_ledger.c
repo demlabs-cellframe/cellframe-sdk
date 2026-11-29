@@ -5518,6 +5518,26 @@ void dap_ledger_replay_mark_intrinsic(const dap_hash_fast_t *a_datum_hash)
         s_replay_intrinsic_add(a_datum_hash);
 }
 
+// A datum that failed during the walk and was applied afterwards (deferred
+// replay of [ledger] replay_retry_list) is not a failure any more: take it out
+// of the tally the save reports, in the bucket it was counted in.
+void dap_ledger_replay_datum_recovered(dap_ledger_t *a_ledger, const dap_hash_fast_t *a_datum_hash)
+{
+    if (!a_ledger)
+        return;
+    if (a_datum_hash && s_replay_intrinsic_has(a_datum_hash)) {
+        uint64_t l_was = atomic_load(&s_replay_fail_intrinsic);
+        if (l_was)
+            atomic_fetch_sub(&s_replay_fail_intrinsic, 1);
+        return;
+    }
+    uint64_t l_was = atomic_load(&s_replay_fail_our_loss);
+    if (l_was)
+        atomic_fetch_sub(&s_replay_fail_our_loss, 1);
+    if (atomic_load(&s_replay_fail_our_loss) == 0)
+        dap_ledger_replay_fail_reset(a_ledger);
+}
+
 void dap_ledger_replay_fail_class_counts(uint64_t *a_our_loss, uint64_t *a_intrinsic)
 {
     if (a_our_loss)

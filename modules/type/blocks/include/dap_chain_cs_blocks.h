@@ -126,6 +126,12 @@ int dap_chain_cs_blocks_state_info(dap_chain_t *a_chain, char *a_buf, size_t a_b
 // to store atom links and to attach restored datums lazily.
 int dap_chain_cs_blocks_datum_location(dap_chain_t *a_chain, const dap_hash_fast_t *a_hash,
                                        dap_chain_hash_fast_t *a_atom_hash, uint32_t *a_datum_idx);
+// Deferred replay of [ledger] replay_retry_list: the datums the legacy fleet's
+// ledgers carry but this replay rejected (the chain file keeps atoms in arrival
+// order, so a child can be replayed before its parent). Applied after the walk,
+// in dependency rounds. Returns the number of datums applied; 0 when the list is
+// absent or empty.
+int dap_chain_cs_blocks_replay_retry(dap_chain_t *a_chain);
 // Datum bytes by location (block hash + ordinal), without a chain scan. Returns
 // 0 and a pointer valid for the block cache lifetime; -2 when the block is not
 // in the cache/index (the caller may fall back to reading the cell file).

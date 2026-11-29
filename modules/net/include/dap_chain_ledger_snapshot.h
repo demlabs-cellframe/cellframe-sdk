@@ -177,6 +177,13 @@ void dap_ledger_replay_mark_intrinsic(const dap_hash_fast_t *a_datum_hash);
 void dap_ledger_replay_fail_reset(dap_ledger_t *a_ledger);
 
 /**
+ * @brief Drop one failure from the replay tally: the datum was applied later by
+ *        the deferred replay of [ledger] replay_retry_list, so it is not a
+ *        datum this ledger lost. Clears the holdback when nothing is left.
+ */
+void dap_ledger_replay_datum_recovered(dap_ledger_t *a_ledger, const dap_hash_fast_t *a_datum_hash);
+
+/**
  * @brief Suppress snapshot saves while a chain-state datum rebuild is
  *        re-applying blocks to the ledger; call dap_ledger_rebuild_end() when
  *        it finishes (also on the error paths).
