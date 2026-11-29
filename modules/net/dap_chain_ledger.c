@@ -9742,22 +9742,14 @@ void dap_ledger_load_end(dap_ledger_t *a_ledger)
     // -12 and a full rescan, repeating after every scan).
     for (dap_chain_t *l_c = a_ledger->net ? a_ledger->net->pub.chains : NULL; l_c; l_c = l_c->next) {
         dap_chain_cs_blocks_state_flush(l_c);
-        // A load that ended without a restored block index leaves the datum
-        // index empty: the snapshot written right after would carry no atom
-        // links, and the next no-scan start would be back to unavailable
-        // datums - the exact cycle that took 0-rpc weeks to notice. Rebuild the
-        // index from the in-memory block cache; the datums are already applied,
-        // so this is bookkeeping (already-cached transactions are no-ops), not
-        // a second replay. Runs once per node: the scan itself re-indexes the
-        // sidecar, and a restored index skips this branch.
-        const char *l_cs_type = dap_chain_get_cs_type(l_c);
-        if (l_cs_type && !dap_strcmp(l_cs_type, "esbocs")
-                && !dap_chain_cs_blocks_index_was_restored(l_c)) {
-            log_it(L_NOTICE, "Chain %s: the load ended without a restored block index -"
-                   " rebuilding the datum index from the block cache so the snapshot"
-                   " carries complete atom links", l_c->name);
-            dap_chain_cs_blocks_state_rebuild(l_c);
-        }
+        // No "rebuild the datum index after the load" here: the walk indexes
+        // every datum it applies (s_add_atom_datums), so a scan's index is
+        // already complete. A datum-index rebuild REPLAYS the datums against
+        // the finished ledger instead - a transaction the walk rightly rejected
+        // (its parent's block is later in the chain) is then accepted, its out
+        // is marked spent, the legitimate spender fails with "double spend", and
+        // a collector cascade follows: measured on Backbone as 44k rejections
+        // and a ledger that drifted from the network.
     }
     dap_chain_net_tx_replay_summary();
     {
