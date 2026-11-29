@@ -276,6 +276,12 @@ typedef struct dap_ledger_private {
     // Snapshot cache ([ledger] snapshot_cache): periodic flat-file dumps of the
     // ledger state replace the GlobalDB txs/balances cache groups entirely
     bool snapshot_mode;
+    // Historical double-spend tolerance, per listed datum only
+    // ([ledger] accept_double_spend_list in the chain config): a spend of an
+    // already-spent output is accepted for exactly these transactions - the
+    // ones the legacy fleet applied and this ledger rejected. Nothing else is
+    // grandfathered. See s_accept_spent_out().
+    dap_ledger_hal_item_t *accept_ds_items;
     dap_interval_timer_t snapshot_save_timer;
     uint32_t snapshot_interval_sec;
     // Chain-scan skip: a restored snapshot anchored at block N makes blocks
@@ -820,6 +826,20 @@ bool dap_ledger_datum_is_blacklisted(dap_ledger_t *a_ledger, dap_hash_fast_t a_h
     bool l_hit = s_hal_contains(a_ledger, PVT(a_ledger)->hrl_items, &a_hash);
     debug_if(s_debug_more && l_hit, L_MSG, "Datum %s is blacklisted", dap_hash_fast_to_str_static(&a_hash));
     return l_hit;
+}
+
+// Historical double-spend tolerance ("what happened stays"), datum-scoped: a
+// spend of an already-spent output is accepted ONLY for the transactions listed
+// in [ledger] accept_double_spend_list - the ones the legacy fleet applied and
+// this ledger rejected. Both sides of that old double spend keep their effects,
+// so no holder loses funds that some node once credited; the value of the
+// contested output is counted twice, which the operator accepts over dropping
+// anyone's funds. Universally rejected datums stay rejected: the list names
+// the divergent set, not the whole history.
+static bool s_accept_spent_out(dap_ledger_t *a_ledger, const dap_hash_fast_t *a_tx_hash)
+{
+    return a_ledger && a_tx_hash && PVT(a_ledger)->accept_ds_items
+            && s_hal_contains(a_ledger, PVT(a_ledger)->accept_ds_items, a_tx_hash);
 }
 
 inline static dap_ledger_token_item_t *s_ledger_find_token(dap_ledger_t *a_ledger, const char *a_token_ticker)
@@ -5393,6 +5413,28 @@ void dap_ledger_replay_datum_failed_ex(dap_ledger_t *a_ledger, uint64_t a_block_
     dap_hash_fast_t l_datum_hash = {};
     dap_chain_datum_calc_hash(a_datum, &l_datum_hash);
 
+    // Full failure dump for the spent/prev classes only (DAP_REPLAY_FAIL_DUMP=
+    // <path>): one line per rejected transaction - block, code, hash. The
+    // bounded log names the first few; deriving the divergent set (what the
+    // legacy fleet applied and this ledger rejected) needs all of them.
+    if (a_code == DAP_LEDGER_TX_CHECK_OUT_ITEM_ALREADY_USED
+            || a_code == DAP_CHAIN_CS_VERIFY_CODE_TX_NO_PREVIOUS) {
+        static const char *s_dump_path = NULL;
+        static bool s_dump_init = false;
+        if (!s_dump_init) {
+            s_dump_path = getenv("DAP_REPLAY_FAIL_DUMP");
+            s_dump_init = true;
+        }
+        if (s_dump_path && *s_dump_path) {
+            FILE *l_f = fopen(s_dump_path, "a");
+            if (l_f) {
+                fprintf(l_f, "%" DAP_UINT64_FORMAT_U " %d %s\n", a_block_num, a_code,
+                        dap_hash_fast_to_str_static(&l_datum_hash));
+                fclose(l_f);
+            }
+        }
+    }
+
     // Local emergency, never a chain verdict: the ledger knows the parent but
     // cannot produce its datum body. Holding the anchor back would re-run the
     // same failure on every start, and anchoring at the tip would persist an
@@ -6204,8 +6246,7 @@ dap_ledger_t *dap_ledger_create(dap_chain_net_t *a_net, uint16_t a_flags)
         // until the equivalence runner has compared a scan-only replica with a
         // snapshot-restored one.
         l_ledger_pvt->snapshot_full_apply =
-                dap_config_get_item_bool_default(g_config, "ledger", "snapshot_full_apply", true);
-        log_it(L_NOTICE, "Ledger snapshot cache enabled (save interval %u s, full apply %s)",
+                dap_config_get_item_bool_default(g_config, "ledger", "snapshot_full_apply", true);        log_it(L_NOTICE, "Ledger snapshot cache enabled (save interval %u s, full apply %s)",
                l_ledger_pvt->snapshot_interval_sec, l_ledger_pvt->snapshot_full_apply ? "on" : "off");
     }
     if (l_ledger_pvt->threshold_enabled)
@@ -6238,6 +6279,20 @@ dap_ledger_t *dap_ledger_create(dap_chain_net_t *a_net, uint16_t a_flags)
             l_item->chain_id = l_chain->id.uint64;
             HASH_ADD(hh, l_ledger_pvt->hal_items, hash, sizeof(dap_hash_fast_t), l_item);
         }
+        // Datum-scoped historical double-spend tolerance: each listed
+        // transaction may spend an already-spent output (see s_accept_spent_out).
+        uint16_t l_ds_size = 0;
+        const char **l_ds_list = dap_config_get_array_str(l_chain->config, "ledger", "accept_double_spend_list", &l_ds_size);
+        for (i = 0; i < l_ds_size; ++i) {
+            dap_ledger_hal_item_t *l_item = DAP_NEW_Z(dap_ledger_hal_item_t);
+            dap_chain_hash_fast_from_str(l_ds_list[i], &l_item->hash);
+            l_item->chain_id = l_chain->id.uint64;
+            HASH_ADD(hh, l_ledger_pvt->accept_ds_items, hash, sizeof(dap_hash_fast_t), l_item);
+        }
+        if (l_ds_size)
+            log_it(L_WARNING, "Chain %s.%s: %d transaction(s) in accept_double_spend_list -"
+                   " their historical double-spend rejections are tolerated", a_net->pub.name,
+                   l_chain->name, l_ds_size);
         log_it(L_DEBUG, "Chain %s.%s has %d datums in HAL and %d datums in HRL", a_net->pub.name, l_chain->name, l_whitelist_size, l_blacklist_size);
 
     }
@@ -8112,6 +8167,19 @@ static int s_tx_cache_check(dap_ledger_t *a_ledger,
                 l_err_num = DAP_CHAIN_CS_VERIFY_CODE_TX_NO_PREVIOUS;
                 break;
             } else if (l_item_out->cache_data.ts_spent && !a_check_for_removing) {
+                // Historical tolerance: keep both sides of the old double
+                // spend. Without the rejection below the input is accepted as
+                // if it were free, the transaction's own outs are created and
+                // its recipients keep what the network once credited them.
+                if (s_accept_spent_out(a_ledger, a_tx_hash)) {
+                    static _Atomic uint32_t s_tol_all_spent_logged;
+                    if (atomic_fetch_add(&s_tol_all_spent_logged, 1) < 64)
+                        log_it(L_WARNING, "Historical double spend tolerated at block %"
+                               DAP_UINT64_FORMAT_U ": tx %s spends previous %s whose every out"
+                               " is already spent - accepted (accept_spent_outs_below)",
+                               dap_chain_net_replay_block_num(),
+                               dap_hash_fast_to_str_static(a_tx_hash), l_tx_prev_hash_str);
+                } else {
                 l_err_num = DAP_LEDGER_TX_CHECK_OUT_ITEM_ALREADY_USED;
                 debug_if(s_debug_more, L_WARNING, "All 'out' items of previous tx %s were already spent", l_tx_prev_hash_str);
                 char l_spent_by[DAP_CHAIN_HASH_FAST_STR_SIZE * 3 + 4] = {0};
@@ -8129,6 +8197,7 @@ static int s_tx_cache_check(dap_ledger_t *a_ledger,
                             (uint64_t)l_item_out->cache_data.ts_spent, l_item_out->cache_data.n_outs,
                             l_spent_by[0] ? l_spent_by : "-");
                 break;
+                }   // else: tolerated historical double spend (accept_spent_outs_below)
             }
             l_bound_item->prev_item = l_item_out;
             l_bound_item->prev_out_idx = l_tx_prev_out_idx;
@@ -8138,6 +8207,19 @@ static int s_tx_cache_check(dap_ledger_t *a_ledger,
             // 2. Check if out in previous transaction has spent
             dap_hash_fast_t l_spender = {};
             if (s_ledger_tx_hash_is_used_out_item(l_item_out, l_tx_prev_out_idx, &l_spender) && !a_check_for_removing) {
+                if (s_accept_spent_out(a_ledger, a_tx_hash)) {
+                    // Same historical tolerance as above: the contested out is
+                    // spent by an old double-spend counterpart; accept this
+                    // spender too so its recipients keep their funds.
+                    static _Atomic uint32_t s_tol_out_spent_logged;
+                    if (atomic_fetch_add(&s_tol_out_spent_logged, 1) < 64)
+                        log_it(L_WARNING, "Historical double spend tolerated at block %"
+                               DAP_UINT64_FORMAT_U ": tx %s re-spends out %u of %s already"
+                               " spent - accepted (accept_spent_outs_below)",
+                               dap_chain_net_replay_block_num(),
+                               dap_hash_fast_to_str_static(a_tx_hash), l_tx_prev_out_idx,
+                               l_tx_prev_hash_str);
+                } else {
                 l_err_num = DAP_LEDGER_TX_CHECK_OUT_ITEM_ALREADY_USED;
                 char l_hash[DAP_CHAIN_HASH_FAST_STR_SIZE];
                 dap_chain_hash_fast_to_str(&l_spender, l_hash, sizeof(l_hash));
@@ -8146,6 +8228,7 @@ static int s_tx_cache_check(dap_ledger_t *a_ledger,
                             "tx %s: out %u of previous %s already spent by %s",
                             dap_hash_fast_to_str_static(a_tx_hash), l_tx_prev_out_idx, l_tx_prev_hash_str, l_hash);
                 break;
+                }
             }
 
             // 3. Check if UTXO is blocked in token-specific blocklist (UTXO blocking mechanism)

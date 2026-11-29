@@ -49,6 +49,12 @@
 // the pending queue the restart path avoids.
 static _Thread_local bool s_no_datum_notify;
 
+// Where the current datum application comes from (walk / live / fork-switch /
+// rebuild), set by the call sites and printed by the DAP_APPLY_TRACE_HASH
+// diagnostics. "The walk applied it out of order" needs the path name as
+// evidence, not a hypothesis.
+static _Thread_local const char *s_apply_src;
+
 
 
 #ifndef DAP_CHAIN_BLOCKS_TEST
@@ -2321,6 +2327,39 @@ static int s_add_atom_datums(dap_chain_cs_blocks_t *a_blocks, dap_chain_block_ca
 
         int l_res = dap_chain_datum_add(a_blocks->chain, l_datum, l_datum_size, l_datum_hash, &l_datum_index_data);
 
+        // Targeted replay trace (DAP_APPLY_TRACE_HASH=<hex>[,<hex>…], hash
+        // prefixes without 0x): names the block whose atom carried the datum
+        // and the ledger's answer. Without it "the walk applied it out of
+        // order" is a guess - the block number is the evidence.
+        {
+            static const char *s_trace_env = NULL;
+            static bool s_trace_init = false;
+            if (!s_trace_init) {
+                s_trace_env = getenv("DAP_APPLY_TRACE_HASH");
+                s_trace_init = true;
+            }
+            if (s_trace_env && *s_trace_env) {
+                const char *l_hs = dap_hash_fast_to_str_static(l_datum_hash);
+                const char *l_hex = l_hs + (l_hs[0] == '0' && l_hs[1] == 'x' ? 2 : 0);
+                const char *l_p = s_trace_env;
+                while (*l_p) {
+                    const char *l_comma = strchr(l_p, ',');
+                    size_t l_len = l_comma ? (size_t)(l_comma - l_p) : strlen(l_p);
+                    if (l_len && !strncasecmp(l_hex, l_p, l_len)) {
+                        log_it(L_CRITICAL, "APPLY TRACE: datum %s from block %" DAP_UINT64_FORMAT_U
+                               " (replay pos %" DAP_UINT64_FORMAT_U ") via %s -> %d",
+                               l_hs, a_block_cache->block_number,
+                               dap_chain_net_replay_block_num(),
+                               s_apply_src ? s_apply_src : "?", l_res);
+                        break;
+                    }
+                    if (!l_comma)
+                        break;
+                    l_p = l_comma + 1;
+                }
+            }
+        }
+
         bool l_tx_already_cached = l_datum->header.type_id == DAP_CHAIN_DATUM_TX
                 && l_res == DAP_LEDGER_CHECK_ALREADY_CACHED;
         if (!l_tx_already_cached)
@@ -2543,6 +2582,7 @@ static bool s_select_longest_branch(dap_chain_cs_blocks_t * a_blocks, dap_chain_
                 HASH_ADD(hh, PVT(l_blocks)->blocks, block_hash, sizeof(l_curr_atom->block_hash), l_curr_atom);
                 HASH_ADD_BYHASHVALUE(hh2, PVT(l_blocks)->blocks_num, block_number, sizeof(l_curr_atom->block_number), l_curr_atom->block_number, l_curr_atom);
                 debug_if(s_debug_more, L_DEBUG, "Verified atom %p: ACCEPTED", l_curr_atom);
+                s_apply_src = "fork-switch";
                 s_add_atom_datums_load(l_blocks, l_curr_atom, NULL);
                 dap_chain_atom_notify(a_cell, &l_curr_atom->block_hash, (byte_t*)l_curr_atom->block, l_curr_atom->block_size, l_curr_atom->block->hdr.ts_created);
                 ++l_main_blocks_cnt;
@@ -2563,6 +2603,7 @@ static bool s_select_longest_branch(dap_chain_cs_blocks_t * a_blocks, dap_chain_
                 HASH_ADD(hh, PVT(l_blocks)->blocks, block_hash, sizeof(l_curr_atom->block_hash), l_curr_atom);
                 HASH_ADD_BYHASHVALUE(hh2, PVT(l_blocks)->blocks_num, block_number, sizeof(l_curr_atom->block_number), l_curr_atom->block_number, l_curr_atom);
                 debug_if(s_debug_more, L_DEBUG, "Verified atom %p: ACCEPTED", l_curr_atom);
+                s_apply_src = "fork-switch";
                 s_add_atom_datums_load(l_blocks, l_curr_atom, NULL);
                 dap_chain_atom_notify(a_cell, &l_curr_atom->block_hash, (byte_t*)l_curr_atom->block, l_curr_atom->block_size, l_curr_atom->block->hdr.ts_created);
                 HASH_DEL(new_main_branch, l_item);
@@ -3537,6 +3578,7 @@ static dap_chain_atom_verify_res_t s_callback_atom_add(dap_chain_t * a_chain, da
                 dap_rpc_cache_invalidate_prefix_name("tx_history", "all-tip|");
                 dap_rpc_cache_invalidate_prefix_name("block_list", "tip|");
                 debug_if(s_debug_more, L_DEBUG, "Verified atom %p: ACCEPTED", a_atom);
+                s_apply_src = "walk";
                 s_add_atom_datums_load(l_blocks, l_block_cache, &l_block_prev_hash);
                 dap_chain_atom_notify(l_cell, &l_block_cache->block_hash, (byte_t*)l_block, a_atom_size, l_block->hdr.ts_created);
                 dap_chain_atom_add_from_threshold(a_chain);
@@ -3643,6 +3685,7 @@ static dap_chain_atom_verify_res_t s_callback_atom_add(dap_chain_t * a_chain, da
             ++PVT(l_blocks)->blocks_count;
             s_chain_state_note_block(l_blocks, l_block_cache, true);
             debug_if(s_debug_more, L_DEBUG, "Verified atom %p: ACCEPTED", a_atom);
+            s_apply_src = "live";
             s_add_atom_datums_load(l_blocks, l_block_cache, NULL);
             dap_chain_atom_notify(l_cell, &l_block_cache->block_hash, (byte_t*)l_block, a_atom_size, l_block->hdr.ts_created);
             dap_chain_atom_add_from_threshold(a_chain);
