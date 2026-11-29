@@ -8176,7 +8176,7 @@ static int s_tx_cache_check(dap_ledger_t *a_ledger,
                     if (atomic_fetch_add(&s_tol_all_spent_logged, 1) < 64)
                         log_it(L_WARNING, "Historical double spend tolerated at block %"
                                DAP_UINT64_FORMAT_U ": tx %s spends previous %s whose every out"
-                               " is already spent - accepted (accept_spent_outs_below)",
+                               " is already spent - accepted (accept_double_spend_list)",
                                dap_chain_net_replay_block_num(),
                                dap_hash_fast_to_str_static(a_tx_hash), l_tx_prev_hash_str);
                 } else {
@@ -8197,7 +8197,7 @@ static int s_tx_cache_check(dap_ledger_t *a_ledger,
                             (uint64_t)l_item_out->cache_data.ts_spent, l_item_out->cache_data.n_outs,
                             l_spent_by[0] ? l_spent_by : "-");
                 break;
-                }   // else: tolerated historical double spend (accept_spent_outs_below)
+                }   // else: tolerated historical double spend (accept_double_spend_list)
             }
             l_bound_item->prev_item = l_item_out;
             l_bound_item->prev_out_idx = l_tx_prev_out_idx;
@@ -8215,7 +8215,7 @@ static int s_tx_cache_check(dap_ledger_t *a_ledger,
                     if (atomic_fetch_add(&s_tol_out_spent_logged, 1) < 64)
                         log_it(L_WARNING, "Historical double spend tolerated at block %"
                                DAP_UINT64_FORMAT_U ": tx %s re-spends out %u of %s already"
-                               " spent - accepted (accept_spent_outs_below)",
+                               " spent - accepted (accept_double_spend_list)",
                                dap_chain_net_replay_block_num(),
                                dap_hash_fast_to_str_static(a_tx_hash), l_tx_prev_out_idx,
                                l_tx_prev_hash_str);
