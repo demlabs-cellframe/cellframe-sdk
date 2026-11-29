@@ -3291,8 +3291,8 @@ int dap_chain_cs_blocks_replay_retry(dap_chain_t *a_chain)
     }
     size_t l_parsed = 0;
     for (uint16_t i = 0; i < l_n; ++i) {
-        if (!dap_chain_hash_fast_from_str(l_list[i], &l_hashes[l_parsed]))
-            continue;
+        if (dap_chain_hash_fast_from_str(l_list[i], &l_hashes[l_parsed]))
+            continue;                          // 0 = parsed, non-zero = rejected string
         if (dap_chain_cs_blocks_datum_location(a_chain, &l_hashes[l_parsed], &l_atoms[l_parsed], &l_idxs[l_parsed]))
             l_state[l_parsed] = 2;             // no index record: nothing to locate it by
         ++l_parsed;
@@ -3339,7 +3339,10 @@ int dap_chain_cs_blocks_replay_retry(dap_chain_t *a_chain)
                 ++l_applied;
                 ++l_progress;
                 --l_pending;
-                if (l_ledger)
+                // Only a datum this walk rejected is in the replay tally: an
+                // already-cached one was never counted, and dropping a failure
+                // for it would hide another datum's loss.
+                if (l_ledger && l_res != DAP_LEDGER_CHECK_ALREADY_CACHED)
                     dap_ledger_replay_datum_recovered(l_ledger, &l_hashes[i]);
             } else if (l_res != DAP_CHAIN_CS_VERIFY_CODE_TX_NO_PREVIOUS) {
                 // A different verdict now: the list is stale for this datum.
@@ -3363,8 +3366,8 @@ int dap_chain_cs_blocks_replay_retry(dap_chain_t *a_chain)
                        dap_hash_fast_to_str_static(&l_atoms[i]));
         }
     log_it(l_still ? L_WARNING : L_NOTICE,
-           "Replay retry: %zu of %zu listed datums applied after the walk in %d round(s), %zu left rejected",
-           l_applied, l_parsed, l_rounds, l_still);
+           "Replay retry [%s.%s]: %zu of %zu listed datums applied after the walk in %d round(s), %zu left rejected",
+           a_chain->net_name, a_chain->name, l_applied, l_parsed, l_rounds, l_still);
     DAP_DELETE(l_hashes);
     DAP_DELETE(l_atoms);
     DAP_DELETE(l_idxs);
