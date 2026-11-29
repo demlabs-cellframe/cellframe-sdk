@@ -5450,7 +5450,7 @@ void dap_ledger_replay_datum_failed_ex(dap_ledger_t *a_ledger, uint64_t a_block_
         // finding the reason means walking the log of a replay that takes an hour.
         // The first few are enough - the earliest one is the interesting one.
         static _Atomic uint32_t s_our_loss_listed;
-        if (atomic_fetch_add(&s_our_loss_listed, 1) < 16)
+        if (atomic_fetch_add(&s_our_loss_listed, 1) < 512)
             log_it(L_WARNING, "Ledger: block %" DAP_UINT64_FORMAT_U " datum %s failed (code %d)"
                    " - classified as our loss (not a shared verdict)",
                    a_block_num, dap_hash_fast_to_str_static(&l_datum_hash), a_code);
@@ -8104,7 +8104,7 @@ static int s_tx_cache_check(dap_ledger_t *a_ledger,
                 // Keep a flat list of the first few so the exact hash is on record.
                 {
                     static _Atomic uint32_t s_no_prev_listed;
-                    if (atomic_fetch_add(&s_no_prev_listed, 1) < 64)
+                    if (atomic_fetch_add(&s_no_prev_listed, 1) < 512)
                         log_it(L_WARNING, "REPLAY NOPREV block %" DAP_UINT64_FORMAT_U ": tx %s prev %s",
                                dap_chain_net_replay_block_num(), dap_hash_fast_to_str_static(a_tx_hash),
                                l_tx_prev_hash_str);

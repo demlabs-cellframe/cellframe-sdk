@@ -2086,6 +2086,18 @@ static void s_callback_cs_blocks_purge(dap_chain_t *a_chain)
 
 static int s_add_atom_datums(dap_chain_cs_blocks_t *a_blocks, dap_chain_block_cache_t *a_block_cache);
 
+// Block-number order for batch datum application. Every replay path that walks
+// a HASH table of cached blocks must sort by this before applying datums: the
+// ledger is written in block order, and a spender verified before its parent's
+// block accepts an output of a "future" block (see the fork-switch comment).
+static int s_block_cache_num_cmp(const void *a_a, const void *a_b)
+{
+    const dap_chain_block_cache_t *l_a = *(dap_chain_block_cache_t * const *)a_a;
+    const dap_chain_block_cache_t *l_b = *(dap_chain_block_cache_t * const *)a_b;
+    return l_a->block_number < l_b->block_number ? -1
+            : (l_a->block_number > l_b->block_number ? 1 : 0);
+}
+
 /* Snapshot chain-scan skip: with the feature compiled in, the load path accepts
  * blocks at or below the ledger snapshot position WITHOUT re-running their
  * verification (see s_snapshot_zone_at); their datums still flow into the
@@ -2165,9 +2177,28 @@ static int s_add_atom_datums_maybe_skip(dap_chain_cs_blocks_t *a_blocks,
                a_block_cache->block_number);
         dap_ledger_purge(l_ledger, false);
         dap_chain_block_cache_t *l_bitem = NULL, *l_btmp = NULL;
-        HASH_ITER(hh, PVT(a_blocks)->blocks, l_bitem, l_btmp) {
-            s_add_atom_datums(a_blocks, l_bitem);
+        // Block order, not hash order: the rebuilt ledger must carry the same
+        // verdicts a block-ordered replay produces (see s_block_cache_num_cmp).
+        size_t l_rebuild_n = HASH_COUNT(PVT(a_blocks)->blocks), l_rebuild_ok = 0;
+        dap_chain_block_cache_t **l_rebuild_atoms = l_rebuild_n
+                ? DAP_NEW_Z_COUNT(dap_chain_block_cache_t *, l_rebuild_n) : NULL;
+        if (l_rebuild_atoms) {
+            HASH_ITER(hh, PVT(a_blocks)->blocks, l_bitem, l_btmp) {
+                if (l_rebuild_ok == l_rebuild_n)
+                    break;
+                l_rebuild_atoms[l_rebuild_ok++] = l_bitem;
+            }
+            qsort(l_rebuild_atoms, l_rebuild_ok, sizeof(*l_rebuild_atoms), s_block_cache_num_cmp);
+            for (size_t i = 0; i < l_rebuild_ok; ++i)
+                s_add_atom_datums(a_blocks, l_rebuild_atoms[i]);
+        } else {
+            log_it(L_CRITICAL, "Snapshot skip: no memory for the block-order array (%zu atoms)"
+                   " - rebuilding in hash order, ledger verdicts may drift", l_rebuild_n);
+            HASH_ITER(hh, PVT(a_blocks)->blocks, l_bitem, l_btmp) {
+                s_add_atom_datums(a_blocks, l_bitem);
+            }
         }
+        DAP_DEL_Z(l_rebuild_atoms);
         return 0;
     }
     log_it(L_NOTICE, "SNAPSHOT SKIP: continuity OK at block %"DAP_UINT64_FORMAT_U
@@ -2483,22 +2514,63 @@ static bool s_select_longest_branch(dap_chain_cs_blocks_t * a_blocks, dap_chain_
             dap_chain_atom_remove_notify(a_blocks->chain, l_curr_atom->block->hdr.cell_id, l_prev_block_timestamp);
         }
         // Next we add all atoms from new main branch into blockchain 
-        // and their datums into storages and remove old HT with former forked atoms
+        // and their datums into storages and remove old HT with former forked atoms.
+        // The branch table is keyed by block hash, so a plain hash walk applies
+        // the datums in hash order, not in block order. A spender could then be
+        // verified before its parent's block and accept an output of a "future"
+        // block; that acceptance marks the out spent and locks the legitimate
+        // spender out. Backbone blocks 576376/576433 did exactly that: the
+        // collector in 576376 spends reward cond outputs created in 576433, and
+        // every collector after it failed with "double spend attempt" (44k
+        // rejections, balances drifted from the network). Apply strictly by
+        // block number - the order the ledger is written in.
         dap_chain_block_forked_branch_atoms_table_t *new_main_branch = l_longest_branch_cache_ptr->forked_branch_atoms,
                                                     *l_temp = NULL, *l_item = NULL;
-
-        HASH_ITER(hh, new_main_branch, l_item, l_temp){
-            dap_chain_block_cache_t *l_curr_atom = l_item->block_cache;
-            ++PVT(l_blocks)->blocks_count;
-            HASH_ADD(hh, PVT(l_blocks)->blocks, block_hash, sizeof(l_curr_atom->block_hash), l_curr_atom);
-            HASH_ADD_BYHASHVALUE(hh2, PVT(l_blocks)->blocks_num, block_number, sizeof(l_curr_atom->block_number), l_curr_atom->block_number, l_curr_atom);
-            debug_if(s_debug_more, L_DEBUG, "Verified atom %p: ACCEPTED", l_curr_atom);
-            s_add_atom_datums_load(l_blocks, l_curr_atom, NULL);
-            dap_chain_atom_notify(a_cell, &l_curr_atom->block_hash, (byte_t*)l_curr_atom->block, l_curr_atom->block_size, l_curr_atom->block->hdr.ts_created);
-            HASH_DEL(new_main_branch, l_item);
-            DAP_DELETE(l_item);
-            l_main_blocks_cnt++;
+        size_t l_branch_n = HASH_COUNT(new_main_branch);
+        dap_chain_block_cache_t **l_branch_atoms = l_branch_n
+                ? DAP_NEW_Z_COUNT(dap_chain_block_cache_t *, l_branch_n) : NULL;
+        size_t l_branch_ok = 0;
+        if (l_branch_atoms) {
+            HASH_ITER(hh, new_main_branch, l_item, l_temp) {
+                if (l_branch_ok == l_branch_n)
+                    break;
+                l_branch_atoms[l_branch_ok++] = l_item->block_cache;
+            }
+            qsort(l_branch_atoms, l_branch_ok, sizeof(*l_branch_atoms), s_block_cache_num_cmp);
+            for (size_t i = 0; i < l_branch_ok; ++i) {
+                dap_chain_block_cache_t *l_curr_atom = l_branch_atoms[i];
+                ++PVT(l_blocks)->blocks_count;
+                HASH_ADD(hh, PVT(l_blocks)->blocks, block_hash, sizeof(l_curr_atom->block_hash), l_curr_atom);
+                HASH_ADD_BYHASHVALUE(hh2, PVT(l_blocks)->blocks_num, block_number, sizeof(l_curr_atom->block_number), l_curr_atom->block_number, l_curr_atom);
+                debug_if(s_debug_more, L_DEBUG, "Verified atom %p: ACCEPTED", l_curr_atom);
+                s_add_atom_datums_load(l_blocks, l_curr_atom, NULL);
+                dap_chain_atom_notify(a_cell, &l_curr_atom->block_hash, (byte_t*)l_curr_atom->block, l_curr_atom->block_size, l_curr_atom->block->hdr.ts_created);
+                ++l_main_blocks_cnt;
+            }
+            HASH_ITER(hh, new_main_branch, l_item, l_temp) {
+                HASH_DEL(new_main_branch, l_item);
+                DAP_DELETE(l_item);
+            }
+        } else {
+            // No memory for the ordering array: keep the hash order rather than
+            // dropping the branch, and say so loudly - verdicts may drift.
+            log_it(L_CRITICAL, "Fork switch: no memory for the block-order array (%zu atoms)"
+                   " - applying the branch in hash order, ledger verdicts may drift",
+                   l_branch_n);
+            HASH_ITER(hh, new_main_branch, l_item, l_temp){
+                dap_chain_block_cache_t *l_curr_atom = l_item->block_cache;
+                ++PVT(l_blocks)->blocks_count;
+                HASH_ADD(hh, PVT(l_blocks)->blocks, block_hash, sizeof(l_curr_atom->block_hash), l_curr_atom);
+                HASH_ADD_BYHASHVALUE(hh2, PVT(l_blocks)->blocks_num, block_number, sizeof(l_curr_atom->block_number), l_curr_atom->block_number, l_curr_atom);
+                debug_if(s_debug_more, L_DEBUG, "Verified atom %p: ACCEPTED", l_curr_atom);
+                s_add_atom_datums_load(l_blocks, l_curr_atom, NULL);
+                dap_chain_atom_notify(a_cell, &l_curr_atom->block_hash, (byte_t*)l_curr_atom->block, l_curr_atom->block_size, l_curr_atom->block->hdr.ts_created);
+                HASH_DEL(new_main_branch, l_item);
+                DAP_DELETE(l_item);
+                l_main_blocks_cnt++;
+            }
         }
+        DAP_DEL_Z(l_branch_atoms);
         a_notify->pending = true;
         a_notify->block_before_fork_hash = a_bcache->block_hash;
         a_notify->reverted_blocks_list = l_reverted_blocks_list;
@@ -3329,6 +3401,11 @@ int dap_chain_cs_blocks_state_rebuild(dap_chain_t *a_chain)
         l_blocks_arr[l_count++] = l_bc;
     }
     s_blocks_unlock(PVT(l_blocks));
+    // Block order, not the hash-table order the collection above walked: the
+    // rebuilt index and the re-applied verdicts must match a block-ordered
+    // replay (see s_block_cache_num_cmp).
+    if (l_count > 1)
+        qsort(l_blocks_arr, l_count, sizeof(*l_blocks_arr), s_block_cache_num_cmp);
     dap_ledger_t *l_ledger = dap_chain_net_by_id(a_chain->net_id)->pub.ledger;
     dap_ledger_rebuild_begin(l_ledger);
     uint64_t l_tx_count = 0;
