@@ -5413,12 +5413,12 @@ void dap_ledger_replay_datum_failed_ex(dap_ledger_t *a_ledger, uint64_t a_block_
     dap_hash_fast_t l_datum_hash = {};
     dap_chain_datum_calc_hash(a_datum, &l_datum_hash);
 
-    // Full failure dump for the spent/prev classes only (DAP_REPLAY_FAIL_DUMP=
-    // <path>): one line per rejected transaction - block, code, hash. The
-    // bounded log names the first few; deriving the divergent set (what the
-    // legacy fleet applied and this ledger rejected) needs all of them.
-    if (a_code == DAP_LEDGER_TX_CHECK_OUT_ITEM_ALREADY_USED
-            || a_code == DAP_CHAIN_CS_VERIFY_CODE_TX_NO_PREVIOUS) {
+    // Full failure dump (DAP_REPLAY_FAIL_DUMP=<path>): one line per rejected
+    // transaction - block, code, hash. The bounded log names the first few;
+    // deriving the divergent set (what the legacy fleet applied and this ledger
+    // rejected) needs all of them, whatever the code: a datum rejected by the
+    // sum or verificator check is as absent here as a double-spend loser.
+    if (true) {
         static const char *s_dump_path = NULL;
         static bool s_dump_init = false;
         if (!s_dump_init) {

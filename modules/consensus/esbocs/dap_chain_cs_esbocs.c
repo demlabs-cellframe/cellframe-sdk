@@ -4019,8 +4019,22 @@ static void s_session_packet_in(dap_chain_esbocs_session_t *a_session, dap_chain
         // Add local sync messages, cause a round clear
         if (!a_sender_node_addr)
             s_message_chain_add(l_session, l_message, a_data_size, &l_data_hash, &l_signing_addr);
-        // Accept only validators with an active delegated stake
-        l_not_in_list = dap_chain_net_srv_stake_key_delegated(&l_signing_addr) != 1;
+        // A kicked validator is lifted only when its peers accept START_SYNC
+        // again: the round counts it as synced, the miss counter drops and that
+        // is what issues the LIFT directive. Requiring an ACTIVE stake here made
+        // one kick last the whole ESBOCS_PENALTY_TTL - the kicked node is
+        // delegated but inactive (-1), so every peer dropped its messages and
+        // the counter never moved (a routine 10-25 min reload cost 72h of
+        // penalty). 5.7 accepted any delegated key; the legacy networks need
+        // that back until the whole network moves to the strict era. Inactive
+        // keys stay out of candidate selection (get_validators(only_active)),
+        // so this changes liveness bookkeeping only, not who produces blocks.
+        {
+            int l_key_state = dap_chain_net_srv_stake_key_delegated(&l_signing_addr);
+            l_not_in_list = s_esbocs_legacy_mode(l_session->chain)
+                    ? (l_key_state == 0)        // 5.7: reject only non-delegated keys
+                    : (l_key_state != 1);       // strict era: an active stake only
+        }
         break;
     case DAP_CHAIN_ESBOCS_MSG_TYPE_DIRECTIVE:
     case DAP_CHAIN_ESBOCS_MSG_TYPE_VOTE_FOR:
