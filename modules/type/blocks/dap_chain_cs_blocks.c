@@ -821,7 +821,8 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
         SUBCMD_AUTOCOLLECT,
         SUBCMD_COUNT,
         SUBCMD_LAST,
-        SUBCMD_FIND
+        SUBCMD_FIND,
+        SUBCMD_COMPACT
     } l_subcmd={0};
 
     const char* l_subcmd_strs[]={
@@ -842,7 +843,7 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
         [SUBCMD_UNDEFINED]=NULL
     };
     const size_t l_subcmd_str_count = sizeof(l_subcmd_strs) / sizeof(*l_subcmd_strs);
-    const char *l_subcmd_str_args[SUBCMD_FIND + 1] = {0};
+    const char *l_subcmd_str_args[SUBCMD_COMPACT + 1] = {0};
     const char* l_subcmd_str_arg = NULL, *l_subcmd_str = NULL;
 
     int arg_index = 1;
@@ -878,6 +879,39 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
     int ret = 0;
     // Do subcommand action
     switch ( l_subcmd ){
+        // Schedule a fork compaction for the next start: the cell file keeps every
+        // atom ever accepted, abandoned branches included, and two repair nodes
+        // carry more of them than a clean node's whole chain. The rewrite needs
+        // the file quiescent, so it runs on the next start (the ledger snapshot and
+        // the block index are rebuilt from the compacted file by that same start).
+        case SUBCMD_COMPACT: {
+            dap_chain_cell_t *l_ccell = dap_chain_cell_find_by_id(l_chain, l_chain->active_cell_id);
+            if (!l_ccell || !*l_ccell->file_storage_path) {
+                dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR,
+                                       "Chain %s has no storage directory", l_chain->name);
+                return DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR;
+            }
+            char l_cdir[MAX_PATH + 1] = {};
+            dap_strncpy(l_cdir, l_ccell->file_storage_path, sizeof(l_cdir));
+            char *l_cslash = strrchr(l_cdir, '/');
+            if (l_cslash)
+                *l_cslash = '\0';
+            char *l_req = dap_strdup_printf("%s/compact.request", l_cdir);
+            FILE *l_f = l_req ? fopen(l_req, "w") : NULL;
+            if (!l_f) {
+                dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR,
+                                       "Can't write %s", l_req ? l_req : "-");
+                DAP_DELETE(l_req);
+                return DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR;
+            }
+            fclose(l_f);
+            log_it(L_NOTICE, "Chain %s: fork compaction scheduled for the next start (%s)", l_chain->name, l_req);
+            dap_json_rpc_error_add(*a_json_arr_reply, 0,
+                                   "Compaction of %s.%s scheduled: restart the node to rewrite the cell file. "
+                                   "The original is kept as 0.dchaincell.precompact until you remove it.",
+                                   l_chain->net_name, l_chain->name);
+            DAP_DELETE(l_req);
+        } break;
         // Flush memory for the new block
         case SUBCMD_NEW_FLUSH:{
             s_blocks_wrlock(PVT(l_blocks));
@@ -3268,6 +3302,284 @@ static int s_replay_retry_key_cmp(const void *a_a, const void *a_b)
 {
     const dap_chain_cs_blocks_retry_key_t *l_a = a_a, *l_b = a_b;
     return l_a->num < l_b->num ? -1 : (l_a->num > l_b->num ? 1 : 0);
+}
+
+
+// ---------------------------------------------------------------------------
+// Fork compaction. The cell file keeps every atom ever accepted, including the
+// branches consensus abandoned: two repair nodes carry ~6-7 GB of them, more
+// than a clean fleet node's whole chain. `block compact` leaves a request next
+// to the chain data; the next start rewrites the file keeping
+//   * the main branch (walked from the sidecar's tip through prev_hash) and
+//   * every atom carrying a datum named in the union lists - those live on
+//     abandoned branches on purpose (the walk met them before their parent),
+//     and the deferred replay cannot find them anywhere else: dropping them
+//     would silently undo the union.
+// Everything else goes. The sidecar and the ledger snapshot are dropped with
+// it, so the very same start rebuilds both from the compacted file.
+// ---------------------------------------------------------------------------
+typedef struct s_compact_atom {
+    dap_chain_hash_fast_t hash;
+    dap_chain_hash_fast_t prev;
+    uint64_t atom_offset;      // payload position inside the cell file
+    uint64_t atom_size;
+    UT_hash_handle hh;
+} s_compact_atom_t;
+
+static void s_compact_atoms_free(s_compact_atom_t **a_map)
+{
+    s_compact_atom_t *l_it, *l_tmp;
+    HASH_ITER(hh, *a_map, l_it, l_tmp) {
+        HASH_DEL(*a_map, l_it);
+        DAP_DELETE(l_it);
+    }
+    *a_map = NULL;
+}
+
+// Datum hashes named by the chain's union lists, so the atoms that carry them
+// survive the rewrite.
+static size_t s_compact_list_hashes(dap_chain_t *a_chain, s_compact_atom_t **a_set)
+{
+    const char *l_keys[] = { "accept_double_spend_list", "replay_retry_list", "hard_accept_list" };
+    size_t l_added = 0;
+    for (size_t k = 0; k < sizeof(l_keys) / sizeof(*l_keys); ++k) {
+        uint16_t l_n = 0;
+        const char **l_arr = dap_config_get_array_str(a_chain->config, "ledger", l_keys[k], &l_n);
+        for (uint16_t i = 0; l_arr && i < l_n; ++i) {
+            dap_chain_hash_fast_t l_hash = {};
+            if (dap_chain_hash_fast_from_str(l_arr[i], &l_hash))
+                continue;                       // 0 = parsed
+            s_compact_atom_t *l_it = NULL;
+            HASH_FIND(hh, *a_set, &l_hash, sizeof(l_hash), l_it);
+            if (l_it)
+                continue;
+            l_it = DAP_NEW_Z(s_compact_atom_t);
+            if (!l_it)
+                break;
+            l_it->hash = l_hash;
+            HASH_ADD(hh, *a_set, hash, sizeof(l_hash), l_it);
+            ++l_added;
+        }
+    }
+    return l_added;
+}
+
+int dap_chain_cs_blocks_compact_forks(dap_chain_t *a_chain, char *a_out, size_t a_out_size)
+{
+    if (!a_chain || !s_is_blocks_chain(a_chain))
+        return -1;
+    dap_chain_cell_t *l_cell = dap_chain_cell_find_by_id(a_chain, a_chain->active_cell_id);
+    if (!l_cell || !*l_cell->file_storage_path)
+        return -2;
+    const char *l_path = l_cell->file_storage_path;
+    // The tip: the last record of the block index (the sidecar keeps the main branch only).
+    dap_chain_state_t *l_state = dap_chain_state_create(a_chain, a_chain->active_cell_id);
+    dap_chain_state_rec_t l_tip = {};
+    bool l_have_tip = l_state && dap_chain_state_last_record(l_state, &l_tip) && !dap_hash_fast_is_blank(&l_tip.hash);
+    if (l_state)
+        dap_chain_state_destroy(l_state);
+    if (!l_have_tip) {
+        log_it(L_WARNING, "Chain %s: compaction needs the block index, none is usable - skipped", a_chain->name);
+        return -3;
+    }
+    FILE *l_src = fopen(l_path, "rb");
+    if (!l_src) {
+        log_it(L_ERROR, "Chain %s: can't open %s for compaction", a_chain->name, l_path);
+        return -4;
+    }
+    size_t l_hdr_size = dap_chain_cell_first_atom_offset();
+    uint8_t *l_hdr = DAP_NEW_Z_SIZE(uint8_t, l_hdr_size);
+    if (!l_hdr || fread(l_hdr, 1, l_hdr_size, l_src) != l_hdr_size) {
+        DAP_DELETE(l_hdr);
+        fclose(l_src);
+        log_it(L_ERROR, "Chain %s: can't read the cell header, compaction skipped", a_chain->name);
+        return -5;
+    }
+    // Pass 1: index every atom (hash -> prev, offset, size).
+    s_compact_atom_t *l_atoms = NULL;
+    uint64_t l_pos = l_hdr_size, l_total = 0, l_bytes = 0;
+    for (;;) {
+        uint64_t l_len = 0;
+        if (fread(&l_len, 1, sizeof(l_len), l_src) != sizeof(l_len) || !l_len)
+            break;
+        dap_chain_block_t *l_block = DAP_NEW_SIZE(dap_chain_block_t, l_len);
+        if (!l_block) {
+            log_it(L_CRITICAL, "%s", c_error_memory_alloc);
+            break;
+        }
+        if (fread(l_block, 1, l_len, l_src) != l_len) {
+            DAP_DELETE(l_block);
+            break;
+        }
+        s_compact_atom_t *l_atom = DAP_NEW_Z(s_compact_atom_t);
+        if (!l_atom) {
+            DAP_DELETE(l_block);
+            log_it(L_CRITICAL, "%s", c_error_memory_alloc);
+            break;
+        }
+        dap_hash_fast(l_block, l_len, &l_atom->hash);
+        dap_hash_fast_t l_prev = {};
+        if (!dap_chain_block_meta_extract(l_block, l_len, &l_prev, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL))
+            l_atom->prev = l_prev;
+        l_atom->atom_offset = l_pos + sizeof(l_len);
+        l_atom->atom_size = l_len;
+        HASH_ADD(hh, l_atoms, hash, sizeof(dap_chain_hash_fast_t), l_atom);
+        DAP_DELETE(l_block);
+        l_pos += sizeof(l_len) + l_len;
+        ++l_total;
+        l_bytes += l_len;
+    }
+    // Main branch: walk prev_hash from the tip down to the genesis atom. One
+    // marker entry per atom - rewriting the key of an entry already in the hash
+    // corrupts the table.
+    s_compact_atom_t *l_main = NULL, *l_cur = NULL;
+    HASH_FIND(hh, l_atoms, &l_tip.hash, sizeof(dap_chain_hash_fast_t), l_cur);
+    size_t l_main_n = 0;
+    while (l_cur) {
+        s_compact_atom_t *l_mark = DAP_NEW_Z(s_compact_atom_t);
+        if (!l_mark)
+            break;
+        l_mark->hash = l_cur->hash;
+        HASH_ADD(hh, l_main, hash, sizeof(dap_chain_hash_fast_t), l_mark);
+        ++l_main_n;
+        if (dap_hash_fast_is_blank(&l_cur->prev))
+            break;
+        s_compact_atom_t *l_next = NULL;
+        HASH_FIND(hh, l_atoms, &l_cur->prev, sizeof(dap_chain_hash_fast_t), l_next);
+        l_cur = l_next;
+    }
+    s_compact_atom_t *l_keep_datums = NULL;
+    size_t l_keep_hashes = s_compact_list_hashes(a_chain, &l_keep_datums);
+    // Pass 2: write the kept atoms, header first.
+    char *l_tmp_path = dap_strdup_printf("%s.compact.tmp", l_path);
+    FILE *l_dst = l_tmp_path ? fopen(l_tmp_path, "wb") : NULL;
+    if (!l_dst) {
+        log_it(L_ERROR, "Chain %s: can't create %s", a_chain->name, l_tmp_path ? l_tmp_path : "-");
+        DAP_DELETE(l_tmp_path);
+        s_compact_atoms_free(&l_atoms);
+        s_compact_atoms_free(&l_main);
+        s_compact_atoms_free(&l_keep_datums);
+        DAP_DELETE(l_hdr);
+        fclose(l_src);
+        return -6;
+    }
+    fwrite(l_hdr, 1, l_hdr_size, l_dst);
+    fseek(l_src, (long)l_hdr_size, SEEK_SET);
+    uint64_t l_kept = 0, l_kept_bytes = 0, l_dropped = 0, l_drop_bytes = 0;
+    s_compact_atom_t *l_it = NULL;
+    dap_chain_block_t *l_block = NULL;
+    for (;;) {
+        uint64_t l_len = 0;
+        if (fread(&l_len, 1, sizeof(l_len), l_src) != sizeof(l_len) || !l_len)
+            break;
+        if (!l_block)
+            l_block = DAP_NEW_SIZE(dap_chain_block_t, l_len);
+        bool l_keep = false;
+        if (l_block && fread(l_block, 1, l_len, l_src) == l_len) {
+            dap_chain_hash_fast_t l_hash = {};
+            dap_hash_fast(l_block, l_len, &l_hash);
+            HASH_FIND(hh, l_main, &l_hash, sizeof(l_hash), l_it);
+            l_keep = l_it != NULL;
+            if (!l_keep && l_keep_hashes) {
+                size_t l_n = 0;
+                dap_chain_datum_t **l_datums = dap_chain_block_get_datums(l_block, l_len, &l_n);
+                for (size_t i = 0; l_datums && i < l_n && !l_keep; ++i) {
+                    dap_chain_hash_fast_t l_dh = {};
+                    dap_chain_datum_calc_hash(l_datums[i], &l_dh);
+                    s_compact_atom_t *l_hit = NULL;
+                    HASH_FIND(hh, l_keep_datums, &l_dh, sizeof(l_dh), l_hit);
+                    l_keep = l_hit != NULL;
+                }
+                DAP_DELETE(l_datums);
+            }
+        } else {
+            fclose(l_dst);
+            fclose(l_src);
+            DAP_DELETE(l_tmp_path);
+            DAP_DELETE(l_block);
+            s_compact_atoms_free(&l_atoms);
+            s_compact_atoms_free(&l_main);
+            s_compact_atoms_free(&l_keep_datums);
+            DAP_DELETE(l_hdr);
+            return -7;
+        }
+        if (l_keep) {
+            fwrite(&l_len, 1, sizeof(l_len), l_dst);
+            fwrite(l_block, 1, l_len, l_dst);
+            ++l_kept;
+            l_kept_bytes += l_len;
+        } else {
+            ++l_dropped;
+            l_drop_bytes += l_len;
+        }
+    }
+    fflush(l_dst);
+    fsync(fileno(l_dst));
+    fclose(l_dst);
+    fclose(l_src);
+    DAP_DELETE(l_block);
+    s_compact_atoms_free(&l_atoms);
+    s_compact_atoms_free(&l_main);
+    s_compact_atoms_free(&l_keep_datums);
+    if (l_dropped) {
+        // Keep the original until the operator confirms: renaming is atomic,
+        // and the next start rebuilds the index and the ledger from the new file.
+        char *l_bak = dap_strdup_printf("%s.precompact", l_path);
+        if (l_bak && rename(l_path, l_bak) == 0 && rename(l_tmp_path, l_path) == 0) {
+            log_it(L_NOTICE, "Chain %s: fork compaction kept %" DAP_UINT64_FORMAT_U " of %" DAP_UINT64_FORMAT_U
+                   " atoms (%" DAP_UINT64_FORMAT_U " of %" DAP_UINT64_FORMAT_U " bytes; %" DAP_UINT64_FORMAT_U
+                   " atoms / %" DAP_UINT64_FORMAT_U " bytes dropped, main branch %zu), original kept as %s",
+                   a_chain->name, l_kept, l_total, l_kept_bytes, l_bytes, l_dropped, l_drop_bytes, l_main_n, l_bak);
+            if (a_out && a_out_size)
+                snprintf(a_out, a_out_size, "kept %" DAP_UINT64_FORMAT_U "/%" DAP_UINT64_FORMAT_U
+                         " atoms, dropped %" DAP_UINT64_FORMAT_U " atoms / %" DAP_UINT64_FORMAT_U " bytes",
+                         l_kept, l_total, l_dropped, l_drop_bytes);
+        } else {
+            log_it(L_ERROR, "Chain %s: can't replace the cell file with the compacted one", a_chain->name);
+        }
+        DAP_DELETE(l_bak);
+    } else {
+        unlink(l_tmp_path);
+        log_it(L_NOTICE, "Chain %s: nothing to compact (no atoms outside the main branch)", a_chain->name);
+        if (a_out && a_out_size)
+            snprintf(a_out, a_out_size, "nothing to compact");
+    }
+    DAP_DELETE(l_tmp_path);
+    DAP_DELETE(l_hdr);
+    return (int)l_dropped;
+}
+
+// Runs at chain load start: `block compact` wrote a request next to the data.
+void dap_chain_cs_blocks_compact_on_request(dap_chain_t *a_chain)
+{
+    if (!a_chain || !s_is_blocks_chain(a_chain))
+        return;
+    dap_chain_cell_t *l_cell = dap_chain_cell_find_by_id(a_chain, a_chain->active_cell_id);
+    if (!l_cell || !*l_cell->file_storage_path)
+        return;
+    char l_dir[MAX_PATH + 1] = {};
+    dap_strncpy(l_dir, l_cell->file_storage_path, sizeof(l_dir));
+    char *l_slash = strrchr(l_dir, '/');
+    if (l_slash)
+        *l_slash = '\0';
+    char *l_req = dap_strdup_printf("%s/compact.request", l_dir);
+    if (!l_req || access(l_req, F_OK)) {
+        DAP_DELETE(l_req);
+        return;
+    }
+    log_it(L_NOTICE, "Chain %s: fork compaction requested, rewriting the cell file", a_chain->name);
+    dap_chain_cs_blocks_compact_forks(a_chain, NULL, 0);
+    // The index and the ledger snapshot describe the old file: drop them so this
+    // very start rebuilds both from the compacted one.
+    dap_chain_cs_blocks_state_drop(a_chain);
+    char *l_snap = dap_strdup_printf("%s/ledger-snapshot.bin", l_dir);
+    if (l_snap) {
+        if (!unlink(l_snap))
+            log_it(L_NOTICE, "Chain %s: ledger snapshot dropped (%s), the next start rebuilds it", a_chain->name, l_snap);
+        DAP_DELETE(l_snap);
+    }
+    unlink(l_req);
+    DAP_DELETE(l_req);
 }
 
 int dap_chain_cs_blocks_replay_retry(dap_chain_t *a_chain)

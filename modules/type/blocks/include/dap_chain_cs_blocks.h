@@ -132,6 +132,12 @@ int dap_chain_cs_blocks_datum_location(dap_chain_t *a_chain, const dap_hash_fast
 // in dependency rounds. Returns the number of datums applied; 0 when the list is
 // absent or empty.
 int dap_chain_cs_blocks_replay_retry(dap_chain_t *a_chain);
+// Fork compaction: rewrite the cell file keeping the main branch and the atoms
+// that carry a datum named in the union lists (see the implementation comment).
+// Returns the number of dropped atoms, a negative value on error.
+int dap_chain_cs_blocks_compact_forks(dap_chain_t *a_chain, char *a_out, size_t a_out_size);
+// Runs at chain load start when `block compact` left a request next to the data.
+void dap_chain_cs_blocks_compact_on_request(dap_chain_t *a_chain);
 // Datum bytes by location (block hash + ordinal), without a chain scan. Returns
 // 0 and a pointer valid for the block cache lifetime; -2 when the block is not
 // in the cache/index (the caller may fall back to reading the cell file).
