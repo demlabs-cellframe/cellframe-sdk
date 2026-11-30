@@ -407,7 +407,13 @@ int dap_chain_cs_blocks_init()
             " -cert <priv_cert_name> -addr <addr>\n"
                 "\t\t Update reward and fees block table."
                     " Automatic collection of commission in case of triggering of the setting\n\n"
-        
+
+        "Fork compaction:\n"
+            "block -net <net_name> [-chain <chain_name>] compact\n"
+                "\t\t Schedule a fork compaction of the chain's cell file: it keeps\n"
+                "\t\t the main branch and the atoms carrying union-list datums, and\n"
+                "\t\t is rewritten on the next node start, before the loaders run.\n\n"
+
                                         );
     dap_cli_server_cmd_heavy_check_set("block", s_cli_blocks_is_heavy);
     if( dap_chain_block_cache_init() ) {
@@ -840,6 +846,7 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
         [SUBCMD_COUNT] = "count",
         [SUBCMD_LAST] = "last",
         [SUBCMD_FIND] = "find",
+        [SUBCMD_COMPACT] = "compact",
         [SUBCMD_UNDEFINED]=NULL
     };
     const size_t l_subcmd_str_count = sizeof(l_subcmd_strs) / sizeof(*l_subcmd_strs);
