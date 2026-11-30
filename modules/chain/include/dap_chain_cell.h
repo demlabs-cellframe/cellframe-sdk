@@ -156,6 +156,11 @@ void dap_chain_cell_read_windows_drop(dap_chain_cell_t *a_cell);
 // its 8-byte length prefix). A state index whose first record is not here does
 // not cover the file from its start.
 size_t dap_chain_cell_first_atom_offset(void);
+// Size of the cell file header proper: the atom stream (length-prefixed atoms)
+// starts right after it. Code that walks the file atom by atom - compaction,
+// offline repairs - starts reading length fields here, not at
+// dap_chain_cell_first_atom_offset() (which is one atom deeper).
+size_t dap_chain_cell_file_header_size(void);
 void dap_chain_cell_close(dap_chain_cell_t *a_cell);
 void dap_chain_cell_delete(dap_chain_cell_t *a_cell);
 void dap_chain_cell_delete_all_and_free_file(dap_chain_t *a_chain);

@@ -3385,7 +3385,12 @@ int dap_chain_cs_blocks_compact_forks(dap_chain_t *a_chain, char *a_out, size_t 
         log_it(L_ERROR, "Chain %s: can't open %s for compaction", a_chain->name, l_path);
         return -4;
     }
-    size_t l_hdr_size = dap_chain_cell_first_atom_offset();
+    // The atom stream starts right after the file header: each atom is a length
+    // prefix followed by its body. dap_chain_cell_first_atom_offset() points one
+    // atom deeper - at the first atom's BODY - and using it here made pass 1
+    // read the first atom's body bytes as a length (a 7.9 GB "atom" and a
+    // desynced walk that bailed without its summary).
+    size_t l_hdr_size = dap_chain_cell_file_header_size();
     uint8_t *l_hdr = DAP_NEW_Z_SIZE(uint8_t, l_hdr_size);
     if (!l_hdr || fread(l_hdr, 1, l_hdr_size, l_src) != l_hdr_size) {
         DAP_DELETE(l_hdr);
@@ -3527,6 +3532,9 @@ int dap_chain_cs_blocks_compact_forks(dap_chain_t *a_chain, char *a_out, size_t 
                 DAP_DELETE(l_datums);
             }
         } else {
+            log_it(L_ERROR, "Chain %s: unreadable atom body at source offset %" DAP_UINT64_FORMAT_U
+                   " (len %" DAP_UINT64_FORMAT_U "), compaction aborted, the original file is untouched",
+                   a_chain->name, (uint64_t)ftell(l_src) - l_len, l_len);
             fclose(l_dst);
             fclose(l_src);
             DAP_DELETE(l_tmp_path);

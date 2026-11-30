@@ -117,6 +117,11 @@ size_t dap_chain_cell_first_atom_offset(void)
     return sizeof(dap_chain_cell_file_header_t) + sizeof(uint64_t);
 }
 
+size_t dap_chain_cell_file_header_size(void)
+{
+    return sizeof(dap_chain_cell_file_header_t);
+}
+
 #ifdef DAP_OS_WINDOWS
 typedef NTSTATUS (*pfn_NtCreateSection)(
     OUT PHANDLE SectionHandle, IN ACCESS_MASK DesiredAccess,
