@@ -2477,10 +2477,6 @@ static void *s_net_load(void *a_arg)
     while (l_chain) {
         l_net->pub.fee_value = uint256_0;
         l_net->pub.fee_addr = c_dap_chain_addr_blank;
-        // One-shot fork compaction requested by `block compact`: rewrite the cell
-        // file now, while nothing holds it (the ledger is still empty and the block
-        // index is rebuilt by this very load).
-        dap_chain_cs_blocks_compact_on_request(l_chain);
         if (!dap_chain_load_all(l_chain)) {
             log_it (L_NOTICE, "Loaded chain files");
             if ( DAP_CHAIN_PVT(l_chain)->need_reorder ) 

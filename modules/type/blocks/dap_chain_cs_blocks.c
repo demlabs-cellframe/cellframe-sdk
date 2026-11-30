@@ -885,17 +885,17 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
         // the file quiescent, so it runs on the next start (the ledger snapshot and
         // the block index are rebuilt from the compacted file by that same start).
         case SUBCMD_COMPACT: {
-            dap_chain_cell_t *l_ccell = dap_chain_cell_find_by_id(l_chain, l_chain->active_cell_id);
-            if (!l_ccell || !*l_ccell->file_storage_path) {
+            const char *l_cstorage = DAP_CHAIN_PVT(l_chain)->file_storage_dir;
+            if (!l_cstorage || !*l_cstorage) {
                 dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR,
                                        "Chain %s has no storage directory", l_chain->name);
                 return DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR;
             }
             char l_cdir[MAX_PATH + 1] = {};
-            dap_strncpy(l_cdir, l_ccell->file_storage_path, sizeof(l_cdir));
-            char *l_cslash = strrchr(l_cdir, '/');
-            if (l_cslash)
-                *l_cslash = '\0';
+            dap_strncpy(l_cdir, l_cstorage, sizeof(l_cdir));
+            size_t l_clen = strlen(l_cdir);
+            while (l_clen && l_cdir[l_clen - 1] == '/')
+                l_cdir[--l_clen] = '\0';
             char *l_req = dap_strdup_printf("%s/compact.request", l_cdir);
             FILE *l_f = l_req ? fopen(l_req, "w") : NULL;
             if (!l_f) {
@@ -3323,6 +3323,7 @@ typedef struct s_compact_atom {
     dap_chain_hash_fast_t prev;
     uint64_t atom_offset;      // payload position inside the cell file
     uint64_t atom_size;
+    uint32_t height;           // 0 = not resolved, else 1 + height(prev)
     UT_hash_handle hh;
 } s_compact_atom_t;
 
@@ -3372,16 +3373,6 @@ int dap_chain_cs_blocks_compact_forks(dap_chain_t *a_chain, char *a_out, size_t 
     if (!l_cell || !*l_cell->file_storage_path)
         return -2;
     const char *l_path = l_cell->file_storage_path;
-    // The tip: the last record of the block index (the sidecar keeps the main branch only).
-    dap_chain_state_t *l_state = dap_chain_state_create(a_chain, a_chain->active_cell_id);
-    dap_chain_state_rec_t l_tip = {};
-    bool l_have_tip = l_state && dap_chain_state_last_record(l_state, &l_tip) && !dap_hash_fast_is_blank(&l_tip.hash);
-    if (l_state)
-        dap_chain_state_destroy(l_state);
-    if (!l_have_tip) {
-        log_it(L_WARNING, "Chain %s: compaction needs the block index, none is usable - skipped", a_chain->name);
-        return -3;
-    }
     FILE *l_src = fopen(l_path, "rb");
     if (!l_src) {
         log_it(L_ERROR, "Chain %s: can't open %s for compaction", a_chain->name, l_path);
@@ -3429,11 +3420,47 @@ int dap_chain_cs_blocks_compact_forks(dap_chain_t *a_chain, char *a_out, size_t 
         ++l_total;
         l_bytes += l_len;
     }
+    // Height of every atom: 1 + height(prev), genesis = 1. The sidecar cannot be
+    // trusted here - the very load that calls this rewrites it and it can be
+    // partial - so the graph is derived from the atoms themselves. A few
+    // forward passes are enough: the file is in arrival order, so a parent is
+    // normally indexed before its child; stragglers resolve on the next pass.
+    // The tip is the highest atom and its ancestry is the main branch.
+    for (int l_round = 0; l_round < 8; ++l_round) {
+        bool l_changed = false;
+        s_compact_atom_t *l_it2 = NULL, *l_tmp2 = NULL;
+        HASH_ITER(hh, l_atoms, l_it2, l_tmp2) {
+            if (l_it2->height)
+                continue;
+            if (dap_hash_fast_is_blank(&l_it2->prev)) {
+                l_it2->height = 1;
+                l_changed = true;
+                continue;
+            }
+            s_compact_atom_t *l_parent = NULL;
+            HASH_FIND(hh, l_atoms, &l_it2->prev, sizeof(dap_chain_hash_fast_t), l_parent);
+            if (l_parent && l_parent->height) {
+                l_it2->height = l_parent->height + 1;
+                l_changed = true;
+            }
+        }
+        if (!l_changed)
+            break;
+    }
+    s_compact_atom_t *l_tip_atom = NULL, *l_it3 = NULL, *l_tmp3 = NULL;
+    HASH_ITER(hh, l_atoms, l_it3, l_tmp3)
+        if (!l_tip_atom || l_it3->height > l_tip_atom->height)
+            l_tip_atom = l_it3;
+    if (!l_tip_atom) {
+        log_it(L_WARNING, "Chain %s: no atoms to compact", a_chain->name);
+        DAP_DELETE(l_hdr);
+        fclose(l_src);
+        return -3;
+    }
     // Main branch: walk prev_hash from the tip down to the genesis atom. One
     // marker entry per atom - rewriting the key of an entry already in the hash
     // corrupts the table.
-    s_compact_atom_t *l_main = NULL, *l_cur = NULL;
-    HASH_FIND(hh, l_atoms, &l_tip.hash, sizeof(dap_chain_hash_fast_t), l_cur);
+    s_compact_atom_t *l_main = NULL, *l_cur = l_tip_atom;
     size_t l_main_n = 0;
     while (l_cur) {
         s_compact_atom_t *l_mark = DAP_NEW_Z(s_compact_atom_t);
@@ -3554,14 +3581,16 @@ void dap_chain_cs_blocks_compact_on_request(dap_chain_t *a_chain)
 {
     if (!a_chain || !s_is_blocks_chain(a_chain))
         return;
-    dap_chain_cell_t *l_cell = dap_chain_cell_find_by_id(a_chain, a_chain->active_cell_id);
-    if (!l_cell || !*l_cell->file_storage_path)
+    // The cell's file path is only filled when the load opens the file - later
+    // than this hook - so take the storage directory from the chain config.
+    const char *l_storage = DAP_CHAIN_PVT(a_chain)->file_storage_dir;
+    if (!l_storage || !*l_storage)
         return;
     char l_dir[MAX_PATH + 1] = {};
-    dap_strncpy(l_dir, l_cell->file_storage_path, sizeof(l_dir));
-    char *l_slash = strrchr(l_dir, '/');
-    if (l_slash)
-        *l_slash = '\0';
+    dap_strncpy(l_dir, l_storage, sizeof(l_dir));
+    size_t l_len = strlen(l_dir);
+    while (l_len && l_dir[l_len - 1] == '/')
+        l_dir[--l_len] = '\0';
     char *l_req = dap_strdup_printf("%s/compact.request", l_dir);
     if (!l_req || access(l_req, F_OK)) {
         DAP_DELETE(l_req);
