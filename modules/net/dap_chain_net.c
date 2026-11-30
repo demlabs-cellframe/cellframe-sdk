@@ -1073,6 +1073,14 @@ void dap_chain_net_load_all()
             l_net_names[l_n++] = l_it->pub.name;
         dap_chain_state_cache_set_net_names(l_net_names, l_n);
     }
+    // Fork compaction request ('block compact' left a compact.request next to the
+    // cell): run it here, before any loader thread exists - every chain object is
+    // built and its cell file is quiescent, so the rewrite cannot race the load.
+    // The rewrite drops the chain state and the ledger snapshot, and this very
+    // start rebuilds both from the compacted file.
+    for (dap_chain_net_t *l_cnet = s_nets_by_name; l_cnet; l_cnet = l_cnet->hh.next)
+        for (dap_chain_t *l_cchain = l_cnet->pub.chains; l_cchain; l_cchain = l_cchain->next)
+            dap_chain_cs_blocks_compact_on_request(l_cchain);
     pthread_t l_tids[l_nets_count];
     dap_chain_net_t *l_net = s_nets_by_name;
     dap_timerfd_t *l_load_notify_timer = dap_timerfd_start(5000, (dap_timerfd_callback_t)s_net_disk_load_notify_callback, NULL);
