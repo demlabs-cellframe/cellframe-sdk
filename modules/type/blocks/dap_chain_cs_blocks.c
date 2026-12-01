@@ -3507,12 +3507,22 @@ int dap_chain_cs_blocks_compact_forks(dap_chain_t *a_chain, char *a_out, size_t 
     uint64_t l_kept = 0, l_kept_bytes = 0, l_dropped = 0, l_drop_bytes = 0;
     s_compact_atom_t *l_it = NULL;
     dap_chain_block_t *l_block = NULL;
+    uint64_t l_block_cap = 0;                       // l_block's allocation, grown on demand
     for (;;) {
         uint64_t l_len = 0;
         if (fread(&l_len, 1, sizeof(l_len), l_src) != sizeof(l_len) || !l_len)
             break;
-        if (!l_block)
-            l_block = DAP_NEW_SIZE(dap_chain_block_t, l_len);
+        if (l_len > l_block_cap) {
+            dap_chain_block_t *l_grown = l_block
+                    ? DAP_REALLOC_COUNT(l_block, dap_chain_block_t, l_len)
+                    : DAP_NEW_SIZE(dap_chain_block_t, l_len);
+            if (!l_grown) {
+                log_it(L_CRITICAL, "%s", c_error_memory_alloc);
+                break;
+            }
+            l_block = l_grown;
+            l_block_cap = l_len;
+        }
         bool l_keep = false;
         if (l_block && fread(l_block, 1, l_len, l_src) == l_len) {
             dap_chain_hash_fast_t l_hash = {};
