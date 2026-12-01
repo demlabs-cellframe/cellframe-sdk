@@ -3514,7 +3514,7 @@ int dap_chain_cs_blocks_compact_forks(dap_chain_t *a_chain, char *a_out, size_t 
             break;
         if (l_len > l_block_cap) {
             dap_chain_block_t *l_grown = l_block
-                    ? DAP_REALLOC_COUNT(l_block, dap_chain_block_t, l_len)
+                    ? DAP_REALLOC_COUNT(l_block, l_len)
                     : DAP_NEW_SIZE(dap_chain_block_t, l_len);
             if (!l_grown) {
                 log_it(L_CRITICAL, "%s", c_error_memory_alloc);
