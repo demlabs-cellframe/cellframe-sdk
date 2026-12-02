@@ -65,6 +65,17 @@
  *          actual client-visible behavior, complementing
  *          cli_backpressure_unit_test.c's direct acquire/release checks.
  *
+ *          Tests 4-5: GET /health readiness probe and a command turning its
+ *          reply into 503 + Retry-After.
+ *
+ *          Test 6: a streamed listing plus an error object added after
+ *          streaming started arrives as one well-formed JSON-RPC body, over
+ *          several rounds on the reused executor threads.
+ *
+ *          Test 7: a reply larger than the esocket output cap makes the
+ *          server drop the connection right away, instead of leaving the
+ *          client waiting for the inactivity timeout.
+ *
  *          The per-/16 rate limiter (s_cli_rate_limit_check) is out of
  *          scope here too: it explicitly bypasses loopback and unix-socket
  *          callers (see its doc comment in dap_cli_server.c), so exercising
@@ -90,6 +101,10 @@
 #include "dap_file_utils.h"
 #include "dap_config.h"
 #include "dap_cli_server.h"
+#include "dap_events_socket.h"
+#include "dap_app_cli.h"
+#include "dap_app_cli_net.h"
+#include "dap_json_rpc_errors.h"
 #include "dap_test.h"
 #include "test_ledger_fixtures.h"
 
@@ -136,6 +151,63 @@ static void s_slow_release_all(void)
     s_slow_release = true;
     pthread_cond_broadcast(&s_slow_cond);
     pthread_mutex_unlock(&s_slow_mutex);
+}
+
+// Command that reports its dependency as not ready yet (503 + Retry-After)
+static int s_cmd_warming(int argc, char **argv, void **a_str_reply, int a_version)
+{
+    (void)argc; (void)argv; (void)a_version;
+    dap_cli_cmd_reply_set_unavailable(7);
+    dap_cli_server_cmd_set_reply_text(a_str_reply, "index warming");
+    return -1;
+}
+
+// Streamed listing (dap_cli_cmd_reply_stream_begin_nested) with an error
+// object added after the rows: the reply is assembled from detached
+// dap_string buffers on the executor thread.
+#define CLI_BP_IT_STREAM_ROWS 300
+static int s_cmd_stream(int argc, char **argv, void **a_reply, int a_version)
+{
+    (void)argc; (void)argv; (void)a_version;
+    json_object **l_arr = (json_object **)a_reply;
+    dap_cli_cmd_reply_stream_begin_nested();
+    for (int i = 0; i < CLI_BP_IT_STREAM_ROWS; i++) {
+        json_object *l_row = json_object_new_object();
+        json_object_object_add(l_row, "n", json_object_new_int(i));
+        dap_cli_cmd_reply_add(l_arr, l_row);
+    }
+    dap_cli_cmd_reply_stream_nested_end();
+    json_object *l_tail = json_object_new_object();
+    json_object_object_add(l_tail, "rows", json_object_new_int(CLI_BP_IT_STREAM_ROWS));
+    dap_cli_cmd_reply_add(l_arr, l_tail);
+    dap_json_rpc_error_add(*l_arr, 77, "stream-tail-error");
+    return 0;
+}
+
+// Reply far larger than the esocket output cap set in s_setup()
+#define CLI_BP_IT_BUF_OUT_MAX (256 * 1024)
+static int s_cmd_huge(int argc, char **argv, void **a_str_reply, int a_version)
+{
+    (void)argc; (void)argv; (void)a_version;
+    size_t l_size = CLI_BP_IT_BUF_OUT_MAX * 4;
+    char *l_text = DAP_NEW_SIZE(char, l_size + 1);
+    if (!l_text)
+        return -1;
+    memset(l_text, 'x', l_size);
+    l_text[l_size] = '\0';
+    dap_cli_server_cmd_set_reply_text(a_str_reply, "%s", l_text);
+    DAP_DELETE(l_text);
+    return 0;
+}
+
+static _Atomic bool s_ready = false;
+
+static bool s_ready_cb(char *a_reason, size_t a_reason_size)
+{
+    if (atomic_load(&s_ready))
+        return true;
+    snprintf(a_reason, a_reason_size, "test \"net\" syncing");   // quote must be escaped by the server
+    return false;
 }
 
 // Bounded poll: returns true once *a_var >= a_target, false on timeout.
@@ -264,6 +336,15 @@ static void s_setup(void)
     dap_cli_cmd_t *l_slow_cmd = dap_cli_server_cmd_add("cli_bp_it_slow_cmd", s_cmd_slow, NULL,
                                                         "test slow/blocking command", "test slow/blocking command (extended)");
     dap_assert_PIF(l_slow_cmd != NULL, "Slow test command registered");
+    dap_assert_PIF(dap_cli_server_cmd_add("cli_bp_it_warming_cmd", s_cmd_warming, NULL, "test 503 command", "test 503 command") != NULL,
+                   "Warming test command registered");
+    // Both names are in the JSON-reply command list, so the executor hands the
+    // handler a json_object** reply array, as for real streaming commands.
+    dap_assert_PIF(dap_cli_server_cmd_add("block", s_cmd_stream, NULL, "test streamed reply", "test streamed reply") != NULL,
+                   "Streaming test command registered");
+    dap_assert_PIF(dap_cli_server_cmd_add("cli_bp_it_huge_cmd", s_cmd_huge, NULL, "test huge reply", "test huge reply") != NULL,
+                   "Huge-reply test command registered");
+    dap_events_socket_set_buf_out_max(CLI_BP_IT_BUF_OUT_MAX);
 
     log_it(L_NOTICE, "Test environment initialized (real CLI server on %s)", s_sock_path);
 }
@@ -271,6 +352,7 @@ static void s_setup(void)
 static void s_teardown(void)
 {
     log_it(L_DEBUG, "Starting teardown...");
+    dap_events_socket_set_buf_out_max(DAP_EVENTS_SOCKET_BUF_LIMIT * 8);
     dap_cli_server_deinit();
     test_env_deinit();
     if (g_config) {
@@ -396,6 +478,201 @@ static void s_test_backpressure_returns_real_429(void)
     dap_pass_msg("Backpressure real-429 test passed");
 }
 
+// --- Test 3b: the real CLI client maps the empty 429 to BUSY --------------
+// The overload gate refuses with "HTTP/1.1 429 ... Content-Length: 0" and no
+// body. The CLI client used to treat a zero Content-Length as a format error
+// ("Response format error!"), which is what operators saw for heavy commands
+// (ledger list, token list) on a busy node. The client must report it as
+// busy instead so it can retry.
+static void s_test_client_maps_empty_429_to_busy(void)
+{
+    dap_print_module_name("Integration Test 3b: CLI client reports a saturated node as busy, not as a format error");
+    s_slow_reset();
+
+    // Saturate the regular inflight cap (max_inflight=2), same as test 3.
+    int l_fd1 = s_client_connect(), l_fd2 = s_client_connect();
+    dap_assert_PIF(l_fd1 >= 0 && l_fd2 >= 0, "Two connections established");
+    dap_assert_PIF(s_client_send_request(l_fd1, "cli_bp_it_slow_cmd"), "Request 1 sent");
+    dap_assert_PIF(s_client_send_request(l_fd2, "cli_bp_it_slow_cmd"), "Request 2 sent");
+    dap_assert_PIF(s_wait_at_least(&s_slow_started, 2, 2000),
+                   "Both commands dispatched, regular inflight counter saturated");
+
+    // A real client call over the same wire must see the empty 429 and
+    // return DAP_CLI_ERROR_BUSY (before the fix: DAP_CLI_ERROR_FORMAT).
+    int l_fd3 = s_client_connect();
+    dap_assert_PIF(l_fd3 >= 0, "Client connection established");
+    dap_app_cli_cmd_state_t l_cmd = {
+        .cmd_name = "cli_bp_it_slow_cmd",
+        .cmd_param_count = 0,
+        .cmd_param = NULL
+    };
+    int l_rc = dap_app_cli_post_command((dap_app_cli_connect_param_t)l_fd3, &l_cmd);
+    close(l_fd3);
+    dap_assert_PIF(l_rc == DAP_CLI_ERROR_BUSY,
+                   "dap_app_cli_post_command() returns DAP_CLI_ERROR_BUSY for the empty 429 reply");
+    dap_assert_PIF(l_cmd.http_status == 429,
+                   "Client exposes the HTTP 429 status of the rejection");
+
+    s_slow_release_all();
+    dap_assert_PIF(s_wait_at_least(&s_slow_completed, 2, 2000),
+                   "Originally-dispatched commands still complete after the client-side 429");
+    char l_resp1[2048], l_resp2[2048];
+    s_client_read_response(l_fd1, l_resp1, sizeof(l_resp1), 2000);
+    s_client_read_response(l_fd2, l_resp2, sizeof(l_resp2), 2000);
+    close(l_fd1);
+    close(l_fd2);
+    dap_assert_PIF(strstr(l_resp1, "HTTP/1.1 200") != NULL, "Connection 1 got its 200 OK reply");
+    dap_assert_PIF(strstr(l_resp2, "HTTP/1.1 200") != NULL, "Connection 2 got its 200 OK reply");
+
+    dap_pass_msg("CLI client busy-vs-format regression passed");
+}
+
+// --- Test 4: GET /health readiness probe -------------------------------
+static void s_test_health_probe(void)
+{
+    dap_print_module_name("Integration Test 4: GET /health readiness probe");
+    static const char c_probe[] = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    char l_resp[1024];
+
+    // No callback registered: always ready
+    int l_fd = s_client_connect();
+    dap_assert_PIF(l_fd >= 0, "Client connects");
+    dap_assert_PIF(send(l_fd, c_probe, sizeof(c_probe) - 1, 0) == (ssize_t)(sizeof(c_probe) - 1), "Probe sent");
+    s_client_read_response(l_fd, l_resp, sizeof(l_resp), 2000);
+    close(l_fd);
+    dap_assert_PIF(strstr(l_resp, "HTTP/1.1 200") && strstr(l_resp, "\"status\":\"ok\""),
+                   "Probe without readiness callback answers 200 ok");
+    dap_assert_PIF(strstr(l_resp, "\"max_inflight\":2"), "Probe reports the inflight limits");
+
+    // Not ready: 503 + Retry-After, reason with a quote is sanitized
+    dap_cli_server_ready_callback_set(s_ready_cb);
+    l_fd = s_client_connect();
+    dap_assert_PIF(l_fd >= 0, "Client connects");
+    dap_assert_PIF(send(l_fd, c_probe, sizeof(c_probe) - 1, 0) == (ssize_t)(sizeof(c_probe) - 1), "Probe sent");
+    s_client_read_response(l_fd, l_resp, sizeof(l_resp), 2000);
+    close(l_fd);
+    dap_assert_PIF(strstr(l_resp, "HTTP/1.1 503") && strstr(l_resp, "Retry-After:"),
+                   "Probe of a not-ready node answers 503 with Retry-After");
+    dap_assert_PIF(strstr(l_resp, "\"status\":\"unavailable\"") && strstr(l_resp, "test  net  syncing"),
+                   "503 body carries the sanitized reason");
+
+    // Ready again
+    atomic_store(&s_ready, true);
+    l_fd = s_client_connect();
+    dap_assert_PIF(l_fd >= 0, "Client connects");
+    dap_assert_PIF(send(l_fd, c_probe, sizeof(c_probe) - 1, 0) == (ssize_t)(sizeof(c_probe) - 1), "Probe sent");
+    s_client_read_response(l_fd, l_resp, sizeof(l_resp), 2000);
+    close(l_fd);
+    dap_assert_PIF(strstr(l_resp, "HTTP/1.1 200"), "Probe of a ready node answers 200");
+    dap_cli_server_ready_callback_set(NULL);
+
+    dap_pass_msg("Health probe test passed");
+}
+
+// --- Test 5: a command can turn its reply into 503 ----------------------
+static void s_test_command_unavailable_reply(void)
+{
+    dap_print_module_name("Integration Test 5: command reply as 503 + Retry-After");
+    char l_resp[2048];
+    int l_fd = s_client_connect();
+    dap_assert_PIF(l_fd >= 0, "Client connects");
+    dap_assert_PIF(s_client_send_request(l_fd, "cli_bp_it_warming_cmd"), "Request sent");
+    s_client_read_response(l_fd, l_resp, sizeof(l_resp), 2000);
+    close(l_fd);
+    dap_assert_PIF(strstr(l_resp, "HTTP/1.1 503 Service Unavailable") && strstr(l_resp, "Retry-After: 7"),
+                   "Command that reported unavailable gets 503 with its Retry-After");
+    dap_assert_PIF(strstr(l_resp, "index warming"), "JSON-RPC body is still delivered with the 503");
+
+    // The flag is per-command: the next request on the (reused) executor
+    // threads must be a plain 200 again.
+    s_slow_reset();
+    s_slow_release_all();
+    for (int i = 0; i < 4; i++) {
+        l_fd = s_client_connect();
+        dap_assert_PIF(l_fd >= 0, "Client connects");
+        dap_assert_PIF(s_client_send_request(l_fd, "cli_bp_it_slow_cmd"), "Request sent");
+        s_client_read_response(l_fd, l_resp, sizeof(l_resp), 2000);
+        close(l_fd);
+        dap_assert_PIF(strstr(l_resp, "HTTP/1.1 200"), "Following command on a reused executor thread is 200 again");
+    }
+    dap_pass_msg("Command 503 reply test passed");
+}
+
+// --- Test 6: streamed reply arrives whole and well-formed ---------------
+static void s_test_streamed_reply(void)
+{
+    dap_print_module_name("Integration Test 6: streamed reply with trailing error object");
+    size_t l_resp_size = 64 * 1024;
+    char *l_resp = DAP_NEW_Z_SIZE(char, l_resp_size);
+    dap_assert_PIF(l_resp, "Response buffer allocated");
+    // Several rounds on the reused executor threads: the thread-local stream
+    // state must be fully reset after every command.
+    for (int l_round = 0; l_round < 3; l_round++) {
+        int l_fd = s_client_connect();
+        dap_assert_PIF(l_fd >= 0, "Client connects");
+        dap_assert_PIF(s_client_send_request(l_fd, "block"), "Request sent");
+        s_client_read_response(l_fd, l_resp, l_resp_size, 2000);
+        close(l_fd);
+        dap_assert_PIF(strstr(l_resp, "HTTP/1.1 200"), "Streamed reply is a 200");
+        char *l_body = strstr(l_resp, "\r\n\r\n");
+        dap_assert_PIF(l_body, "Reply has a body");
+        json_object *l_jobj = json_tokener_parse(l_body + 4);
+        dap_assert_PIF(l_jobj, "Streamed body is valid JSON");
+        json_object *l_result = NULL;
+        dap_assert_PIF(json_object_object_get_ex(l_jobj, "result", &l_result) && json_object_is_type(l_result, json_type_array),
+                       "Body carries the result array");
+        // [ {errors}, [rows...], {rows} ]: the error added after the stream
+        // started is prepended, the listing stays one nested element
+        dap_assert_PIF(json_object_array_length(l_result) == 3, "Error entry, listing and tail are all present");
+        json_object *l_errors = NULL;
+        dap_assert_PIF(json_object_object_get_ex(json_object_array_get_idx(l_result, 0), "errors", &l_errors),
+                       "Error object added after streaming started survives");
+        json_object *l_rows = json_object_array_get_idx(l_result, 1);
+        dap_assert_PIF(json_object_is_type(l_rows, json_type_array)
+                       && json_object_array_length(l_rows) == CLI_BP_IT_STREAM_ROWS, "Every streamed row arrives");
+        json_object *l_last = json_object_array_get_idx(l_rows, CLI_BP_IT_STREAM_ROWS - 1), *l_n = NULL;
+        dap_assert_PIF(json_object_object_get_ex(l_last, "n", &l_n) && json_object_get_int(l_n) == CLI_BP_IT_STREAM_ROWS - 1,
+                       "Rows keep their order");
+        json_object_put(l_jobj);
+    }
+    DAP_DELETE(l_resp);
+    dap_pass_msg("Streamed reply test passed");
+}
+
+// --- Test 7: a reply over the output cap disconnects the client ---------
+static void s_test_reply_over_output_cap(void)
+{
+    dap_print_module_name("Integration Test 7: reply larger than the esocket output cap");
+    int l_fd = s_client_connect();
+    dap_assert_PIF(l_fd >= 0, "Client connects");
+    dap_assert_PIF(s_client_send_request(l_fd, "cli_bp_it_huge_cmd"), "Request sent");
+    // The client neither reads nor closes: only the server can end this
+    // exchange, and it must do so well before the 60 s inactivity timeout.
+    struct timeval l_tv = { .tv_sec = 5 };
+    setsockopt(l_fd, SOL_SOCKET, SO_RCVTIMEO, &l_tv, sizeof(l_tv));
+    char l_buf[4096];
+    ssize_t l_total = 0, l_n;
+    errno = 0;
+    while ((l_n = recv(l_fd, l_buf, sizeof(l_buf), 0)) > 0)
+        l_total += l_n;
+    bool l_timed_out = l_n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+    close(l_fd);
+    dap_assert_PIF(!l_timed_out, "Server closes the connection instead of leaving the client hanging");
+    dap_assert_PIF(l_total == 0, "No truncated reply is passed off as a complete one");
+
+    // The refusal is per connection: an ordinary request right after it works.
+    s_slow_reset();
+    s_slow_release_all();
+    char l_resp[2048];
+    l_fd = s_client_connect();
+    dap_assert_PIF(l_fd >= 0, "Client connects");
+    dap_assert_PIF(s_client_send_request(l_fd, "cli_bp_it_slow_cmd"), "Request sent");
+    s_client_read_response(l_fd, l_resp, sizeof(l_resp), 2000);
+    close(l_fd);
+    dap_assert_PIF(strstr(l_resp, "HTTP/1.1 200"), "Next request is served normally");
+    dap_pass_msg("Output cap test passed");
+}
+
 int main(void)
 {
     dap_log_set_external_output(LOGGER_OUTPUT_STDERR, NULL);
@@ -409,9 +686,14 @@ int main(void)
     s_test_control_request_succeeds();
     s_test_mid_flight_disconnect_does_not_abort();
     s_test_backpressure_returns_real_429();
+    s_test_client_maps_empty_429_to_busy();
+    s_test_health_probe();
+    s_test_command_unavailable_reply();
+    s_test_streamed_reply();
+    s_test_reply_over_output_cap();
 
     s_teardown();
 
-    printf("All CLI backpressure/dead-client integration tests passed (3 tests)!\n"); fflush(stdout);
+    printf("All CLI backpressure/dead-client integration tests passed (8 tests)!\n"); fflush(stdout);
     return 0;
 }

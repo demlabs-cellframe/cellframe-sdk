@@ -36,6 +36,9 @@ along with any CellFrame SDK based project.  If not, see <http://www.gnu.org/lic
 #define DAP_CHAIN_ESBOCS_PROTOCOL_VERSION_CURRENT   9
 #define DAP_CHAIN_ESBOCS_PROTOCOL_VERSION           DAP_CHAIN_ESBOCS_PROTOCOL_VERSION_CURRENT
 #define DAP_CHAIN_ESBOCS_CS_TYPE_STR                "esbocs"
+// Default empty block period (in empty rounds) when not set by config or decree.
+// A non-zero default keeps an idle chain alive and prevents long stall gaps
+#define DAP_CHAIN_ESBOCS_EMPTY_BLOCK_PERIOD_DEFAULT 10
 #define DAP_CHAIN_ESBOCS_GDB_GROUPS_PREFIX          DAP_CHAIN_ESBOCS_CS_TYPE_STR
 #define DAP_CHAIN_CLUSTER_ID_ESBOCS                 0x8000
 
@@ -313,9 +316,113 @@ bool dap_chain_esbocs_remove_validator_from_clusters(dap_chain_net_id_t a_net_id
 uint256_t dap_chain_esbocs_get_collecting_level(dap_chain_t *a_chain);
 dap_enc_key_t *dap_chain_esbocs_get_sign_key(dap_chain_t *a_chain);
 int dap_chain_esbocs_set_min_validators_count(dap_chain_t *a_chain, uint16_t a_new_value);
+/**
+ * @brief Set the committee threshold from a decree, recording the moment it became
+ *        binding (@a a_effective_ts - the anchor's timestamp; 0 means "now").
+ *
+ * The parameter is era-dependent: a replay applies every decree of the zerochain
+ * before the main chain, so without this history every historical block would be
+ * checked against today's threshold and blocks with a smaller committee would be
+ * rejected as short (Backbone block 144150: three signatures on chain, threshold 5).
+ */
+int dap_chain_esbocs_set_min_validators_count_at(dap_chain_t *a_chain, uint16_t a_new_value, uint64_t a_effective_ts);
+/**
+ * @brief The committee threshold in force at @a a_ts (0 = the current value) - the
+ *        same lookup the block verifier uses.
+ */
+uint16_t dap_chain_esbocs_get_min_validators_count_at(dap_chain_net_id_t a_net_id, uint64_t a_ts);
 uint16_t dap_chain_esbocs_get_min_validators_count(dap_chain_net_id_t a_net_id);
 int dap_chain_esbocs_set_emergency_validator(dap_chain_t *a_chain, bool a_add, uint32_t a_sign_type, dap_hash_fast_t *a_validator_hash);
 int dap_chain_esbocs_set_signs_struct_check(dap_chain_t *a_chain, bool a_enable);
+
+/**
+ * @brief dap_chain_esbocs_set_consensus_version
+ *        Apply a consensus-version decree: version 2+ enforces the strict
+ *        verification era from the decree timestamp onwards — blocks without
+ *        committee metadata are rejected outright and every signer must hold
+ *        an active delegated stake. Older blocks keep the lenient semantics.
+ * @param a_chain Chain the decree applies to
+ * @param a_version Consensus version from the decree (>= 2 enables the era)
+ * @param a_decree_ts ts_created of the decree datum: the strict-era boundary
+ * @return 0 on success
+ */
+int dap_chain_esbocs_set_consensus_version(dap_chain_t *a_chain, uint64_t a_version, uint64_t a_decree_ts);
+/**
+ * @brief Apply a consensus-version decree with a block-height activation.
+ *
+ * @param a_activate_height Block at which the decree's rules begin to bind; 0 keeps
+ *        the timestamp boundary of the legacy decrees.
+ * @param a_decree_ts ts_created of the decree datum (fallback boundary, and the
+ *        value older builds compare against).
+ */
+int dap_chain_esbocs_set_consensus_version_at(dap_chain_t *a_chain, uint64_t a_version,
+                                              uint64_t a_activate_height, uint64_t a_decree_ts);
+/**
+ * @brief Does the strict (new-rules) era bind at this block height?
+ *
+ * The single predicate for every rule that differs between the legacy 5.7
+ * behaviour and the new one. Honours, in order: a block-height boundary from a
+ * decree, the legacy-mode config switch ([esbocs] legacy_5_7_mode, which makes the
+ * node ignore timestamp boundaries and wait for a height one), and finally the
+ * timestamp boundary of pre-height decrees. @p a_height = 0 means "no block
+ * context" (mempool, zerochain event): the current chain position is used.
+ */
+bool dap_chain_esbocs_new_rules_in_force_at(dap_chain_t *a_chain, uint64_t a_height);
+/**
+ * @brief The era decision itself, free of any chain state so it can be reasoned
+ *        about (and tested) on its own.
+ *
+ * @param a_version           applied consensus version (0/1 = no version decree)
+ * @param a_height            block-height boundary from the decree (0 = none)
+ * @param a_ts_boundary       timestamp boundary of pre-height decrees (0 = whole chain)
+ * @param a_legacy_mode       [esbocs] legacy_5_7_mode: ignore timestamp boundaries
+ * @param a_block_num         height of the block being judged (0 = no block context)
+ * @param a_block_ts          its timestamp, or the chain's current time
+ */
+DAP_STATIC_INLINE bool dap_chain_esbocs_era_decision(uint64_t a_version, uint64_t a_height,
+        uint64_t a_ts_boundary, bool a_legacy_mode, uint64_t a_block_num, uint64_t a_block_ts)
+{
+    if (a_version < 2)
+        return false;
+    // A height boundary wins: it binds at the same chain position everywhere, while a
+    // decree's creation time judges blocks produced before it was even anchored.
+    if (a_height)
+        return a_block_num >= a_height;
+    // The legacy-mode network waits for the height: the timestamp boundary of an older
+    // decree is exactly what it is told to ignore.
+    if (a_legacy_mode)
+        return false;
+    return !a_ts_boundary || a_block_ts >= a_ts_boundary;
+}
+/* Format versions of the esbocs_state snapshot payload, and the header size each
+ * one starts with. The header grew twice, and a payload keeps the layout of the
+ * version that wrote it: reading a v1 file with the v2/v3 size shifts the record
+ * pointer by four bytes, the bounds check then rejects a perfectly valid section
+ * and the complete-state claim is withdrawn - every start replays the chain. The
+ * .c asserts these numbers against the real struct, so a field added later
+ * cannot silently invalidate the payloads already on disk. */
+#define DAP_CHAIN_ESBOCS_STATE_FORMAT_V1    1
+#define DAP_CHAIN_ESBOCS_STATE_FORMAT_V2    2
+#define DAP_CHAIN_ESBOCS_STATE_FORMAT_V3    3
+#define DAP_CHAIN_ESBOCS_STATE_FORMAT       DAP_CHAIN_ESBOCS_STATE_FORMAT_V3
+// v1: through the emergency-list count and its reserved word;
+// v2: appends the era-history count; v3: appends the activation height.
+#define DAP_CHAIN_ESBOCS_STATE_HDR_SIZE_V1  64
+#define DAP_CHAIN_ESBOCS_STATE_HDR_SIZE_V2  68
+#define DAP_CHAIN_ESBOCS_STATE_HDR_SIZE_V3  76
+
+/** @brief Header size of an esbocs_state payload; 0 = a format this build does not know. */
+DAP_STATIC_INLINE size_t dap_chain_esbocs_state_hdr_size(uint32_t a_format)
+{
+    switch (a_format) {
+        case DAP_CHAIN_ESBOCS_STATE_FORMAT_V1: return DAP_CHAIN_ESBOCS_STATE_HDR_SIZE_V1;
+        case DAP_CHAIN_ESBOCS_STATE_FORMAT_V2: return DAP_CHAIN_ESBOCS_STATE_HDR_SIZE_V2;
+        case DAP_CHAIN_ESBOCS_STATE_FORMAT_V3: return DAP_CHAIN_ESBOCS_STATE_HDR_SIZE_V3;
+        default: return 0;
+    }
+}
+/** @brief Applied consensus version (0/1 = no version decree yet). */
+uint64_t dap_chain_esbocs_get_consensus_version(dap_chain_t *a_chain);
 
 void dap_chain_esbocs_change_debug_mode(dap_chain_t *a_chain, bool a_enable);
 

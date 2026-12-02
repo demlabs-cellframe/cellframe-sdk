@@ -48,6 +48,8 @@
 #include "dap_chain_mempool.h"
 #include "dap_chain_ledger.h"
 #include "dap_chain_ledger_utxo.h"
+#include "dap_chain_ledger_snapshot.h"
+#include "dap_string.h"
 
 
 
@@ -104,6 +106,13 @@ typedef struct dap_s_wallets_cache {
     dap_wallet_cache_unspent_outs_t *unspent_outputs;
 
     _Atomic bool is_loading;
+    // Set once this address has been answered from the ledger index directly
+    // (see s_wallet_cache_enrich_from_index()). An address with this mark is
+    // authoritative for its own (address, token) pairs: an empty lookup result
+    // is then a real "no such output" and must not be reported as "cache can't
+    // answer" (-101), which is what sent callers into a full ledger walk on
+    // every request for a genuinely empty wallet.
+    bool index_enriched;
     UT_hash_handle hh;
 } dap_wallet_cache_t;
 
@@ -112,12 +121,27 @@ typedef struct dap_atom_notify_arg {
     dap_chain_net_t *net;
 } dap_atom_notify_arg_t;
 
-static dap_s_wallets_cache_type_t s_wallets_cache_type = DAP_WALLET_CACHE_TYPE_LOCAL;
+// ALL by default: it indexes every address ever seen (a modest set on the
+// shipped networks) and is what lets the ledger snapshot carry the unspent
+// index, so "wallet outputs" answers instantly for any address with no ledger
+// scan fallback. [wallets] wallets_cache=local|disable brings the old modes back.
+static dap_s_wallets_cache_type_t s_wallets_cache_type = DAP_WALLET_CACHE_TYPE_ALL;
 static dap_wallet_cache_t *s_wallets_cache = NULL;
 static pthread_rwlock_t s_wallet_cache_rwlock;
 static bool s_debug_more = false;
 static _Atomic int s_loading_threads_count = 0;
 static dap_list_t *s_bulk_loading_nets = NULL;
+// Datum index notifications queued for this cache but not yet applied. While
+// it is non-zero (e.g. right after a chain load or a resync pushed tens of
+// thousands of datums through the low-priority proc queues) the cache lags
+// behind the ledger for an arbitrary set of addresses.
+static _Atomic(uint64_t) s_notify_pending = 0;
+// Default for [wallets] wallets_cache_cold_reply: in ALL mode a request the
+// cache can't answer yet gets a fast 503 + Retry-After instead of a ledger
+// fallback scan - a public RPC node must not turn every cold lookup into a
+// full ledger walk, which is what pushed nodes into swap while the cache was
+// (re)building.
+static bool s_cold_reply_unavailable = true;
 
 static bool s_bulk_loading_nets_has(uint64_t a_net_id)
 {
@@ -130,10 +154,220 @@ static bool s_bulk_loading_nets_has(uint64_t a_net_id)
 
 static void s_bulk_loading_nets_add(uint64_t a_net_id)
 {
+    // No duplicates: the list keeps one entry per network and the remove
+    // deletes the first match, so a duplicate would pin "bulk in progress"
+    // (and the /health 503) until the process restarts.
+    if (s_bulk_loading_nets_has(a_net_id))
+        return;
     uint64_t *l_id = DAP_NEW(uint64_t);
     if (l_id)
         *l_id = a_net_id;
     s_bulk_loading_nets = dap_list_append(s_bulk_loading_nets, l_id);
+}
+
+// Nets whose single-pass bulk build has COMPLETED in this process. The
+// datum-notify subscription keeps the cache incremental afterwards, so a new
+// full pass on every ONLINE transition (a node cycling RESYNC<->ONLINE used
+// to start a competing bulk each time - threads, CPU, RSS/swap) is pure
+// waste: one completed pass per network load is enough. Reset on a new
+// chain load (dap_chain_wallet_cache_bulk_reset).
+static dap_list_t *s_bulk_done_nets = NULL;
+
+static bool s_bulk_done_nets_has(uint64_t a_net_id)
+{
+    for (dap_list_t *l_it = s_bulk_done_nets; l_it; l_it = l_it->next) {
+        if (a_net_id == *(uint64_t*)l_it->data)
+            return true;
+    }
+    return false;
+}
+
+static void s_bulk_done_nets_add(uint64_t a_net_id)
+{
+    if (s_bulk_done_nets_has(a_net_id))
+        return;
+    uint64_t *l_id = DAP_NEW(uint64_t);
+    if (l_id)
+        *l_id = a_net_id;
+    s_bulk_done_nets = dap_list_append(s_bulk_done_nets, l_id);
+}
+
+void dap_chain_wallet_cache_bulk_reset(dap_chain_net_id_t a_net_id)
+{
+    for (dap_list_t *l_it = s_bulk_done_nets; l_it;) {
+        dap_list_t *l_next = l_it->next;
+        if (a_net_id.uint64 == *(uint64_t*)l_it->data) {
+            DAP_DELETE(l_it->data);
+            s_bulk_done_nets = dap_list_remove_link(s_bulk_done_nets, l_it);
+        }
+        l_it = l_next;
+    }
+}
+
+// Collector for the ledger's per-address walk: the callback runs with no cache
+// lock held (see the primitive), so the results are gathered first and inserted
+// under one write lock afterwards instead of locking per output.
+typedef struct s_wallet_enrich_ctx {
+    dap_list_t *outs;
+    uint64_t n;
+} s_wallet_enrich_ctx_t;
+
+typedef struct s_wallet_enrich_out {
+    dap_chain_hash_fast_t tx_hash;
+    uint32_t out_idx;
+    uint8_t out_type;
+    dap_time_t ts_unlock;
+    char ticker[DAP_CHAIN_TICKER_SIZE_MAX];
+    uint256_t value;
+} s_wallet_enrich_out_t;
+
+static void s_wallet_enrich_collect(void *a_arg, const dap_chain_hash_fast_t *a_tx_hash,
+        uint32_t a_out_idx, uint8_t a_out_type, dap_time_t a_ts_unlock,
+        const char *a_token_ticker, const uint256_t *a_value)
+{
+    s_wallet_enrich_ctx_t *l_ctx = (s_wallet_enrich_ctx_t *)a_arg;
+    if (!l_ctx || !a_tx_hash || !a_value)
+        return;
+    s_wallet_enrich_out_t *l_out = DAP_NEW_Z(s_wallet_enrich_out_t);
+    if (!l_out)
+        return;
+    l_out->tx_hash = *a_tx_hash;
+    l_out->out_idx = a_out_idx;
+    l_out->out_type = a_out_type;
+    l_out->ts_unlock = a_ts_unlock;
+    l_out->value = *a_value;
+    if (a_token_ticker)
+        dap_strncpy(l_out->ticker, a_token_ticker, DAP_CHAIN_TICKER_SIZE_MAX);
+    l_ctx->outs = dap_list_append(l_ctx->outs, l_out);
+    ++l_ctx->n;
+}
+
+// Fills the index slice of one address straight from the ledger, so a miss becomes
+// a cache hit instead of a ledger walk on every later lookup. Called on a miss
+// only, at most once per address. Identified by the ADDRESS, never by a pointer
+// into the map: the walk runs without the cache lock (it reads the ledger), and
+// the entry can be dropped by invalidate/reset while it runs.
+//
+// The walk itself is index-driven: the ledger index yields candidate transactions
+// and each one's block location, and only those blocks are read (pointwise,
+// parsed in the moment) rather than the whole chain.
+// Returns false when the ledger could not be consulted at all (then the caller
+// keeps its "can't answer yet" contract and lets the normal path take over).
+static bool s_wallet_cache_enrich_from_index(dap_chain_net_t *a_net, const dap_chain_addr_t *a_addr)
+{
+    if (!a_net || !a_net->pub.ledger || !a_addr)
+        return false;
+    s_wallet_enrich_ctx_t l_ctx = { 0 };
+    dap_ledger_foreach_unspent_out_by_addr(a_net->pub.ledger, NULL, a_addr,
+                                           s_wallet_enrich_collect, &l_ctx);
+    pthread_rwlock_wrlock(&s_wallet_cache_rwlock);
+    dap_wallet_cache_t *l_wallet_item = NULL;
+    HASH_FIND(hh, s_wallets_cache, a_addr, sizeof(*a_addr), l_wallet_item);
+    if (!l_wallet_item) {
+        // The entry vanished while the walk ran (invalidate/reset): the walk's
+        // result has no home. Report failure so the caller re-resolves the
+        // address instead of treating the empty cache as an answer.
+        pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+        dap_list_free_full(l_ctx.outs, NULL);
+        return false;
+    }
+    for (dap_list_t *l_it = l_ctx.outs; l_it; l_it = l_it->next) {
+        s_wallet_enrich_out_t *l_out = (s_wallet_enrich_out_t *)l_it->data;
+        unspent_cache_hh_key l_key = { .tx_hash = l_out->tx_hash, .out_idx = l_out->out_idx };
+        dap_wallet_cache_unspent_outs_t *l_item = NULL;
+        HASH_FIND(hh, l_wallet_item->unspent_outputs, &l_key, sizeof(l_key), l_item);
+        if (l_item)
+            continue;   // already known (another path may have inserted it)
+        l_item = DAP_NEW_Z(dap_wallet_cache_unspent_outs_t);
+        if (!l_item)
+            break;
+        l_item->key = l_key;
+        l_item->value = l_out->value;
+        l_item->out_type = (dap_chain_tx_item_type_t)l_out->out_type;
+        l_item->ts_unlock = l_out->ts_unlock;
+        dap_strncpy(l_item->token_ticker, l_out->ticker, DAP_CHAIN_TICKER_SIZE_MAX);
+        HASH_ADD(hh, l_wallet_item->unspent_outputs, key, sizeof(l_item->key), l_item);
+    }
+    l_wallet_item->index_enriched = true;
+    pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+    dap_list_free_full(l_ctx.outs, NULL);
+    debug_if(s_debug_more, L_INFO, "[WALLET_CACHE] %s: index filled from the ledger (%" DAP_UINT64_FORMAT_U " unspent out(s))",
+             dap_chain_addr_to_str_static(a_addr), l_ctx.n);
+    return true;
+}
+
+void dap_chain_wallet_cache_restore_unspent(dap_chain_net_id_t a_net_id, const dap_chain_addr_t *a_addr,
+                                            dap_chain_hash_fast_t *a_tx_hash, uint16_t a_out_idx, uint8_t a_out_type,
+                                            dap_time_t a_ts_unlock, const char *a_ticker, uint256_t a_value)
+{
+    if (s_wallets_cache_type != DAP_WALLET_CACHE_TYPE_ALL)
+        return; // LOCAL mode does not keep a per-address unspent index
+    pthread_rwlock_wrlock(&s_wallet_cache_rwlock);
+    dap_wallet_cache_t *l_wallet_item = NULL;
+    HASH_FIND(hh, s_wallets_cache, a_addr, sizeof(*a_addr), l_wallet_item);
+    if (!l_wallet_item) {
+        l_wallet_item = DAP_NEW_Z(dap_wallet_cache_t);
+        l_wallet_item->wallet_addr = *a_addr;
+        HASH_ADD(hh, s_wallets_cache, wallet_addr, sizeof(l_wallet_item->wallet_addr), l_wallet_item);
+    }
+    unspent_cache_hh_key l_key = { .tx_hash = *a_tx_hash, .out_idx = a_out_idx };
+    dap_wallet_cache_unspent_outs_t *l_item = NULL;
+    HASH_FIND(hh, l_wallet_item->unspent_outputs, &l_key, sizeof(l_key), l_item);
+    if (!l_item) {
+        l_item = DAP_NEW_Z(dap_wallet_cache_unspent_outs_t);
+        l_item->key = l_key;
+        l_item->value = a_value;
+        l_item->out_type = (dap_chain_tx_item_type_t)a_out_type;
+        l_item->ts_unlock = a_ts_unlock;
+        dap_strncpy(l_item->token_ticker, a_ticker, DAP_CHAIN_TICKER_SIZE_MAX);
+        HASH_ADD(hh, l_wallet_item->unspent_outputs, key, sizeof(l_item->key), l_item);
+    }
+    pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+}
+
+size_t dap_chain_wallet_cache_foreach_unspent(dap_chain_net_id_t a_net_id,
+        dap_chain_wallet_cache_unspent_cb_t a_cb, void *a_arg)
+{
+    if (s_wallets_cache_type != DAP_WALLET_CACHE_TYPE_ALL || !a_cb)
+        return 0;
+    size_t l_n = 0;
+    pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
+    for (dap_wallet_cache_t *l_w = s_wallets_cache; l_w; l_w = l_w->hh.next) {
+        if (l_w->wallet_addr.net_id.uint64 != a_net_id.uint64)
+            continue;
+        for (dap_wallet_cache_unspent_outs_t *l_u = l_w->unspent_outputs; l_u; l_u = l_u->hh.next) {
+            a_cb(a_arg, &l_w->wallet_addr, &l_u->key.tx_hash, l_u->key.out_idx,
+                 (uint8_t)l_u->out_type, l_u->ts_unlock, l_u->token_ticker, &l_u->value);
+            ++l_n;
+        }
+    }
+    pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+    return l_n;
+}
+
+size_t dap_chain_wallet_cache_unspent_count(dap_chain_net_id_t a_net_id)
+{
+    if (s_wallets_cache_type != DAP_WALLET_CACHE_TYPE_ALL)
+        return 0;
+    size_t l_n = 0;
+    pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
+    for (dap_wallet_cache_t *l_w = s_wallets_cache; l_w; l_w = l_w->hh.next) {
+        if (l_w->wallet_addr.net_id.uint64 != a_net_id.uint64)
+            continue;
+        for (dap_wallet_cache_unspent_outs_t *l_u = l_w->unspent_outputs; l_u; l_u = l_u->hh.next)
+            ++l_n;
+    }
+    pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+    return l_n;
+}
+
+void dap_chain_wallet_cache_bulk_done_mark(dap_chain_net_id_t a_net_id)
+{
+    // The list is read under the cache lock elsewhere: mutate it under the same
+    // lock (a snapshot restore calls this from the load thread while readers run).
+    pthread_rwlock_wrlock(&s_wallet_cache_rwlock);
+    s_bulk_done_nets_add(a_net_id.uint64);
+    pthread_rwlock_unlock(&s_wallet_cache_rwlock);
 }
 
 static void s_bulk_loading_nets_remove(uint64_t a_net_id)
@@ -156,14 +390,10 @@ static void s_callback_datum_notify(void *a_arg, dap_chain_hash_fast_t *a_datum_
                                     uint32_t a_action, dap_chain_net_srv_uid_t a_uid);
 static void s_callback_datum_removed_notify(void *a_arg, dap_chain_hash_fast_t *a_datum_hash, dap_chain_datum_t *a_datum);
 static void s_wallet_opened_callback(dap_chain_wallet_t *a_wallet, void *a_arg);
-static void *s_wallet_load(void *a_arg);
+static void s_wallet_cache_request_pass(dap_chain_net_t *a_net);
 static void *s_wallet_load_all_for_net(void *a_arg);
-
-typedef struct wallet_cache_load_args {
-    dap_chain_net_t *net;
-    dap_chain_addr_t addr;
-    dap_wallet_cache_t *wallet_item;
-} wallet_cache_load_args_t;
+static int s_wallet_cache_lookup_or_enrich(dap_chain_net_t *a_net, const dap_chain_addr_t *a_addr,
+                                          dap_wallet_cache_t **a_out);
 
 static void s_wallet_cache_drop_unspent_by_tx_hash(dap_wallet_cache_t *a_wallet_item, const dap_hash_fast_t *a_tx_hash)
 {
@@ -220,24 +450,36 @@ static void s_wallet_cache_clear_unspent(dap_wallet_cache_t *a_wallet_item)
     }
 }
 
-// Decides what an address unknown to the cache means in ALL mode: it's only
-// safe to report "genuinely empty wallet" (0) once the initial bulk load for
-// this net has finished. While bulk loading is still running, an unseen
-// address may simply not have been reached by the scan yet - reporting it as
-// empty makes every caller (dap_chain_net_tx_create_by_json among them, see
-// cellframe_node_rpc_overload_research_2026_09 sec. 10.1/9.3.2) skip the
-// ledger fallback entirely and fail compose with "not enough funds" for a
-// wallet that in fact has funds. -101 tells the caller "cache can't answer
-// yet, go check the ledger" instead - the same contract already used for the
-// is_loading and cache-not-populated cases right above each call site.
+// Decides what an address unknown to the cache means in ALL mode. "Genuinely
+// empty" (0) is only an honest answer once the per-address index actually covers
+// the network's history - i.e. the bulk pass ran or a snapshot restored the
+// index (the same completion marker). Without that coverage an unseen address
+// may simply be one the index never reached, and reporting it as empty makes
+// every caller skip its ledger fallback and fail with "not enough funds" for a
+// wallet that in fact has funds. -101 tells the caller "cache can't answer yet,
+// go check the ledger" instead - the same contract already used for the
+// is_loading and cache-not-populated cases at each call site.
+//
+// Note this deliberately does NOT consult the ledger itself: a passive query
+// (a public RPC "wallet outputs") must not turn into a ledger walk per request.
+// The callers that do need an answer have their own fallback, and the write
+// paths enrich the index from the ledger once (see
+// s_wallet_cache_enrich_from_index()) so later lookups are real cache hits.
+// Called with s_wallet_cache_rwlock released: s_bulk_loading_nets is unlinked
+// and freed under the write lock when a net finishes its bulk load.
 static int s_wallet_cache_unknown_addr_ret_code(const dap_chain_addr_t *a_addr)
 {
     if (s_wallets_cache_type != DAP_WALLET_CACHE_TYPE_ALL)
         return -101; // LOCAL/unexpected: address was never meant to be cached, ledger fallback path
-    if (s_bulk_loading_nets_has(a_addr->net_id.uint64)) {
+    pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
+    bool l_bulk_loading = s_bulk_loading_nets_has(a_addr->net_id.uint64);
+    bool l_index_covers = s_bulk_done_nets_has(a_addr->net_id.uint64);
+    pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+    if (l_bulk_loading || !l_index_covers) {
         dap_chain_net_t *l_net = dap_chain_net_by_id(a_addr->net_id);
-        debug_if(s_debug_more, L_DEBUG, "Wallet \"%s\" not yet seen, net %s is still bulk-loading",
-                 dap_chain_addr_to_str_static(a_addr), l_net ? l_net->pub.name : "?");
+        debug_if(s_debug_more, L_DEBUG, "Wallet \"%s\" not yet seen, net %s %s",
+                 dap_chain_addr_to_str_static(a_addr), l_net ? l_net->pub.name : "?",
+                 l_bulk_loading ? "is still bulk-loading" : "has no completed per-address index yet");
         return -101;
     }
     log_it(L_INFO, "Wallet \"%s\" is empty", dap_chain_addr_to_str_static(a_addr));
@@ -258,8 +500,15 @@ static char * s_wallet_cache_type_to_str(dap_s_wallets_cache_type_t a_type)
     }
 }
 
-int dap_chain_wallet_cache_init()
+// The [wallets] mode and the cache lock must be live before the ledger snapshot
+// restore (it runs inside the net init, before dap_chain_wallet_cache_init), or
+// the restored unspent index is silently dropped by the mode check.
+void dap_chain_wallet_cache_preinit(void)
 {
+    static bool s_preinited = false;
+    if (s_preinited)
+        return;
+    s_preinited = true;
     const char *l_walet_cache_type_str = dap_config_get_item_str(g_config, "wallets", "wallets_cache");
     if (l_walet_cache_type_str){
         if (!dap_strcmp(l_walet_cache_type_str, "disable")){
@@ -272,8 +521,210 @@ int dap_chain_wallet_cache_init()
             log_it( L_WARNING, "Unknown cache type in config. Remain default: %s", s_wallet_cache_type_to_str(s_wallets_cache_type));
         }
     }
+    pthread_rwlock_init(&s_wallet_cache_rwlock, NULL);
+}
+
+// Snapshot section "wallet_txs": per-address transaction history. Without it a
+// restored node has the unspent index but an empty wallet_txs, and every
+// 'tx_history -addr' falls back to a full chain datum walk.
+#define DAP_WALLET_CACHE_SNAPSHOT_SECTION "wallet_txs"
+
+typedef struct DAP_PACKED s_wallet_tx_snapshot_rec {
+    dap_hash_fast_t tx_hash;
+    dap_hash_fast_t atom_hash;
+    char token_ticker[DAP_CHAIN_TICKER_SIZE_MAX];
+    int32_t ret_code;
+    uint32_t action;
+    uint64_t srv_uid;
+    uint32_t n_inputs;
+    uint32_t n_outputs;
+    uint8_t multichannel;
+    uint8_t pad[3];
+} s_wallet_tx_snapshot_rec_t;
+
+typedef struct DAP_PACKED s_wallet_tx_snapshot_in {
+    dap_hash_fast_t tx_prev_hash;
+    int32_t tx_out_prev_idx;
+} s_wallet_tx_snapshot_in_t;
+
+typedef struct DAP_PACKED s_wallet_tx_snapshot_out {
+    int32_t tx_out_idx;
+} s_wallet_tx_snapshot_out_t;
+
+static bool s_snapshot_buf_append(dap_string_t *a_out, const void *a_data, size_t a_size)
+{
+    return dap_string_append_len(a_out, (const char *)a_data, a_size) != NULL;
+}
+
+static int s_snapshot_wallet_txs_dump(void *a_ctx, uint64_t a_net_id, dap_string_t *a_out)
+{
+    (void)a_ctx;
+    uint64_t l_count = 0;
+    pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
+    for (dap_wallet_cache_t *l_w = s_wallets_cache; l_w; l_w = l_w->hh.next)
+        if (l_w->wallet_txs && l_w->wallet_addr.net_id.uint64 == a_net_id)
+            ++l_count;
+    if (!s_snapshot_buf_append(a_out, &l_count, sizeof(l_count))) {
+        pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+        return -1;
+    }
+    for (dap_wallet_cache_t *l_w = s_wallets_cache; l_w; l_w = l_w->hh.next) {
+        if (!l_w->wallet_txs || l_w->wallet_addr.net_id.uint64 != a_net_id)
+            continue;
+        uint32_t l_n_tx = (uint32_t)HASH_COUNT(l_w->wallet_txs);
+        if (!s_snapshot_buf_append(a_out, &l_w->wallet_addr, sizeof(l_w->wallet_addr))
+                || !s_snapshot_buf_append(a_out, &l_n_tx, sizeof(l_n_tx))) {
+            pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+            return -1;
+        }
+        for (dap_wallet_tx_cache_t *l_t = l_w->wallet_txs; l_t; l_t = l_t->hh.next) {
+            s_wallet_tx_snapshot_rec_t l_rec = {
+                .tx_hash = l_t->tx_hash,
+                .atom_hash = l_t->atom_hash,
+                .ret_code = l_t->ret_code,
+                .action = (uint32_t)l_t->action,
+                .srv_uid = l_t->srv_uid.uint64,
+                .n_inputs = (uint32_t)dap_list_length(l_t->tx_wallet_inputs),
+                .n_outputs = (uint32_t)dap_list_length(l_t->tx_wallet_outputs),
+                .multichannel = l_t->multichannel ? 1 : 0
+            };
+            dap_strncpy(l_rec.token_ticker, l_t->token_ticker, sizeof(l_rec.token_ticker));
+            if (!s_snapshot_buf_append(a_out, &l_rec, sizeof(l_rec))) {
+                pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+                return -1;
+            }
+            for (dap_list_t *it = l_t->tx_wallet_inputs; it; it = it->next) {
+                dap_wallet_tx_cache_input_t *l_in = it->data;
+                s_wallet_tx_snapshot_in_t l_in_rec = {
+                    .tx_prev_hash = l_in->tx_prev_hash,
+                    .tx_out_prev_idx = l_in->tx_out_prev_idx
+                };
+                if (!s_snapshot_buf_append(a_out, &l_in_rec, sizeof(l_in_rec))) {
+                    pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+                    return -1;
+                }
+            }
+            for (dap_list_t *it = l_t->tx_wallet_outputs; it; it = it->next) {
+                dap_wallet_tx_cache_output_t *l_out = it->data;
+                s_wallet_tx_snapshot_out_t l_out_rec = { .tx_out_idx = l_out->tx_out_idx };
+                if (!s_snapshot_buf_append(a_out, &l_out_rec, sizeof(l_out_rec))) {
+                    pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+                    return -1;
+                }
+            }
+        }
+    }
+    pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+    return 0;
+}
+
+static int s_snapshot_wallet_txs_load(void *a_ctx, const uint8_t *a_data, size_t a_size)
+{
+    (void)a_ctx;
+    if (!a_data || a_size < sizeof(uint64_t))
+        return -1;
+    const uint8_t *l_ptr = a_data, *l_end = a_data + a_size;
+    uint64_t l_n_wallets = 0;
+    memcpy(&l_n_wallets, l_ptr, sizeof(l_n_wallets));
+    l_ptr += sizeof(l_n_wallets);
+    for (uint64_t w = 0; w < l_n_wallets; ++w) {
+        dap_chain_addr_t l_addr = {};
+        uint32_t l_n_tx = 0;
+        if (l_ptr + sizeof(l_addr) + sizeof(l_n_tx) > l_end)
+            return -2;
+        memcpy(&l_addr, l_ptr, sizeof(l_addr));
+        l_ptr += sizeof(l_addr);
+        memcpy(&l_n_tx, l_ptr, sizeof(l_n_tx));
+        l_ptr += sizeof(l_n_tx);
+        dap_chain_net_t *l_net = dap_chain_net_by_id(l_addr.net_id);
+        dap_chain_t *l_chain = l_net
+                ? dap_chain_net_get_default_chain_by_chain_type(l_net, CHAIN_TYPE_TX) : NULL;
+        pthread_rwlock_wrlock(&s_wallet_cache_rwlock);
+        dap_wallet_cache_t *l_wallet_item = NULL;
+        HASH_FIND(hh, s_wallets_cache, &l_addr, sizeof(l_addr), l_wallet_item);
+        if (!l_wallet_item) {
+            l_wallet_item = DAP_NEW_Z(dap_wallet_cache_t);
+            if (!l_wallet_item) {
+                pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+                return -3;
+            }
+            l_wallet_item->wallet_addr = l_addr;
+            l_wallet_item->is_loading = false;
+            HASH_ADD(hh, s_wallets_cache, wallet_addr, sizeof(l_wallet_item->wallet_addr), l_wallet_item);
+        }
+        for (uint32_t t = 0; t < l_n_tx; ++t) {
+            s_wallet_tx_snapshot_rec_t l_rec = {};
+            if (l_ptr + sizeof(l_rec) > l_end) {
+                pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+                return -4;
+            }
+            memcpy(&l_rec, l_ptr, sizeof(l_rec));
+            l_ptr += sizeof(l_rec);
+            if (l_rec.n_inputs > 1024 * 1024 || l_rec.n_outputs > 1024 * 1024) {
+                pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+                return -4;
+            }
+            size_t l_in_size = (size_t)l_rec.n_inputs * sizeof(s_wallet_tx_snapshot_in_t);
+            size_t l_out_size = (size_t)l_rec.n_outputs * sizeof(s_wallet_tx_snapshot_out_t);
+            if (l_ptr + l_in_size + l_out_size > l_end) {
+                pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+                return -5;
+            }
+            const s_wallet_tx_snapshot_in_t *l_ins = (const s_wallet_tx_snapshot_in_t *)l_ptr;
+            l_ptr += l_in_size;
+            const s_wallet_tx_snapshot_out_t *l_outs = (const s_wallet_tx_snapshot_out_t *)l_ptr;
+            l_ptr += l_out_size;
+            dap_wallet_tx_cache_t *l_found = NULL;
+            HASH_FIND(hh, l_wallet_item->wallet_txs, &l_rec.tx_hash, sizeof(l_rec.tx_hash), l_found);
+            if (l_found || !l_chain)
+                continue; // already replayed from the blocks, or no chain to bind
+            dap_wallet_tx_cache_t *l_new = DAP_NEW_Z(dap_wallet_tx_cache_t);
+            if (!l_new) {
+                pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+                return -6;
+            }
+            l_new->tx_hash = l_rec.tx_hash;
+            l_new->atom_hash = l_rec.atom_hash;
+            l_new->chain = l_chain;
+            l_new->ret_code = l_rec.ret_code;
+            l_new->action = (dap_chain_tx_tag_action_type_t)l_rec.action;
+            l_new->srv_uid.uint64 = l_rec.srv_uid;
+            l_new->multichannel = l_rec.multichannel != 0;
+            dap_strncpy(l_new->token_ticker, l_rec.token_ticker, sizeof(l_new->token_ticker));
+            for (uint32_t i = 0; i < l_rec.n_inputs; ++i) {
+                dap_wallet_tx_cache_input_t *l_in = DAP_NEW_Z(dap_wallet_tx_cache_input_t);
+                if (!l_in)
+                    continue;
+                l_in->tx_prev_hash = l_ins[i].tx_prev_hash;
+                l_in->tx_out_prev_idx = l_ins[i].tx_out_prev_idx;
+                l_new->tx_wallet_inputs = dap_list_append(l_new->tx_wallet_inputs, l_in);
+            }
+            for (uint32_t i = 0; i < l_rec.n_outputs; ++i) {
+                dap_wallet_tx_cache_output_t *l_out = DAP_NEW_Z(dap_wallet_tx_cache_output_t);
+                if (!l_out)
+                    continue;
+                l_out->tx_out_idx = l_outs[i].tx_out_idx;
+                l_new->tx_wallet_outputs = dap_list_append(l_new->tx_wallet_outputs, l_out);
+            }
+            HASH_ADD(hh, l_wallet_item->wallet_txs, tx_hash, sizeof(l_new->tx_hash), l_new);
+        }
+        pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+    }
+    log_it(L_NOTICE, "Wallet cache: transaction history restored from the snapshot (%" DAP_UINT64_FORMAT_U
+           " addresses)", l_n_wallets);
+    return 0;
+}
+
+int dap_chain_wallet_cache_init()
+{
+    dap_chain_wallet_cache_preinit();
+    if (s_wallets_cache_type == DAP_WALLET_CACHE_TYPE_ALL)
+        dap_ledger_add_snapshot_section(DAP_WALLET_CACHE_SNAPSHOT_SECTION, 0,
+                s_snapshot_wallet_txs_dump, s_snapshot_wallet_txs_load, NULL);
 
     s_debug_more = dap_config_get_item_bool_default(g_config,"wallet","debug_more", s_debug_more);
+    s_cold_reply_unavailable = dap_config_get_item_bool_default(g_config, "wallets", "wallets_cache_cold_reply_unavailable",
+                                                                s_cold_reply_unavailable);
 
     if (s_wallets_cache_type == DAP_WALLET_CACHE_TYPE_DISABLED){
         debug_if(s_debug_more, L_DEBUG, "Wallet cache is disabled.");
@@ -281,8 +732,6 @@ int dap_chain_wallet_cache_init()
     }
 
     log_it(L_INFO, "Wallet cache type: %s", s_wallet_cache_type_to_str(s_wallets_cache_type));
-
-    pthread_rwlock_init(&s_wallet_cache_rwlock, NULL);
 
     {
         uint16_t l_addrs_count = 0;
@@ -319,8 +768,9 @@ int dap_chain_wallet_cache_init()
                     l_arg->chain = l_chain;
                     l_arg->net = l_net;
                     dap_proc_thread_t *l_pt = dap_proc_thread_get_auto();
-                    dap_chain_add_callback_datum_index_notify(l_chain, s_callback_datum_notify, l_pt, l_arg);
-                    dap_chain_add_callback_datum_removed_from_index_notify(l_chain, s_callback_datum_removed_notify, l_pt, l_arg);
+                    dap_chain_add_callback_datum_index_notify_ex(l_chain, s_callback_datum_notify, l_pt, l_arg, &s_notify_pending);
+                    dap_chain_add_callback_datum_removed_from_index_notify_ex(l_chain, s_callback_datum_removed_notify, l_pt, l_arg,
+                                                                              &s_notify_pending);
                 }
             }
             l_chain=l_chain->next;
@@ -390,12 +840,20 @@ int dap_chain_wallet_cache_load_for_net(dap_chain_net_t *a_net)
 #endif
 
     dap_list_t *l_local_addr_list = dap_chain_wallet_get_local_addr();
-    if (!l_local_addr_list) {
+    if (!l_local_addr_list && s_wallets_cache_type != DAP_WALLET_CACHE_TYPE_ALL) {
         debug_if(s_debug_more, L_DEBUG, "No local wallets found for net %s", a_net->pub.name);
         return 0;
     }
 
     int l_count = 0;
+    // With a restored index (completion marker set, e.g. by a v2 snapshot) the
+    // local addresses are already covered by the per-address unspent records:
+    // do NOT mark them loading, or the catch-up below starts a full history
+    // pass on every start - that walk is I/O-bound and takes hours on a full
+    // Backbone chain (seen live on cf-mm-0).
+    pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
+    bool l_index_restored = s_bulk_done_nets_has(a_net->pub.id.uint64);
+    pthread_rwlock_unlock(&s_wallet_cache_rwlock);
     pthread_rwlock_wrlock(&s_wallet_cache_rwlock);
     for (dap_list_t *it = l_local_addr_list; it; it = it->next) {
         dap_chain_addr_t *l_addr = (dap_chain_addr_t *)it->data;
@@ -406,21 +864,56 @@ int dap_chain_wallet_cache_load_for_net(dap_chain_net_t *a_net)
         if (!l_wallet_item) {
             l_wallet_item = DAP_NEW_Z(dap_wallet_cache_t);
             l_wallet_item->wallet_addr = *l_addr;
-            l_wallet_item->is_loading = true;
+            l_wallet_item->is_loading = !l_index_restored;
             HASH_ADD(hh, s_wallets_cache, wallet_addr, sizeof(dap_chain_addr_t), l_wallet_item);
-            l_count++;
-        } else if (!l_wallet_item->is_loading && !l_wallet_item->wallet_txs) {
+            if (!l_index_restored)
+                l_count++;
+        } else if (!l_index_restored && !l_wallet_item->is_loading && !l_wallet_item->wallet_txs) {
             l_wallet_item->is_loading = true;
             l_count++;
         }
     }
-    if (l_count && !s_bulk_loading_nets_has(a_net->pub.id.uint64))
+    // ALL mode indexes every address on the net, with or without local wallets.
+    // Without this a node with zero local wallets never started the bulk pass,
+    // so the cache answered "genuinely empty" (ret 0) for funded addresses and
+    // neither the -101 cold path nor is_warm() could ever trigger.
+    //
+    // One full pass per network load: the datum-notify subscription keeps the
+    // cache incremental, so ONLINE-transition re-runs of the whole-history
+    // bulk are skipped (they only burned CPU/threads/swap on resync cycles).
+    // The "bulk in progress" marker is set ONLY together with the actual
+    // spawn - an early exit (pass already done, or already running) must not
+    // leave it behind: is_warm() answered 503 "bulk build in progress" for
+    // hours/days after a second load_for_net() on a completed pass.
+    bool l_bulk_needed = (l_count || s_wallets_cache_type == DAP_WALLET_CACHE_TYPE_ALL)
+            && !s_bulk_done_nets_has(a_net->pub.id.uint64)
+            && !s_bulk_loading_nets_has(a_net->pub.id.uint64);
+    if (l_bulk_needed)
         s_bulk_loading_nets_add(a_net->pub.id.uint64);
     pthread_rwlock_unlock(&s_wallet_cache_rwlock);
     dap_list_free_full(l_local_addr_list, NULL);
 
-    if (!l_count) {
+    if (!l_count && s_wallets_cache_type != DAP_WALLET_CACHE_TYPE_ALL) {
         debug_if(s_debug_more, L_DEBUG, "No wallets needed cache loading for net %s", a_net->pub.name);
+        return 0;
+    }
+    if (!l_bulk_needed) {
+        debug_if(s_debug_more, L_DEBUG, "Wallet cache bulk pass for net %s is already completed or in progress, "
+                 "skipping the repeat run (incremental notify keeps it fresh)", a_net->pub.name);
+        // Addresses can be marked loading while no pass could start (a pass
+        // completed earlier, e.g. marked done by a snapshot restore): give them
+        // their coalesced catch-up, or reads answer -101 forever.
+        pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
+        bool l_any_loading = false;
+        for (dap_wallet_cache_t *l_w = s_wallets_cache; l_w; l_w = l_w->hh.next) {
+            if (l_w->wallet_addr.net_id.uint64 == a_net->pub.id.uint64 && l_w->is_loading) {
+                l_any_loading = true;
+                break;
+            }
+        }
+        pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+        if (l_any_loading)
+            s_wallet_cache_request_pass(a_net);
         return 0;
     }
 
@@ -429,17 +922,102 @@ int dap_chain_wallet_cache_load_for_net(dap_chain_net_t *a_net)
     pthread_attr_init(&l_attr);
     pthread_attr_setdetachstate(&l_attr, PTHREAD_CREATE_DETACHED);
     atomic_fetch_add(&s_loading_threads_count, 1);
-    pthread_create(&l_tid, &l_attr, s_wallet_load_all_for_net, a_net);
+    if (pthread_create(&l_tid, &l_attr, s_wallet_load_all_for_net, a_net)) {
+        // No thread will ever run the pass: the marker and the counter must go
+        // back, or the "bulk in progress" state sticks until restart.
+        atomic_fetch_sub(&s_loading_threads_count, 1);
+        pthread_rwlock_wrlock(&s_wallet_cache_rwlock);
+        s_bulk_loading_nets_remove(a_net->pub.id.uint64);
+        pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+        log_it(L_CRITICAL, "Can't start the wallet cache pass for net %s (pthread_create failed)", a_net->pub.name);
+        return -1;
+    }
     pthread_attr_destroy(&l_attr);
 
     log_it(L_INFO, "Started single-pass wallet cache load for %d wallet(s) in net %s", l_count, a_net->pub.name);
     return 0;
 }
 
+bool dap_chain_wallet_cache_mode_all(void)
+{
+    return s_wallets_cache_type == DAP_WALLET_CACHE_TYPE_ALL;
+}
+
+bool dap_chain_wallet_cache_cold_reply_unavailable(void)
+{
+    return s_wallets_cache_type == DAP_WALLET_CACHE_TYPE_ALL && s_cold_reply_unavailable;
+}
+
+static int s_save_tx_cache_for_addr(dap_chain_t *a_chain, dap_chain_addr_t *a_addr, dap_chain_datum_tx_t *a_tx,
+                                    dap_hash_fast_t *a_tx_hash, dap_hash_fast_t *a_atom_hash, int a_ret_code,
+                                    char *a_main_token_ticker, dap_chain_net_srv_uid_t a_srv_uid,
+                                    dap_chain_tx_tag_action_type_t a_action, char a_cache_op);
+
+bool dap_chain_wallet_cache_index_restored(dap_chain_net_id_t a_net_id)
+{
+    if (s_wallets_cache_type != DAP_WALLET_CACHE_TYPE_ALL)
+        return false;
+    pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
+    bool l_restored = s_bulk_done_nets_has(a_net_id.uint64);
+    pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+    return l_restored;
+}
+
+void dap_chain_wallet_cache_history_fill(dap_chain_t *a_chain, const dap_chain_addr_t *a_addr,
+                                         dap_chain_datum_tx_t *a_tx, dap_hash_fast_t *a_tx_hash,
+                                         dap_hash_fast_t *a_atom_hash, int a_ret_code)
+{
+    if (!a_chain || !a_addr || !a_tx || !a_tx_hash)
+        return;
+    dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
+    s_save_tx_cache_for_addr(a_chain, (dap_chain_addr_t *)a_addr, a_tx, a_tx_hash, a_atom_hash,
+                             a_ret_code,
+                             l_net ? (char *)dap_ledger_tx_get_token_ticker_by_hash(l_net->pub.ledger, a_tx_hash) : NULL,
+                             (dap_chain_net_srv_uid_t){ .uint64 = 0 },
+                             DAP_CHAIN_TX_TAG_ACTION_UNKNOWN, 'a');
+}
+
+bool dap_chain_wallet_cache_is_warm(dap_chain_net_id_t a_net_id, char *a_reason, size_t a_reason_size)
+{
+    if (s_wallets_cache_type == DAP_WALLET_CACHE_TYPE_DISABLED)
+        return true;
+    if (s_wallets_cache_type == DAP_WALLET_CACHE_TYPE_ALL) {
+        dap_chain_net_t *l_net = dap_chain_net_by_id(a_net_id);
+        // ALL mode is built from datum notifications: in LOADING they are not
+        // delivered yet, so the cache can't answer for any address.
+        if (!l_net || dap_chain_net_get_load_mode(l_net)) {
+            if (a_reason && a_reason_size)
+                snprintf(a_reason, a_reason_size, "wallet cache: net %s loading", l_net ? l_net->pub.name : "?");
+            return false;
+        }
+    }
+    pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
+    bool l_bulk = s_bulk_loading_nets_has(a_net_id.uint64);
+    pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+    if (l_bulk) {
+        if (a_reason && a_reason_size)
+            snprintf(a_reason, a_reason_size, "wallet cache: bulk build in progress");
+        return false;
+    }
+    uint64_t l_pending = atomic_load(&s_notify_pending);
+    // A handful of in-flight notifications is normal steady state (every new
+    // block queues some); a backlog means the cache is still catching up.
+    if (l_pending > DAP_WALLET_CACHE_PENDING_WARM_MAX) {
+        if (a_reason && a_reason_size)
+            snprintf(a_reason, a_reason_size, "wallet cache: %" DAP_UINT64_FORMAT_U " datum notifications pending", l_pending);
+        return false;
+    }
+    return true;
+}
+
 void dap_chain_wallet_cache_invalidate_net(dap_chain_net_id_t a_net_id)
 {
     if (s_wallets_cache_type == DAP_WALLET_CACHE_TYPE_DISABLED)
         return;
+    // The cache is about to be wiped: the "bulk pass completed" marker must go
+    // with it, or the emptied cache would never be rebuilt (reads would answer
+    // "empty" instead of scheduling a pass).
+    dap_chain_wallet_cache_bulk_reset(a_net_id);
 
     pthread_rwlock_wrlock(&s_wallet_cache_rwlock);
     dap_wallet_cache_t *l_wallet_item = NULL, *l_tmp = NULL;
@@ -683,18 +1261,18 @@ int dap_chain_wallet_cache_tx_find_outs_mempool_check(dap_chain_net_t *a_net, co
     }
 
     dap_wallet_cache_t *l_wallet_item = NULL;
-    pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
-    HASH_FIND(hh, s_wallets_cache, a_addr, sizeof(dap_chain_addr_t), l_wallet_item);
-    if ( l_wallet_item ) {
-        if ( l_wallet_item->is_loading ) {
-            pthread_rwlock_unlock(&s_wallet_cache_rwlock);
-            log_it( L_WARNING, "Wallet address \"%s\" is pending...", dap_chain_addr_to_str_static(a_addr));
-            return -101;
-        }
-    } else {
-        pthread_rwlock_unlock(&s_wallet_cache_rwlock);
-        return s_wallet_cache_unknown_addr_ret_code(a_addr);
+    int l_lookup_rc = s_wallet_cache_lookup_or_enrich(a_net, a_addr, &l_wallet_item);
+    if (l_lookup_rc < 0)
+        return l_lookup_rc;             // -101 "can't answer": let the caller fall back
+    if (l_lookup_rc == 0) {
+        // The index covers this net and has no such address: an authoritative
+        // empty answer. No lock is held and there is no entry to walk.
+        *a_outs_list = NULL;
+        if (a_value_transfer)
+            *a_value_transfer = uint256_0;
+        return 0;
     }
+    // l_lookup_rc == 1: entry found, read lock held here, released below.
 
     dap_wallet_cache_unspent_outs_t *l_item_cur = NULL, *l_tmp = NULL;
     HASH_ITER(hh, l_wallet_item->unspent_outputs, l_item_cur, l_tmp) {
@@ -734,15 +1312,75 @@ int dap_chain_wallet_cache_tx_find_outs_mempool_check(dap_chain_net_t *a_net, co
     // CRITICAL FIX: Check if cache was actually loaded
     // If wallet_txs is NULL, cache was never populated - trigger fallback to ledger
     // If wallet_txs exists but unspent_outputs is empty, wallet is genuinely empty - return success
-    if (!l_list_used_out && !l_wallet_item->wallet_txs) {
-        debug_if(s_debug_more, L_DEBUG, "[WALLET_CACHE] Cache not loaded for %s (wallet_txs=NULL), falling back to ledger",
-                 dap_chain_addr_to_str_static(a_addr));
-        pthread_rwlock_unlock(&s_wallet_cache_rwlock);
-        return -101;  // Return error to trigger fallback to ledger
-    }
-
     pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+    if (!l_list_used_out && !l_wallet_item->wallet_txs) {
+        // wallet_txs (the per-address HISTORY) is a separate index that the
+        // snapshot does not carry yet, so its absence is not evidence about the
+        // unspent set. The unspent answer is authoritative when either the index
+        // was restored from a snapshot or this address was filled from the ledger
+        // by s_wallet_cache_lookup_or_enrich() - in both cases an empty result IS
+        // the answer, and the caller needs a quick reply, not a full ledger walk
+        // (that walk turned a 5 ms reply into a 30 s one). The flags are read
+        // under the read lock the caller already holds, so no re-check is needed.
+        if (!l_wallet_item->index_enriched && !dap_chain_wallet_cache_index_restored(a_net->pub.id)) {
+            debug_if(s_debug_more, L_DEBUG, "[WALLET_CACHE] Cache not loaded for %s (wallet_txs=NULL), falling back to ledger",
+                     dap_chain_addr_to_str_static(a_addr));
+            return -101;  // Return error to trigger fallback to ledger
+        }
+    }
     return 0;
+}
+
+// Looks the address up and, on a miss, fills its index slice from the ledger once
+// (see s_wallet_cache_enrich_from_index()). Return protocol - the three outcomes
+// must stay distinguishable, because "authoritative empty" (no entry, no lock) is
+// NOT the same as "entry found" (entry, read lock held):
+//   1  - entry found: the caller holds the read lock and *a_out is valid
+//   0  - no entry, but the index covers this net: an authoritative empty answer
+//        (the lock is NOT held, *a_out is NULL - the caller must not dereference)
+//   <0 - cannot answer yet (-101) or a hard error: the caller returns it as is
+// Shared by every read path so they cannot drift apart: before this, one variant
+// had the restored-index escape and the other did not, and the difference was a
+// full ledger walk per lookup on the variant without it.
+static int s_wallet_cache_lookup_or_enrich(dap_chain_net_t *a_net, const dap_chain_addr_t *a_addr,
+                                          dap_wallet_cache_t **a_out)
+{
+    dap_wallet_cache_t *l_wallet_item = NULL;
+    *a_out = NULL;
+    pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
+    HASH_FIND(hh, s_wallets_cache, a_addr, sizeof(dap_chain_addr_t), l_wallet_item);
+    if (!l_wallet_item) {
+        pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+        int l_rc = s_wallet_cache_unknown_addr_ret_code(a_addr);
+        // 0 ("genuinely empty") passed straight through would make the caller
+        // dereference the NULL entry it got back; report it as the distinct
+        // "authoritative empty" outcome instead.
+        return l_rc == 0 ? 0 : l_rc;
+    }
+    if (l_wallet_item->is_loading) {
+        pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+        log_it(L_WARNING, "Wallet address \"%s\" is pending...", dap_chain_addr_to_str_static(a_addr));
+        return -101;
+    }
+    if (!l_wallet_item->index_enriched) {
+        // Miss: fill this address's slice of the index straight from the ledger
+        // ONCE. The walk reads the ledger and must not run under the cache lock,
+        // so the lock is dropped and re-taken, then the entry is re-found - it is
+        // identified by the address because it can be dropped while the walk runs
+        // (invalidate/reset), and the enrich call re-resolves it itself.
+        pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+        if (!s_wallet_cache_enrich_from_index(a_net, a_addr))
+            return -101;    // ledger not consultable (or the entry went away): re-ask
+        pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
+        HASH_FIND(hh, s_wallets_cache, a_addr, sizeof(dap_chain_addr_t), l_wallet_item);
+        if (!l_wallet_item) {
+            pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+            int l_rc = s_wallet_cache_unknown_addr_ret_code(a_addr);
+            return l_rc == 0 ? 0 : l_rc;
+        }
+    }
+    *a_out = l_wallet_item;
+    return 1;   // read lock held on success
 }
 
 int dap_chain_wallet_cache_tx_find_outs_with_val_mempool_check(dap_chain_net_t *a_net, const char *a_token_ticker, const dap_chain_addr_t *a_addr, 
@@ -780,18 +1418,18 @@ int dap_chain_wallet_cache_tx_find_outs_with_val_mempool_check(dap_chain_net_t *
     }
 
     dap_wallet_cache_t *l_wallet_item = NULL;
-    pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
-    HASH_FIND(hh, s_wallets_cache, a_addr, sizeof(dap_chain_addr_t), l_wallet_item);
-    if ( l_wallet_item ) {
-        if ( l_wallet_item->is_loading ) {
-            pthread_rwlock_unlock(&s_wallet_cache_rwlock);
-            log_it( L_WARNING, "Wallet address \"%s\" is pending...", dap_chain_addr_to_str_static(a_addr));
-            return -101;
-        }
-    } else {
-        pthread_rwlock_unlock(&s_wallet_cache_rwlock);
-        return s_wallet_cache_unknown_addr_ret_code(a_addr);
+    int l_lookup_rc = s_wallet_cache_lookup_or_enrich(a_net, a_addr, &l_wallet_item);
+    if (l_lookup_rc < 0)
+        return l_lookup_rc;             // -101 "can't answer": let the caller fall back
+    if (l_lookup_rc == 0) {
+        // Authoritative empty answer: the index covers this net and this address
+        // has no outputs. No lock and no entry to walk.
+        *a_outs_list = NULL;
+        if (a_value_transfer)
+            *a_value_transfer = uint256_0;
+        return 0;
     }
+    // l_lookup_rc == 1: entry found, read lock held here, released below.
 
     dap_wallet_cache_unspent_outs_t *l_item_cur = NULL, *l_tmp = NULL;
     HASH_ITER(hh, l_wallet_item->unspent_outputs, l_item_cur, l_tmp) {
@@ -827,14 +1465,21 @@ int dap_chain_wallet_cache_tx_find_outs_with_val_mempool_check(dap_chain_net_t *
         }
     }
 
-    // CRITICAL FIX: Check if cache was actually loaded
-    // If wallet_txs is NULL, cache was never populated - trigger fallback to ledger
-    // If wallet_txs exists but unspent_outputs is empty, wallet is genuinely empty - return success
-    if (!l_list_used_out && !l_wallet_item->wallet_txs) {
-        debug_if(s_debug_more, L_DEBUG, "[WALLET_CACHE] Cache not loaded for %s (wallet_txs=NULL), falling back to ledger",
-                 dap_chain_addr_to_str_static(a_addr));
-        pthread_rwlock_unlock(&s_wallet_cache_rwlock);
-        return -101;  // Return error to trigger fallback to ledger
+    // The per-address HISTORY (wallet_txs) is a different index and the snapshot
+    // does not carry it yet, so its absence says nothing about the unspent set.
+    // The unspent answer is authoritative once the address was filled from the
+    // ledger (index_enriched) or the index was restored from a snapshot: an empty
+    // list then IS the answer. Without this the empty case was reported as "cache
+    // can't answer" and every request for a funded-but-unspent address went to a
+    // full ledger walk - the same 5 ms -> 30 s regression the sibling variant
+    // already guarded against.
+    if (!l_list_used_out && !l_wallet_item->wallet_txs && !l_wallet_item->index_enriched) {
+        if (!dap_chain_wallet_cache_index_restored(a_net->pub.id)) {
+            debug_if(s_debug_more, L_DEBUG, "[WALLET_CACHE] Cache not loaded for %s (wallet_txs=NULL), falling back to ledger",
+                     dap_chain_addr_to_str_static(a_addr));
+            pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+            return -101;  // Return error to trigger fallback to ledger
+        }
     }
 
     pthread_rwlock_unlock(&s_wallet_cache_rwlock);
@@ -862,9 +1507,23 @@ static int s_save_cache_for_addr_in_net(dap_chain_net_t *a_net, dap_chain_addr_t
             if(l_chain->datum_types[i] == CHAIN_TYPE_TX){
                 dap_chain_datum_iter_t *l_iter = l_chain->callback_datum_iter_create(l_chain);
 
+                uint64_t l_datums = 0;
+                uint64_t l_ts_last = (uint64_t)time(NULL);
                 for (dap_chain_datum_t *l_datum = l_chain->callback_datum_iter_get_first(l_iter);
                         l_datum;
                         l_datum = l_chain->callback_datum_iter_get_next(l_iter)){
+                    // Progress trace: a full pass over the history is the one
+                    // startup/online step without any other visible progress,
+                    // and it is the first thing to look at when a node reports
+                    // the wallet index building for hours.
+                    ++l_datums;
+                    if (!(l_datums & 0x1FFFF)) {
+                        uint64_t l_now = (uint64_t)time(NULL);
+                        log_it(L_NOTICE, "Wallet cache pass over chain %s: %"DAP_UINT64_FORMAT_U
+                               " datums scanned (+%"DAP_UINT64_FORMAT_U" s)",
+                               l_chain->name, l_datums, l_now - l_ts_last);
+                        l_ts_last = l_now;
+                    }
 
                     if (l_datum->header.type_id == DAP_CHAIN_DATUM_TX)
                         s_save_tx_cache_for_addr(l_chain, a_addr, (dap_chain_datum_tx_t*)l_datum->data, l_iter->cur_hash,l_iter->cur_atom_hash,
@@ -908,19 +1567,6 @@ static void s_callback_datum_removed_notify(void *a_arg, dap_chain_hash_fast_t *
                              NULL, (dap_chain_net_srv_uid_t){ }, DAP_CHAIN_TX_TAG_ACTION_UNKNOWN, 'd');
 }
 
-static void *s_wallet_load(void *a_arg)
-{
-    wallet_cache_load_args_t *l_args = (wallet_cache_load_args_t*)a_arg;
-
-    s_save_cache_for_addr_in_net(l_args->net, &l_args->addr);
-
-    l_args->wallet_item->is_loading = false;
-    DAP_DEL_Z(a_arg);
-
-    atomic_fetch_sub(&s_loading_threads_count, 1);
-    return NULL;
-}
-
 // Addresses already present in the cache before a bulk pass started. The
 // single pass reads every datum and checks every output against the known
 // address set, so for any address that was already known the pass is a
@@ -942,72 +1588,104 @@ static void *s_wallet_load_all_for_net(void *a_arg)
     time_t l_ts_start = time(NULL);
     log_it(L_INFO, "Single-pass wallet cache build started for net %s", l_net->pub.name);
 
-    // Pre-pass snapshot of the addresses the single pass will fully cover.
-    dap_list_t *l_pre_addrs = NULL;
-    pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
-    dap_wallet_cache_t *l_pre_item;
-    for (l_pre_item = s_wallets_cache; l_pre_item; l_pre_item = l_pre_item->hh.next) {
-        if (l_pre_item->wallet_addr.net_id.uint64 != l_net->pub.id.uint64)
-            continue;
-        dap_chain_addr_t *l_addr = DAP_NEW(dap_chain_addr_t);
-        if (l_addr) {
-            *l_addr = l_pre_item->wallet_addr;
-            l_pre_addrs = dap_list_append(l_pre_addrs, l_addr);
-        }
-    }
-    pthread_rwlock_unlock(&s_wallet_cache_rwlock);
-
-    s_save_cache_for_addr_in_net(l_net, NULL);
-
-    dap_list_t *l_missed = NULL;
-    pthread_rwlock_wrlock(&s_wallet_cache_rwlock);
-    s_bulk_loading_nets_remove(l_net->pub.id.uint64);
-    dap_wallet_cache_t *l_item, *l_tmp;
-    HASH_ITER(hh, s_wallets_cache, l_item, l_tmp) {
-        if (l_item->wallet_addr.net_id.uint64 != l_net->pub.id.uint64)
-            continue;
-        if (!l_item->wallet_txs && !s_addr_list_has(l_pre_addrs, &l_item->wallet_addr)) {
+    for (;;) {
+        // Pre-pass snapshot of the addresses the single pass will fully cover.
+        dap_list_t *l_pre_addrs = NULL;
+        pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
+        dap_wallet_cache_t *l_pre_item;
+        for (l_pre_item = s_wallets_cache; l_pre_item; l_pre_item = l_pre_item->hh.next) {
+            if (l_pre_item->wallet_addr.net_id.uint64 != l_net->pub.id.uint64)
+                continue;
             dap_chain_addr_t *l_addr = DAP_NEW(dap_chain_addr_t);
-            if (l_addr)
-                *l_addr = l_item->wallet_addr;
-            l_missed = dap_list_append(l_missed, l_addr);
-        } else {
-            l_item->is_loading = false;
+            if (l_addr) {
+                *l_addr = l_pre_item->wallet_addr;
+                l_pre_addrs = dap_list_append(l_pre_addrs, l_addr);
+            }
         }
-    }
-    pthread_rwlock_unlock(&s_wallet_cache_rwlock);
-    dap_list_free_full(l_pre_addrs, NULL);
-
-    for (dap_list_t *l_it = l_missed; l_it; l_it = l_it->next) {
-        dap_chain_addr_t *l_addr = (dap_chain_addr_t *)l_it->data;
-        dap_wallet_cache_t *l_wallet_item = NULL;
-        pthread_rwlock_wrlock(&s_wallet_cache_rwlock);
-        HASH_FIND(hh, s_wallets_cache, l_addr, sizeof(dap_chain_addr_t), l_wallet_item);
-        if (l_wallet_item && !l_wallet_item->wallet_txs)
-            l_wallet_item->is_loading = true;
         pthread_rwlock_unlock(&s_wallet_cache_rwlock);
-        if (!l_wallet_item) {
-            DAP_DELETE(l_addr);
-            continue;
+
+        s_save_cache_for_addr_in_net(l_net, NULL);
+
+        pthread_rwlock_wrlock(&s_wallet_cache_rwlock);
+        dap_wallet_cache_t *l_item, *l_tmp;
+        HASH_ITER(hh, s_wallets_cache, l_item, l_tmp) {
+            if (l_item->wallet_addr.net_id.uint64 != l_net->pub.id.uint64)
+                continue;
+            // Addresses that appeared while this pass ran keep is_loading: the
+            // follow-up round below covers them with one more full pass - far
+            // cheaper than a per-address chain walk, and no thread per address.
+            if (l_item->wallet_txs || s_addr_list_has(l_pre_addrs, &l_item->wallet_addr))
+                l_item->is_loading = false;
         }
-        wallet_cache_load_args_t *l_args = DAP_NEW_Z(wallet_cache_load_args_t);
-        l_args->net = l_net;
-        l_args->addr = *l_addr;
-        l_args->wallet_item = l_wallet_item;
-        pthread_t l_tid;
-        pthread_attr_t l_attr;
-        pthread_attr_init(&l_attr);
-        pthread_attr_setdetachstate(&l_attr, PTHREAD_CREATE_DETACHED);
-        atomic_fetch_add(&s_loading_threads_count, 1);
-        pthread_create(&l_tid, &l_attr, s_wallet_load, l_args);
-        DAP_DELETE(l_addr);
+        pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+        dap_list_free_full(l_pre_addrs, NULL);
+
+        pthread_rwlock_wrlock(&s_wallet_cache_rwlock);
+        s_bulk_done_nets_add(l_net->pub.id.uint64);
+        pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+
+        // Wallets opened while this pass ran: one more pass services their
+        // marked addresses (an address is marked loading exactly until a pass
+        // covers it, so the loop terminates).
+        // Release the "bulk in progress" marker only when the pass truly ends,
+        // and take the last round check under the same write lock: an address
+        // opened concurrently either lands in this check (one more round) or
+        // creates its own pass right after the marker is gone - is_warm() must
+        // never report ready while a pass is still running.
+        bool l_again = false;
+        pthread_rwlock_wrlock(&s_wallet_cache_rwlock);
+        for (dap_wallet_cache_t *l_w = s_wallets_cache; l_w; l_w = l_w->hh.next) {
+            if (l_w->wallet_addr.net_id.uint64 == l_net->pub.id.uint64 && l_w->is_loading) {
+                l_again = true;
+                break;
+            }
+        }
+        if (!l_again)
+            s_bulk_loading_nets_remove(l_net->pub.id.uint64);
+        pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+        if (!l_again)
+            break;
+        log_it(L_NOTICE, "Wallet cache build for net %s: addresses appeared while the pass ran, running another pass",
+               l_net->pub.name);
     }
-    dap_list_free(l_missed);
 
     log_it(L_INFO, "Single-pass wallet cache build for net %s completed in %llu sec",
            l_net->pub.name, (unsigned long long)(time(NULL) - l_ts_start));
     atomic_fetch_sub(&s_loading_threads_count, 1);
     return NULL;
+}
+
+// Coalesced catch-up: the address is already marked loading; start ONE pass
+// over the chain that services every marked address (or let the pass that is
+// already running pick it up). A detached full-history walker per opened
+// wallet used to explode a many-wallet node into hundreds of competing
+// threads and stare at /health 503 "bulk build in progress" for hours.
+static void s_wallet_cache_request_pass(dap_chain_net_t *a_net)
+{
+    pthread_rwlock_wrlock(&s_wallet_cache_rwlock);
+    bool l_start = !s_bulk_loading_nets_has(a_net->pub.id.uint64);
+    if (l_start)
+        s_bulk_loading_nets_add(a_net->pub.id.uint64);
+    pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+    if (!l_start)
+        return;
+    pthread_t l_tid;
+    pthread_attr_t l_attr;
+    pthread_attr_init(&l_attr);
+    pthread_attr_setdetachstate(&l_attr, PTHREAD_CREATE_DETACHED);
+    atomic_fetch_add(&s_loading_threads_count, 1);
+    if (pthread_create(&l_tid, &l_attr, s_wallet_load_all_for_net, a_net)) {
+        atomic_fetch_sub(&s_loading_threads_count, 1);
+        pthread_rwlock_wrlock(&s_wallet_cache_rwlock);
+        s_bulk_loading_nets_remove(a_net->pub.id.uint64);
+        pthread_rwlock_unlock(&s_wallet_cache_rwlock);
+        log_it(L_CRITICAL, "Can't start the wallet cache catch-up pass for net %s (pthread_create failed)",
+               a_net->pub.name);
+        return;
+    }
+    pthread_attr_destroy(&l_attr);
+    log_it(L_INFO, "Wallet cache catch-up pass started for net %s (a wallet was opened after the bulk pass)",
+           a_net->pub.name);
 }
 
 static void s_wallet_opened_callback(dap_chain_wallet_t *a_wallet, void *a_arg)
@@ -1041,20 +1719,9 @@ static void s_wallet_opened_callback(dap_chain_wallet_t *a_wallet, void *a_arg)
         l_wallet_item->is_loading = true;
         HASH_ADD(hh, s_wallets_cache, wallet_addr, sizeof(dap_chain_addr_t), l_wallet_item);
         pthread_rwlock_unlock(&s_wallet_cache_rwlock);
-
-        wallet_cache_load_args_t *l_args = DAP_NEW_Z(wallet_cache_load_args_t);
-        l_args->net = l_net;
-        l_args->addr = *l_addr;
-        l_args->wallet_item = l_wallet_item;
-
-        pthread_t l_tid;
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        atomic_fetch_add(&s_loading_threads_count, 1);
-        pthread_create(&l_tid, &attr, s_wallet_load, l_args);
         DAP_DELETE(l_addr);
-        // s_save_cache_for_addr_in_net(l_net, l_addr);
+
+        s_wallet_cache_request_pass(l_net);
     }
 }
 
@@ -1074,6 +1741,11 @@ static int s_save_tx_cache_for_addr(dap_chain_t *a_chain, dap_chain_addr_t *a_ad
     dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
     dap_ret_val_if_any(-EINVAL, !l_net || !l_net->pub.ledger);
     dap_ledger_t *l_ledger = l_net->pub.ledger;
+    // Borrowed-body lookups for the previous transactions of inputs: the bulk
+    // pass walks the entire chain, and the pinned variant of the lookup would
+    // materialize every block body it touches into the chain's cache for the
+    // rest of the process's life (a 20 GB chain, an 8 GB box: OOM).
+    dap_chain_block_cache_transient_t *l_prev_handle = NULL;
 #define m_check_addr(addr) (                                                                                    \
     !dap_chain_addr_is_blank(&addr) && (                                                                        \
         a_addr ? dap_chain_addr_compare(&addr, a_addr) :                                                        \
@@ -1098,10 +1770,16 @@ static int s_save_tx_cache_for_addr(dap_chain_t *a_chain, dap_chain_addr_t *a_ad
             if ( dap_hash_fast_is_blank(&l_prev_tx_hash) )
                 continue;
             l_prev_idx = ((dap_chain_tx_in_t*)l_tx_item)->header.tx_out_prev_idx;
-            dap_chain_datum_t *l_prev_datum = a_chain->callback_datum_find_by_hash(a_chain, &l_prev_tx_hash, NULL, NULL);
+            dap_chain_datum_t *l_prev_datum = a_chain->callback_datum_peek_by_hash
+                    ? a_chain->callback_datum_peek_by_hash(a_chain, &l_prev_tx_hash, &l_prev_handle)
+                    : a_chain->callback_datum_find_by_hash(a_chain, &l_prev_tx_hash, NULL, NULL);
             dap_chain_datum_tx_t *l_tx_prev = l_prev_datum ? (dap_chain_datum_tx_t *)(l_prev_datum->data) : NULL;
             if (!l_tx_prev) {
-                log_it(L_ERROR, "Can't find previous transaction by hash \"%s\"", dap_hash_fast_to_str_static(&l_prev_tx_hash));
+                // The initial bulk pass walks the whole historical chain, where
+                // old inputs routinely reference datums that are not resolvable
+                // by this callback; this is not actionable at ERROR level.
+                debug_if(s_debug_more, L_DEBUG, "Can't find previous transaction by hash \"%s\"",
+                         dap_hash_fast_to_str_static(&l_prev_tx_hash));
                 if (!a_ret_code) {
                     pthread_rwlock_wrlock(&s_wallet_cache_rwlock);
                     s_wallet_cache_drop_unspent_global_by_key(&l_prev_tx_hash, l_prev_idx);
@@ -1111,7 +1789,7 @@ static int s_save_tx_cache_for_addr(dap_chain_t *a_chain, dap_chain_addr_t *a_ad
             }
             l_prev_item = dap_chain_datum_tx_item_get_nth(l_tx_prev, TX_ITEM_TYPE_OUT_ALL, l_prev_idx);
             if (!l_prev_item) {
-                log_it(L_ERROR, "Can't find output %d in tx \"%s\"", l_prev_idx, dap_hash_fast_to_str_static(&l_prev_tx_hash));
+                debug_if(s_debug_more, L_DEBUG, "Can't find output %d in tx \"%s\"", l_prev_idx, dap_hash_fast_to_str_static(&l_prev_tx_hash));
                 if (!a_ret_code) {
                     pthread_rwlock_wrlock(&s_wallet_cache_rwlock);
                     s_wallet_cache_drop_unspent_global_by_key(&l_prev_tx_hash, l_prev_idx);
@@ -1312,7 +1990,13 @@ static int s_save_tx_cache_for_addr(dap_chain_t *a_chain, dap_chain_addr_t *a_ad
                     *l_out = (dap_wallet_tx_cache_output_t){ .tx_out_idx = l_out_idx };
                     l_wallet_tx_item->tx_wallet_outputs = dap_list_append(l_wallet_tx_item->tx_wallet_outputs, l_out);
                 }
-                if (!a_ret_code && !dap_ledger_tx_hash_is_used_out_item(l_ledger, a_tx_hash, l_out_idx, NULL)) {
+                // ALREADY_CACHED is a restored-from-the-ledger-cache transaction: it IS in
+                // the ledger, so for a wallet that was not cached before (new address, or the
+                // persistent cache was lost) its unspent output must be collected here -
+                // otherwise the bulk pass silently skips every transaction the chain scan
+                // restored from the cache and the address balance comes up short.
+                if ((!a_ret_code || a_ret_code == DAP_LEDGER_CHECK_ALREADY_CACHED)
+                        && !dap_ledger_tx_hash_is_used_out_item(l_ledger, a_tx_hash, l_out_idx, NULL)) {
                     dap_wallet_cache_unspent_outs_t *l_item = NULL;
                     unspent_cache_hh_key l_key = { .tx_hash = *a_tx_hash, .out_idx = l_out_idx };
                     HASH_FIND(hh, l_wallet_item->unspent_outputs, &l_key, sizeof(unspent_cache_hh_key), l_item);
@@ -1374,6 +2058,9 @@ static int s_save_tx_cache_for_addr(dap_chain_t *a_chain, dap_chain_addr_t *a_ad
         pthread_rwlock_unlock(&s_wallet_cache_rwlock);
     }
     dap_list_free(l_reset_wallets);
+    // Release the last borrowed body (see the peek handle above).
+    if (l_prev_handle && a_chain->callback_datum_peek_free)
+        a_chain->callback_datum_peek_free(a_chain, &l_prev_handle);
     return l_ret_val;
 }
 
@@ -1386,12 +2073,21 @@ static void s_wallet_cache_iter_fill(dap_chain_wallet_cache_iter_t *a_cache_iter
                   a_cache_index->chain, &a_cache_index->tx_hash, NULL, NULL)
             : NULL;
         a_cache_iter->cur_tx = l_datum ? (dap_chain_datum_tx_t *)l_datum->data : NULL;
-        a_cache_iter->cur_hash = &a_cache_index->tx_hash;
-        a_cache_iter->cur_atom_hash = &a_cache_index->atom_hash;
+        // Copies, not pointers into the cache: the entry may be cleared while
+        // the caller still reads the values from the iterator.
+        a_cache_iter->cur_item_hash = a_cache_index->tx_hash;
+        a_cache_iter->cur_hash_copy = a_cache_index->tx_hash;
+        a_cache_iter->cur_atom_hash_copy = a_cache_index->atom_hash;
+        a_cache_iter->cur_hash = &a_cache_iter->cur_hash_copy;
+        a_cache_iter->cur_atom_hash = &a_cache_iter->cur_atom_hash_copy;
+        dap_strncpy(a_cache_iter->token_ticker_copy, a_cache_index->token_ticker,
+                    sizeof(a_cache_iter->token_ticker_copy));
+        a_cache_iter->token_ticker = dap_strcmp(a_cache_iter->token_ticker_copy, "0")
+                ? a_cache_iter->token_ticker_copy : NULL;
         a_cache_iter->ret_code = a_cache_index->ret_code;
         a_cache_iter->action = a_cache_index->action;
         a_cache_iter->uid = a_cache_index->srv_uid;
-        a_cache_iter->token_ticker = dap_strcmp(a_cache_index->token_ticker, "0") ? a_cache_index->token_ticker : NULL;
+        a_cache_iter->has_cur_item = true;
     } else {
         a_cache_iter->cur_tx = NULL;
         a_cache_iter->cur_hash = NULL;
@@ -1400,7 +2096,18 @@ static void s_wallet_cache_iter_fill(dap_chain_wallet_cache_iter_t *a_cache_iter
         a_cache_iter->token_ticker = NULL;
         a_cache_iter->action = 0;
         a_cache_iter->uid.uint64 = 0;
+        a_cache_iter->has_cur_item = false;
     }
+}
+
+// The wallet entry is looked up again on every step (under the cache lock): an
+// iterator must never dereference a pointer that may have been cleared since the
+// previous call.
+static dap_wallet_cache_t *s_wallet_cache_iter_wallet_locked(const dap_chain_wallet_cache_iter_t *a_iter)
+{
+    dap_wallet_cache_t *l_item = NULL;
+    HASH_FIND(hh, s_wallets_cache, &a_iter->addr, sizeof(a_iter->addr), l_item);
+    return l_item;
 }
 
 
@@ -1425,6 +2132,7 @@ dap_chain_wallet_cache_iter_t *dap_chain_wallet_cache_iter_create(dap_chain_addr
         pthread_rwlock_unlock(&s_wallet_cache_rwlock);
         return NULL;
     }
+    l_iter->addr = a_addr;
     l_iter->cur_item = l_wallet_item->wallet_txs;
     l_iter->cur_addr_cache = l_wallet_item;
     pthread_rwlock_unlock(&s_wallet_cache_rwlock);
@@ -1448,13 +2156,13 @@ dap_chain_datum_tx_t *dap_chain_wallet_cache_iter_get(dap_chain_wallet_cache_ite
     switch (a_type){
         case DAP_CHAIN_WALLET_CACHE_GET_FIRST:{
             pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
-            dap_wallet_cache_t *l_wallet_cache = (dap_wallet_cache_t*)a_iter->cur_addr_cache;
+            dap_wallet_cache_t *l_wallet_cache = s_wallet_cache_iter_wallet_locked(a_iter);
             s_wallet_cache_iter_fill(a_iter, l_wallet_cache ? l_wallet_cache->wallet_txs : NULL);
             pthread_rwlock_unlock(&s_wallet_cache_rwlock);
         } break;
         case DAP_CHAIN_WALLET_CACHE_GET_LAST:{
             pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
-            dap_wallet_cache_t *l_wallet_cache = (dap_wallet_cache_t*)a_iter->cur_addr_cache;
+            dap_wallet_cache_t *l_wallet_cache = s_wallet_cache_iter_wallet_locked(a_iter);
             dap_wallet_tx_cache_t *l_tx_cache = NULL;
             if (l_wallet_cache)
                 l_tx_cache = HASH_LAST(l_wallet_cache->wallet_txs);
@@ -1463,15 +2171,27 @@ dap_chain_datum_tx_t *dap_chain_wallet_cache_iter_get(dap_chain_wallet_cache_ite
         } break;
         case DAP_CHAIN_WALLET_CACHE_GET_NEXT:{
             pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
-            dap_wallet_tx_cache_t *l_tx_cache = a_iter->cur_item ? (dap_wallet_tx_cache_t*)a_iter->cur_item : NULL;
-            l_tx_cache = l_tx_cache && l_tx_cache->hh.next ? l_tx_cache->hh.next : NULL;
+            dap_wallet_cache_t *l_wallet_cache = s_wallet_cache_iter_wallet_locked(a_iter);
+            dap_wallet_tx_cache_t *l_tx_cache = NULL, *l_cur = NULL;
+            if (l_wallet_cache && a_iter->has_cur_item) {
+                HASH_FIND(hh, l_wallet_cache->wallet_txs, &a_iter->cur_item_hash,
+                          sizeof(a_iter->cur_item_hash), l_cur);
+                l_tx_cache = l_cur ? l_cur->hh.next : NULL;
+            } else if (l_wallet_cache) {
+                l_tx_cache = l_wallet_cache->wallet_txs;
+            }
             s_wallet_cache_iter_fill(a_iter, l_tx_cache);
             pthread_rwlock_unlock(&s_wallet_cache_rwlock);
         } break;
         case DAP_CHAIN_WALLET_CACHE_GET_PREVIOUS:{
             pthread_rwlock_rdlock(&s_wallet_cache_rwlock);
-            dap_wallet_tx_cache_t *l_tx_cache = a_iter->cur_item ? (dap_wallet_tx_cache_t*)a_iter->cur_item : NULL;
-            l_tx_cache = l_tx_cache && l_tx_cache->hh.prev ? l_tx_cache->hh.prev : NULL;
+            dap_wallet_cache_t *l_wallet_cache = s_wallet_cache_iter_wallet_locked(a_iter);
+            dap_wallet_tx_cache_t *l_tx_cache = NULL, *l_cur = NULL;
+            if (l_wallet_cache && a_iter->has_cur_item) {
+                HASH_FIND(hh, l_wallet_cache->wallet_txs, &a_iter->cur_item_hash,
+                          sizeof(a_iter->cur_item_hash), l_cur);
+                l_tx_cache = l_cur ? l_cur->hh.prev : NULL;
+            }
             s_wallet_cache_iter_fill(a_iter, l_tx_cache);
             pthread_rwlock_unlock(&s_wallet_cache_rwlock);
         } break;

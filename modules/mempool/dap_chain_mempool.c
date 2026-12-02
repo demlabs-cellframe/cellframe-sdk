@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <assert.h>
 #include <memory.h>
+#include <stdatomic.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -110,15 +111,20 @@ typedef struct dap_mempool_spent_tx_key {
     dap_hash_fast_t tx_hash;
 } DAP_ALIGN_PACKED dap_mempool_spent_tx_key_t;
 
+// One entry per spent output, shared by every mempool TX that spends it: two
+// TXs spending the same output (a double-spend attempt, e.g. a resubmission
+// with another fee) both keep it "used", and it stays used until the last
+// of them leaves the mempool.
 typedef struct dap_mempool_spent_out {
     dap_mempool_spent_out_key_t key;         // hash key in s_mempool_spent_by_out
-    struct dap_mempool_spent_out *rev_next;  // next out spent by the same mempool tx
+    uint32_t spenders;                       // mempool TXs currently spending this output
     UT_hash_handle hh;
 } dap_mempool_spent_out_t;
 
 typedef struct dap_mempool_spent_tx {
     dap_mempool_spent_tx_key_t key;          // hash key in s_mempool_spent_by_tx
-    dap_mempool_spent_out_t *outs;           // singly-linked list via rev_next, owned here
+    size_t outs_count;
+    dap_mempool_spent_out_t **outs;          // entries this tx holds one spender reference on
     UT_hash_handle hh;
 } dap_mempool_spent_tx_t;
 
@@ -136,6 +142,15 @@ static pthread_rwlock_t s_mempool_spent_lock = PTHREAD_RWLOCK_INITIALIZER;
 // just unoptimized - behavior instead of silently treating every UTXO as
 // unspent.
 static bool s_mempool_spent_index_ready = false;
+static bool s_mempool_spent_index_failed = false;
+// Bumped on every index mutation; RPC reply caches put it in the key of
+// mempool-dependent replies so a hit is only valid while the mempool is.
+static _Atomic uint64_t s_mempool_spent_version = 0;
+
+uint64_t dap_chain_mempool_out_version(void)
+{
+    return s_mempool_spent_index_ready ? atomic_load(&s_mempool_spent_version) : 0;
+}
 
 // Indexes every IN/IN_COND item of a_tx as "spent by a_tx_hash". Idempotent:
 // safe to call twice for the same tx (synchronous insert from
@@ -160,6 +175,15 @@ static void s_mempool_spent_index_add_tx(dap_chain_net_id_t a_net_id, dap_hash_f
     }
     l_tx_entry->key = l_tx_key;
     byte_t *l_item; size_t l_size; int l_idx;
+    size_t l_ins_count = 0;
+    TX_ITEM_ITER_TX_TYPE(l_item, TX_ITEM_TYPE_IN_ALL, l_size, l_idx, a_tx)
+        if (*l_item == TX_ITEM_TYPE_IN || *l_item == TX_ITEM_TYPE_IN_COND)
+            ++l_ins_count;
+    if (l_ins_count && !(l_tx_entry->outs = DAP_NEW_Z_COUNT(dap_mempool_spent_out_t*, l_ins_count))) {
+        pthread_rwlock_unlock(&s_mempool_spent_lock);
+        DAP_DELETE(l_tx_entry);
+        return;
+    }
     TX_ITEM_ITER_TX_TYPE(l_item, TX_ITEM_TYPE_IN_ALL, l_size, l_idx, a_tx) {
         dap_hash_fast_t *l_prev_hash; uint32_t l_prev_idx;
         switch (*l_item) {
@@ -176,24 +200,22 @@ static void s_mempool_spent_index_add_tx(dap_chain_net_id_t a_net_id, dap_hash_f
         default:
             continue;
         }
-        dap_mempool_spent_out_t *l_out_entry = DAP_NEW_Z(dap_mempool_spent_out_t);
-        if (!l_out_entry)
-            continue;
-        l_out_entry->key = (dap_mempool_spent_out_key_t){ .net_id = a_net_id, .prev_hash = *l_prev_hash, .out_idx = l_prev_idx };
-        dap_mempool_spent_out_t *l_dup = NULL;
-        HASH_FIND(hh, s_mempool_spent_by_out, &l_out_entry->key, sizeof(l_out_entry->key), l_dup);
-        if (l_dup) {
-            // Two different mempool TXs racing to spend the same prev
-            // output is a double-spend attempt, not an indexing bug - keep
-            // whichever one got here first and drop this entry.
-            DAP_DELETE(l_out_entry);
-            continue;
+        if (l_tx_entry->outs_count == l_ins_count)
+            break;
+        dap_mempool_spent_out_key_t l_out_key = { .net_id = a_net_id, .prev_hash = *l_prev_hash, .out_idx = l_prev_idx };
+        dap_mempool_spent_out_t *l_out_entry = NULL;
+        HASH_FIND(hh, s_mempool_spent_by_out, &l_out_key, sizeof(l_out_key), l_out_entry);
+        if (!l_out_entry) {
+            if (!(l_out_entry = DAP_NEW_Z(dap_mempool_spent_out_t)))
+                continue;
+            l_out_entry->key = l_out_key;
+            HASH_ADD(hh, s_mempool_spent_by_out, key, sizeof(l_out_entry->key), l_out_entry);
         }
-        HASH_ADD(hh, s_mempool_spent_by_out, key, sizeof(l_out_entry->key), l_out_entry);
-        l_out_entry->rev_next = l_tx_entry->outs;
-        l_tx_entry->outs = l_out_entry;
+        l_out_entry->spenders++;
+        l_tx_entry->outs[l_tx_entry->outs_count++] = l_out_entry;
     }
     HASH_ADD(hh, s_mempool_spent_by_tx, key, sizeof(l_tx_entry->key), l_tx_entry);
+    atomic_fetch_add(&s_mempool_spent_version, 1);
     pthread_rwlock_unlock(&s_mempool_spent_lock);
 }
 
@@ -212,13 +234,25 @@ static void s_mempool_spent_index_remove_tx(dap_chain_net_id_t a_net_id, dap_has
         return;
     }
     HASH_DEL(s_mempool_spent_by_tx, l_tx_entry);
-    for (dap_mempool_spent_out_t *l_out = l_tx_entry->outs, *l_next; l_out; l_out = l_next) {
-        l_next = l_out->rev_next;
+    atomic_fetch_add(&s_mempool_spent_version, 1);
+    for (size_t i = 0; i < l_tx_entry->outs_count; i++) {
+        dap_mempool_spent_out_t *l_out = l_tx_entry->outs[i];
+        if (--l_out->spenders)
+            continue;
         HASH_DEL(s_mempool_spent_by_out, l_out);
         DAP_DELETE(l_out);
     }
     pthread_rwlock_unlock(&s_mempool_spent_lock);
-    DAP_DELETE(l_tx_entry);
+    DAP_DEL_MULTY(l_tx_entry->outs, l_tx_entry);
+}
+
+// A deleted record stays in the driver as a hole until it is purged, so a
+// plain existence check would still report it.
+static bool s_mempool_record_is_live(const char *a_group, const char *a_key)
+{
+    dap_store_obj_t *l_obj = dap_global_db_driver_read(a_group, a_key, NULL, false);
+    dap_store_obj_free_one(l_obj);
+    return l_obj != NULL;
 }
 
 // Cluster notify callback (see dap_chain_add_mempool_notify_callback):
@@ -244,7 +278,17 @@ static void s_mempool_spent_index_notify(dap_store_obj_t *a_obj, void *a_arg)
         return;
     if (a_obj->value_len < sizeof(dap_chain_datum_t) + l_datum->header.data_size)
         return;
+    // Notifications run on whichever proc thread is least loaded, so the DEL
+    // for this record can be processed before its ADD (e.g. a TX that is
+    // rejected or mined right after it arrives). Indexing a record that is
+    // already gone would mark its inputs as spent until restart.
+    if (a_obj->group && !s_mempool_record_is_live(a_obj->group, a_obj->key))
+        return;
     s_mempool_spent_index_add_tx(l_ctx->net_id, &l_tx_hash, (dap_chain_datum_tx_t *)l_datum->data);
+    // The record may have been deleted, and that DEL already processed, while
+    // the entry above was being added: re-check and undo.
+    if (a_obj->group && !s_mempool_record_is_live(a_obj->group, a_obj->key))
+        s_mempool_spent_index_remove_tx(l_ctx->net_id, &l_tx_hash);
 }
 
 // One-time seed at registration time: notifications don't replay records
@@ -275,13 +319,16 @@ static void s_mempool_spent_index_seed(dap_chain_t *a_chain)
 
 // Registers the notify callback and seeds the index for every TX-carrying
 // chain in every already-loaded network. Must run after dap_chain_net_init()
-// has populated networks/chains (unlike dap_chain_mempool_delete_callback_init()
-// above, which - as documented on it - is invoked too early in node startup
-// for dap_chain_net_iter_start() to see anything yet; this function is
-// deliberately NOT called from dap_datum_mempool_init() for that reason, see
-// its own caller in sources/cellframe-node.c).
+// has populated networks/chains; this function is deliberately NOT called from
+// dap_datum_mempool_init() for that reason, see its own caller in
+// sources/cellframe-node.c.
 int dap_chain_mempool_spent_index_init(void)
 {
+    // TTL expiry must reach the index as a DEL notification, otherwise the
+    // outputs of an expired TX stay "used" until restart. The GDB cleaner only
+    // notifies through the per-cluster del_callback, and the call from
+    // dap_datum_mempool_init() runs before any mempool cluster exists.
+    dap_chain_mempool_delete_callback_init();
     int l_registered = 0;
     for (dap_chain_net_t *l_net = dap_chain_net_iter_start(); l_net; l_net = dap_chain_net_iter_next(l_net)) {
         dap_chain_t *l_chain;
@@ -300,15 +347,23 @@ int dap_chain_mempool_spent_index_init(void)
             l_ctx->net_id = l_net->pub.id;
             // Register first, so an ADD landing concurrently with the seed
             // scan below is indexed (idempotently) rather than silently
-            // missed by it.
-            dap_chain_add_mempool_notify_callback(l_chain, s_mempool_spent_index_notify, l_ctx);
+            // missed by it. A chain whose updates can't be followed must not
+            // switch the lookup to the index.
+            if (dap_global_db_cluster_add_notify_callback(dap_chain_net_get_mempool_cluster(l_chain),
+                                                         s_mempool_spent_index_notify, l_ctx)) {
+                log_it(L_ERROR, "Can't subscribe the spent-outs index to mempool of chain %s (network %s)",
+                       l_chain->name, l_net->pub.name);
+                DAP_DELETE(l_ctx);
+                s_mempool_spent_index_failed = true;
+                continue;
+            }
             s_mempool_spent_index_seed(l_chain);
             ++l_registered;
             log_it(L_INFO, "Mempool spent-outs index initialized for chain %s (network %s)",
                    l_chain->name, l_net->pub.name);
         }
     }
-    if (l_registered > 0) {
+    if (l_registered > 0 && !s_mempool_spent_index_failed) {
         s_mempool_spent_index_ready = true;
         log_it(L_NOTICE, "Mempool spent-outs index active for %d chain(s)", l_registered);
         return 0;
@@ -2310,9 +2365,17 @@ typedef struct dap_chain_mempool_filter_stat {
 static dap_chain_mempool_filter_stat_t *s_filter_stats = NULL;
 static pthread_mutex_t s_filter_stats_lock = PTHREAD_MUTEX_INITIALIZER;
 static dap_interval_timer_t s_filter_timer = NULL;
+// Each timer tick runs on a fresh thread, so a pass can overlap the next tick
+// or node shutdown: s_filter_pass_lock serializes passes and lets the stop
+// wait for the one in flight; s_filter_stopped makes later ticks no-ops.
+static pthread_mutex_t s_filter_pass_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool s_filter_stopped = false;
 
 static void s_filter_timer_cb(void UNUSED_ARG *a_arg) {
-    for (dap_chain_net_t *l_net = dap_chain_net_iter_start(); l_net; l_net = dap_chain_net_iter_next(l_net)) {
+    if (pthread_mutex_trylock(&s_filter_pass_lock))
+        return;     // previous pass still running, or the filter is being stopped
+    for (dap_chain_net_t *l_net = s_filter_stopped ? NULL : dap_chain_net_iter_start(); l_net;
+                l_net = s_filter_stopped ? NULL : dap_chain_net_iter_next(l_net)) {
         dap_chain_t *l_chain;
         DL_FOREACH(l_net->pub.chains, l_chain) {
             int l_removed = 0;
@@ -2333,13 +2396,34 @@ static void s_filter_timer_cb(void UNUSED_ARG *a_arg) {
             pthread_mutex_unlock(&s_filter_stats_lock);
         }
     }
+    pthread_mutex_unlock(&s_filter_pass_lock);
 }
 
 void dap_chain_mempool_filter_timer_start(void) {
     if (s_filter_timer)
         return;
+    s_filter_stopped = false;
     s_filter_timer = dap_interval_timer_create(10 * 60 * 1000, s_filter_timer_cb, NULL);
     log_it(L_NOTICE, "Mempool janitorial filter scheduled to run every 10 minutes");
+}
+
+void dap_chain_mempool_filter_timer_stop(void) {
+    if (!s_filter_timer)
+        return;
+    dap_interval_timer_delete(s_filter_timer);
+    s_filter_timer = NULL;
+    // Waits for a pass already in progress: nets and chains it walks are
+    // freed right after this during shutdown.
+    pthread_mutex_lock(&s_filter_pass_lock);
+    s_filter_stopped = true;
+    pthread_mutex_unlock(&s_filter_pass_lock);
+    pthread_mutex_lock(&s_filter_stats_lock);
+    dap_chain_mempool_filter_stat_t *l_st, *l_tmp;
+    HASH_ITER(hh, s_filter_stats, l_st, l_tmp) {
+        HASH_DEL(s_filter_stats, l_st);
+        DAP_DELETE(l_st);
+    }
+    pthread_mutex_unlock(&s_filter_stats_lock);
 }
 
 int dap_chain_mempool_filter_last_removed(dap_chain_t *a_chain) {

@@ -268,6 +268,17 @@ json_object * dap_db_history_tx(json_object* a_json_arr_reply,
             return l_json_mempool;
         }
         DAP_DELETE(l_mempool_datum);
+        // A ledger that knows the transaction but cannot produce its datum body
+        // is a degraded index, not a missing transaction - say so instead of
+        // sending the operator hunting for a datum that is simply not readable.
+        dap_ledger_t *l_ledger = l_net ? l_net->pub.ledger : NULL;
+        if (l_ledger && dap_ledger_tx_is_known(l_ledger, a_tx_hash)) {
+            dap_json_rpc_error_add(a_json_arr_reply, -1, "TX hash %s is known to the ledger but its datum is unavailable (ledger index degraded)",
+                dap_strcmp(a_hash_out_type, "hex")
+                    ? dap_enc_base58_encode_hash_to_str_static(a_tx_hash)
+                    : dap_chain_hash_fast_to_str_static(a_tx_hash));
+            return NULL;
+        }
         dap_json_rpc_error_add(a_json_arr_reply, -1, "TX hash %s not found in chains and mempool", dap_strcmp(a_hash_out_type, "hex")
             ? dap_enc_base58_encode_hash_to_str_static(a_tx_hash)
             : dap_chain_hash_fast_to_str_static(a_tx_hash));
@@ -463,6 +474,10 @@ json_object* dap_db_history_addr(json_object* a_json_arr_reply, dap_chain_addr_t
         uint32_t l_action = l_from_cache ? l_wallet_cache_iter->action : l_datum_iter->action;
         dap_chain_net_srv_uid_t l_uid = l_from_cache ? l_wallet_cache_iter->uid : l_datum_iter->uid;
         dap_hash_fast_t l_atom_hash = l_from_cache ? *l_wallet_cache_iter->cur_atom_hash : *l_datum_iter->cur_atom_hash;
+        // First (cache-missing) walk of this address: record what it touches in
+        // wallet_txs, so repeats and the next snapshot start are cache hits.
+        if (!l_from_cache)
+            dap_chain_wallet_cache_history_fill(a_chain, a_addr, l_tx, &l_tx_hash, &l_atom_hash, l_ret_code);
 
         int l_src_subtype = DAP_CHAIN_TX_OUT_COND_SUBTYPE_UNDEFINED;
         uint8_t *l_tx_item = NULL;
@@ -1119,7 +1134,7 @@ static size_t dap_db_net_history_token_list(json_object* a_json_arr_reply, dap_c
 int com_ledger(int a_argc, char ** a_argv, void **reply, int a_version)
 {
     json_object ** a_json_arr_reply = (json_object **) reply;
-    enum { CMD_NONE, CMD_LIST, CMD_TX_INFO, CMD_EVENT };
+    enum { CMD_NONE, CMD_LIST, CMD_TX_INFO, CMD_EVENT, CMD_CACHE };
     int arg_index = 1;
     const char *l_net_str = NULL;
     const char *l_target_chain_str = NULL;
@@ -1142,10 +1157,61 @@ int com_ledger(int a_argc, char ** a_argv, void **reply, int a_version)
         l_cmd = CMD_TX_INFO;
     else if (dap_cli_server_cmd_find_option_val(a_argv, arg_index, arg_index + 1, "event", NULL))
         l_cmd = CMD_EVENT;
+    else if (dap_cli_server_cmd_find_option_val(a_argv, arg_index, arg_index + 1, "cache", NULL))
+        l_cmd = CMD_CACHE;
 
     bool l_is_all = dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-all", NULL);
 
     arg_index++;
+
+    if (l_cmd == CMD_CACHE) {
+        if (!dap_cli_server_cmd_find_option_val(a_argv, 2, 3, "reset", NULL)) {
+            dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_LEDGER_PARAM_ERR,
+                                   "Subcommand 'cache' requires subcommand 'reset'");
+            return DAP_CHAIN_NODE_CLI_COM_LEDGER_PARAM_ERR;
+        }
+        dap_cli_server_cmd_find_option_val(a_argv, 0, a_argc, "-net", &l_net_str);
+        if (l_net_str == NULL) {
+            dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_LEDGER_NET_PARAM_ERR,
+                                   "Command requires key -net");
+            return DAP_CHAIN_NODE_CLI_COM_LEDGER_NET_PARAM_ERR;
+        }
+        dap_chain_net_t *l_net = dap_chain_net_by_name(l_net_str);
+        if (!l_net || !l_net->pub.ledger) {
+            dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_LEDGER_NET_FIND_ERR,
+                                   "Can't find net %s", l_net_str);
+            return DAP_CHAIN_NODE_CLI_COM_LEDGER_NET_FIND_ERR;
+        }
+        if (dap_ledger_cache_reset(l_net->pub.ledger)) {
+            dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_LEDGER_PARAM_ERR,
+                                   "Can't reset the ledger cache of net %s", l_net_str);
+            return DAP_CHAIN_NODE_CLI_COM_LEDGER_PARAM_ERR;
+        }
+        // The reload used to be the default, but it can never rebuild the ledger:
+        // dap_chain_net_purge drops the chain-state index together with the ledger,
+        // the chains then restore from what is left of the index without replaying
+        // datums, and a snapshot-less local scan stalls on historical blocks whose
+        // validator context only a live peer sync provides. The rebuild-by-reload
+        // path therefore requires an explicit opt-in, and the reply says what the
+        // supported healing path is.
+        bool l_do_reload = dap_cli_server_cmd_find_option_val(a_argv, 0, a_argc, "-reload", NULL);
+        bool l_reload_scheduled = false;
+        if (l_do_reload)
+            l_reload_scheduled = dap_chain_net_reload_async(l_net);
+        json_object *l_jobj_ret = json_object_new_string(l_do_reload
+                ? (l_reload_scheduled
+                        ? "Ledger cache cleared, network reload started"
+                        : "Ledger cache cleared, but the network reload could not be scheduled")
+                : "Ledger cache cleared; the ledger will be rebuilt on the next chain load. "
+                  "NOTE: a snapshot-less local rescan cannot complete - to heal a damaged "
+                  "ledger, resync the network from peers");
+        if (!l_jobj_ret) {
+            dap_json_rpc_allocation_error(*a_json_arr_reply);
+            return DAP_JSON_RPC_ERR_CODE_MEMORY_ALLOCATED;
+        }
+        json_object_array_add(*reply, l_jobj_ret);
+        return DAP_CHAIN_NODE_CLI_COM_LEDGER_OK;
+    }
 
     if (l_cmd == CMD_EVENT) {
         enum { SUBCMD_NONE, SUBCMD_LIST, SUBCMD_DUMP, SUBCMD_KEY, SUBCMD_CREATE };

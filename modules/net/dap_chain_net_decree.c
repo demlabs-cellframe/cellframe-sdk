@@ -34,6 +34,9 @@
 #include "dap_chain_net_srv_stake_pos_delegate.h"
 #include "dap_http_ban_list_client.h"
 #include "dap_chain_policy.h"
+#include "dap_chain_ledger.h"
+#include "dap_chain_ledger_snapshot.h"
+#include "dap_string.h"
 
 
 
@@ -50,10 +53,562 @@ typedef struct decree_table {
 
 // Private variable
 
+// Decrees of a subtype/type this build does not recognize. They are accepted (see
+// the default branches below) so that an upgrade can make them effective without a
+// full chain scan; the counter keeps them visible in diagnostics.
+static _Atomic uint64_t s_unknown_decree_count;
+
+uint64_t dap_chain_net_decree_unknown_count(void)
+{
+    return atomic_load(&s_unknown_decree_count);
+}
+
+static void s_list_free_full(dap_list_t *a_list)
+{
+    for (dap_list_t *l_it = a_list; l_it; l_it = l_it->next)
+        DAP_DELETE(l_it->data);
+    dap_list_free(a_list);
+}
+
+// True when this build knows the decree subtype, i.e. its effect is carried by a
+// dedicated snapshot section (esbocs_state, stake, ledger_state, decrees/policy,
+// net_params) rather than by the journal. See s_common_decree_handler().
+static bool s_decree_subtype_is_known(uint16_t a_subtype)
+{
+    switch (a_subtype) {
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_FEE:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_OWNERS:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_OWNERS_MIN:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_STAKE_APPROVE:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_STAKE_INVALIDATE:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_STAKE_MIN_VALUE:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_STAKE_MIN_VALIDATORS_COUNT:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_BAN:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_UNBAN:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_REWARD:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_MAX_WEIGHT:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_EMERGENCY_VALIDATORS:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_CHECK_SIGNS_STRUCTURE:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_STAKE_PKEY_UPDATE:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_POLICY:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_EVENT_PKEY_ADD:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_EVENT_PKEY_REMOVE:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_EMPTY_BLOCKGEN:
+    case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_CONSENSUS_VERSION:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* *** Network parameters state section ("net_params") ***
+ * Decree-driven network state that has no section of its own, kept per the
+ * state-not-operation rule: the snapshot carries the RESULT (a fee, an owners
+ * set, a rewards history, a ban list, stake limits) together with the time it
+ * was last changed, not the decrees that produced it. Fee is the worst case the
+ * journal never covered - its replay path runs with a_anchored=false, so every
+ * restart silently reverted the fee to the config value.
+ */
+#define DAP_NET_PARAMS_SECTION "net_params"
+#define DAP_NET_PARAMS_VERSION 1
+
+// Fields tracked for their last-change time.
+typedef enum {
+    S_NET_PARAMS_TS_FEE = 0,
+    S_NET_PARAMS_TS_OWNERS,
+    S_NET_PARAMS_TS_REWARD,
+    S_NET_PARAMS_TS_BAN,
+    S_NET_PARAMS_TS_STAKE,
+    S_NET_PARAMS_TS_COUNT
+} s_net_params_ts_field_t;
+
+typedef struct s_net_params_ts {
+    uint64_t net_id;
+    dap_time_t ts[S_NET_PARAMS_TS_COUNT];
+    UT_hash_handle hh;
+} s_net_params_ts_t;
+
+static s_net_params_ts_t *s_net_params_ts_tbl;
+static pthread_mutex_t s_net_params_ts_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void s_net_params_ts_note(uint64_t a_net_id, s_net_params_ts_field_t a_field, dap_time_t a_ts)
+{
+    if (!a_ts)
+        return;
+    pthread_mutex_lock(&s_net_params_ts_lock);
+    s_net_params_ts_t *l_rec = NULL;
+    HASH_FIND(hh, s_net_params_ts_tbl, &a_net_id, sizeof(a_net_id), l_rec);
+    if (!l_rec) {
+        l_rec = DAP_NEW_Z(s_net_params_ts_t);
+        if (!l_rec) {
+            pthread_mutex_unlock(&s_net_params_ts_lock);
+            return;
+        }
+        l_rec->net_id = a_net_id;
+        HASH_ADD(hh, s_net_params_ts_tbl, net_id, sizeof(uint64_t), l_rec);
+    }
+    if (a_field < S_NET_PARAMS_TS_COUNT && a_ts > l_rec->ts[a_field])
+        l_rec->ts[a_field] = a_ts;
+    pthread_mutex_unlock(&s_net_params_ts_lock);
+}
+
+static dap_time_t s_net_params_ts_get(uint64_t a_net_id, s_net_params_ts_field_t a_field)
+{
+    dap_time_t l_ret = 0;
+    pthread_mutex_lock(&s_net_params_ts_lock);
+    s_net_params_ts_t *l_rec = NULL;
+    HASH_FIND(hh, s_net_params_ts_tbl, &a_net_id, sizeof(a_net_id), l_rec);
+    if (l_rec && a_field < S_NET_PARAMS_TS_COUNT)
+        l_ret = l_rec->ts[a_field];
+    pthread_mutex_unlock(&s_net_params_ts_lock);
+    return l_ret;
+}
+
+typedef struct DAP_ALIGN_PACKED s_net_params_hdr {
+    uint32_t version;
+    uint32_t flags;                 // bit0: the fee record follows
+    uint64_t net_id;
+    uint16_t num_of_owners;
+    uint16_t min_num_of_owners;
+    uint32_t n_owner_pkeys;
+    uint32_t n_rewards;
+    uint32_t n_bans;
+    uint32_t reserved;
+    dap_time_t ts_fee;
+    dap_time_t ts_owners;
+    dap_time_t ts_reward;
+    dap_time_t ts_ban;
+    dap_time_t ts_stake;
+} s_net_params_hdr_t;
+
+#define S_NET_PARAMS_FLAG_FEE 0x1
+
+typedef struct DAP_ALIGN_PACKED s_net_params_fee_rec {
+    uint8_t value[32];
+    uint8_t addr[sizeof(dap_chain_addr_t)];
+} s_net_params_fee_rec_t;
+
+typedef struct DAP_ALIGN_PACKED s_net_params_stake_rec {
+    uint8_t allowed_min[32];
+    uint8_t percent_max[32];
+} s_net_params_stake_rec_t;
+
+typedef struct DAP_ALIGN_PACKED s_net_params_reward_rec {
+    uint64_t block_num;
+    uint8_t value[32];
+} s_net_params_reward_rec_t;
+
+typedef struct DAP_ALIGN_PACKED s_net_params_owner_rec {
+    uint16_t size;                  // dap_pkey_t total size, bytes follow
+    uint16_t reserved;
+} s_net_params_owner_rec_t;
+
+typedef struct DAP_ALIGN_PACKED s_net_params_ban_rec {
+    uint8_t decree_hash[32];
+    dap_time_t ts;
+    uint16_t addr_len;              // bytes follow
+    uint16_t reserved;
+} s_net_params_ban_rec_t;
+
+typedef struct s_net_params_dump_ctx {
+    dap_string_t *out;
+    uint32_t *n_rewards;
+    uint32_t *n_bans;
+} s_net_params_dump_ctx_t;
+
+static void s_net_params_reward_cb(uint64_t a_block_num, uint256_t a_reward, void *a_arg)
+{
+    s_net_params_dump_ctx_t *l_ctx = (s_net_params_dump_ctx_t *)a_arg;
+    s_net_params_reward_rec_t l_rec = { .block_num = a_block_num, .value = { 0 } };
+    memcpy(l_rec.value, &a_reward, sizeof(l_rec.value));
+    if (dap_string_append_len(l_ctx->out, (const char *)&l_rec, sizeof(l_rec)))
+        ++*l_ctx->n_rewards;
+}
+
+static int s_net_params_ban_cb(const char *a_addr, dap_hash_fast_t a_decree_hash, dap_time_t a_ts, void *a_arg)
+{
+    s_net_params_dump_ctx_t *l_ctx = (s_net_params_dump_ctx_t *)a_arg;
+    size_t l_len = a_addr ? strlen(a_addr) : 0;
+    if (!l_len || l_len > 255)
+        return 0;   // skip the malformed entry, keep the walk going
+    s_net_params_ban_rec_t l_rec = { .decree_hash = { 0 }, .ts = a_ts, .addr_len = (uint16_t)l_len, .reserved = 0 };
+    memcpy(l_rec.decree_hash, &a_decree_hash, sizeof(l_rec.decree_hash));
+    if (dap_string_append_len(l_ctx->out, (const char *)&l_rec, sizeof(l_rec))
+            && dap_string_append_len(l_ctx->out, a_addr, l_len)) {
+        ++*l_ctx->n_bans;
+        return 0;
+    }
+    return -1;      // stop the walk on the first append failure
+}
+
+static int s_net_params_dump(void *a_ctx, uint64_t a_net_id, dap_string_t *a_out)
+{
+    (void)a_ctx;
+    dap_chain_net_t *l_net = dap_chain_net_by_id((dap_chain_net_id_t){ .uint64 = a_net_id });
+    if (!l_net)
+        return 0;
+    dap_string_t *l_body = dap_string_new("");
+    if (!l_body)
+        return -2;
+    s_net_params_hdr_t l_hdr = {
+        .version = DAP_NET_PARAMS_VERSION,
+        .net_id = a_net_id,
+        .ts_fee = s_net_params_ts_get(a_net_id, S_NET_PARAMS_TS_FEE),
+        .ts_owners = s_net_params_ts_get(a_net_id, S_NET_PARAMS_TS_OWNERS),
+        .ts_reward = s_net_params_ts_get(a_net_id, S_NET_PARAMS_TS_REWARD),
+        .ts_ban = s_net_params_ts_get(a_net_id, S_NET_PARAMS_TS_BAN),
+        .ts_stake = s_net_params_ts_get(a_net_id, S_NET_PARAMS_TS_STAKE),
+    };
+    bool l_ok = true;
+    // Fee: present only when the live state has one (get_fee fills both fields).
+    uint256_t l_fee_value;
+    dap_chain_addr_t l_fee_addr;
+    if (dap_chain_net_tx_get_fee(l_net->pub.id, &l_fee_value, &l_fee_addr)
+            && !dap_chain_addr_is_blank(&l_fee_addr)) {
+        l_hdr.flags |= S_NET_PARAMS_FLAG_FEE;
+        s_net_params_fee_rec_t l_rec;
+        memcpy(l_rec.value, &l_fee_value, sizeof(l_rec.value));
+        memcpy(l_rec.addr, &l_fee_addr, sizeof(l_rec.addr));
+        l_ok = dap_string_append_len(l_body, (const char *)&l_rec, sizeof(l_rec));
+    }
+    // Owners: the live list the decree verification runs against.
+    if (l_ok) {
+        dap_chain_net_decree_t *l_net_decree = dap_chain_net_get_net_decree(l_net);
+        if (l_net_decree) {
+            l_hdr.num_of_owners = l_net_decree->num_of_owners;
+            l_hdr.min_num_of_owners = l_net_decree->min_num_of_owners;
+            for (dap_list_t *l_it = l_net_decree->pkeys; l_ok && l_it; l_it = l_it->next) {
+                dap_pkey_t *l_pkey = (dap_pkey_t *)l_it->data;
+                if (!l_pkey || l_pkey->header.size > 4096)
+                    continue;
+                s_net_params_owner_rec_t l_rec = { .size = (uint16_t)(sizeof(dap_pkey_t) + l_pkey->header.size), .reserved = 0 };
+                l_ok = dap_string_append_len(l_body, (const char *)&l_rec, sizeof(l_rec))
+                        && dap_string_append_len(l_body, (const char *)l_pkey, l_rec.size);
+                ++l_hdr.n_owner_pkeys;
+            }
+        }
+    }
+    // Rewards history, oldest first (add_reward refuses retrospective entries).
+    uint32_t l_n_rewards = 0, l_n_bans = 0;
+    s_net_params_dump_ctx_t l_ctx = { .out = l_body, .n_rewards = &l_n_rewards, .n_bans = &l_n_bans };
+    if (l_ok)
+        dap_chain_net_enum_rewards(l_net, s_net_params_reward_cb, &l_ctx);
+    l_hdr.n_rewards = l_n_rewards;
+    l_hdr.n_bans = l_n_bans;
+    // Stake limits.
+    if (l_ok) {
+        s_net_params_stake_rec_t l_rec;
+        uint256_t l_min = dap_chain_net_srv_stake_get_allowed_min_value(l_net->pub.id);
+        uint256_t l_max = dap_chain_net_srv_stake_get_percent_max(l_net->pub.id);
+        memcpy(l_rec.allowed_min, &l_min, sizeof(l_rec.allowed_min));
+        memcpy(l_rec.percent_max, &l_max, sizeof(l_rec.percent_max));
+        l_ok = dap_string_append_len(l_body, (const char *)&l_rec, sizeof(l_rec));
+    }
+    // Ban list (a dap-sdk global list; carried by every net's snapshot, deduped on load).
+    if (l_ok && dap_http_ban_list_client_enum(s_net_params_ban_cb, &l_ctx) == (size_t)-1)
+        l_ok = false;
+    if (!l_ok) {
+        dap_string_free(l_body, true);
+        return -2;
+    }
+    l_ok = dap_string_append_len(a_out, (const char *)&l_hdr, sizeof(l_hdr))
+            && dap_string_append_len(a_out, l_body->str, l_body->len);
+    dap_string_free(l_body, true);
+    return l_ok ? 0 : -2;
+}
+
+/* *** Decree journal (snapshot section "decree_journal") ***
+ * Carries ONLY the decrees this build does not understand (an unknown type or
+ * subtype): those have no snapshot section of their own, and recording them is
+ * what lets a later build apply them without a full chain scan. Known subtypes
+ * are state, and their state lives in the dedicated sections (net_params,
+ * esbocs_state, stake, ledger_state, decrees/policy) - storing the datums here
+ * as well would either double-apply on restore or drift out of sync with the
+ * sections.
+ */
+#define DAP_NET_DECREE_JOURNAL_SECTION "decree_journal"
+#define DAP_NET_DECREE_JOURNAL_VERSION 1
+
+typedef struct DAP_ALIGN_PACKED s_decree_journal_hdr {
+    uint32_t version;
+    uint32_t reserved;
+    uint64_t net_id;
+    uint64_t count;
+} s_decree_journal_hdr_t;
+
+typedef struct DAP_ALIGN_PACKED s_decree_journal_rec {
+    uint64_t size;      // decree datum size in bytes
+    uint8_t applied;     // it was effective when the snapshot was taken
+    uint8_t reserved[7];
+} s_decree_journal_rec_t;
+
+static int s_decree_journal_cmp(const void *a_a, const void *a_b)
+{
+    const dap_chain_datum_decree_t *l_a = *(const dap_chain_datum_decree_t **)a_a;
+    const dap_chain_datum_decree_t *l_b = *(const dap_chain_datum_decree_t **)a_b;
+    if (l_a->header.ts_created != l_b->header.ts_created)
+        return l_a->header.ts_created < l_b->header.ts_created ? -1 : 1;
+    return 0;
+}
+
+static int s_decree_journal_dump(void *a_ctx, uint64_t a_net_id, dap_string_t *a_out)
+{
+    (void)a_ctx;
+    dap_chain_net_t *l_net = dap_chain_net_by_id((dap_chain_net_id_t){ .uint64 = a_net_id });
+    if (!l_net)
+        return 0;   // nothing to store for a net we do not have
+    decree_table_t **l_decrees = dap_chain_net_get_decrees(l_net);
+    if (!l_decrees)
+        return 0;
+    size_t l_count = 0;
+    for (decree_table_t *l_it = *l_decrees; l_it; l_it = l_it->hh.next) {
+        if (!l_it->decree)
+            continue;
+        // A decree this build understands is state already carried by a dedicated
+        // section; the journal keeps only what no section knows about.
+        if (l_it->decree->header.type == DAP_CHAIN_DATUM_DECREE_TYPE_COMMON
+                && s_decree_subtype_is_known(l_it->decree->header.sub_type))
+            continue;
+        ++l_count;
+    }
+    if (!l_count)
+        return 0;
+    // Chain order, not hash order: some decrees adjust values that others set
+    // (fee, owners, consensus version), so the replay must follow the chain.
+    dap_chain_datum_decree_t **l_sorted = DAP_NEW_Z_COUNT(dap_chain_datum_decree_t *, l_count);
+    if (!l_sorted)
+        return -2;
+    size_t l_n = 0;
+    for (decree_table_t *l_it = *l_decrees; l_it; l_it = l_it->hh.next) {
+        if (!l_it->decree)
+            continue;
+        if (l_it->decree->header.type == DAP_CHAIN_DATUM_DECREE_TYPE_COMMON
+                && s_decree_subtype_is_known(l_it->decree->header.sub_type))
+            continue;
+        l_sorted[l_n++] = l_it->decree;
+    }
+    qsort(l_sorted, l_n, sizeof(dap_chain_datum_decree_t *), s_decree_journal_cmp);
+    s_decree_journal_hdr_t l_hdr = { .version = DAP_NET_DECREE_JOURNAL_VERSION,
+            .net_id = a_net_id, .count = l_n };
+    int l_ret = 0;
+    if (!dap_string_append_len(a_out, (const char *)&l_hdr, sizeof(l_hdr)))
+        l_ret = -2;
+    for (size_t i = 0; i < l_n && !l_ret; ++i) {
+        size_t l_size = dap_chain_datum_decree_get_size(l_sorted[i]);
+        s_decree_journal_rec_t l_rec = { .size = l_size, .applied = 1 };
+        if (!l_size || !dap_string_append_len(a_out, (const char *)&l_rec, sizeof(l_rec))
+                || !dap_string_append_len(a_out, (const char *)l_sorted[i], l_size))
+            l_ret = -2;
+    }
+    DAP_DELETE(l_sorted);
+    return l_ret;
+}
+
+static int s_decree_journal_load(void *a_ctx, const uint8_t *a_data, size_t a_size)
+{
+    (void)a_ctx;
+    if (!a_data || a_size < sizeof(s_decree_journal_hdr_t))
+        return -1;
+    s_decree_journal_hdr_t l_hdr;
+    memcpy(&l_hdr, a_data, sizeof(l_hdr));
+    if (l_hdr.version != DAP_NET_DECREE_JOURNAL_VERSION) {
+        log_it(L_WARNING, "Decree journal: unsupported format version %u (this build understands %u)",
+               l_hdr.version, DAP_NET_DECREE_JOURNAL_VERSION);
+        return -2;
+    }
+    dap_chain_net_t *l_net = dap_chain_net_by_id((dap_chain_net_id_t){ .uint64 = l_hdr.net_id });
+    if (!l_net)
+        return -3;
+    // The decrees were applied against the network's block chain; resolving it here
+    // keeps the section self-contained (same approach as the anchor section).
+    dap_chain_t *l_chain = NULL;
+    for (dap_chain_t *l_c = l_net->pub.chains; l_c; l_c = l_c->next) {
+        const char *l_cs_type = dap_chain_get_cs_type(l_c);
+        if (l_cs_type && !dap_strcmp(l_cs_type, "esbocs")) {
+            l_chain = l_c;
+            break;
+        }
+    }
+    if (!l_chain && l_net->pub.chains)
+        l_chain = l_net->pub.chains;
+    if (!l_chain)
+        return -4;
+    const uint8_t *l_ptr = a_data + sizeof(l_hdr), *l_end = a_data + a_size;
+    size_t l_applied = 0, l_kept = 0, l_skipped = 0;
+    for (uint64_t i = 0; i < l_hdr.count; ++i) {
+        if ((size_t)(l_end - l_ptr) < sizeof(s_decree_journal_rec_t))
+            return -5;
+        s_decree_journal_rec_t l_rec;
+        memcpy(&l_rec, l_ptr, sizeof(l_rec));
+        l_ptr += sizeof(l_rec);
+        if (!l_rec.size || (size_t)(l_end - l_ptr) < l_rec.size)
+            return -5;
+        dap_chain_datum_decree_t *l_decree = (dap_chain_datum_decree_t *)l_ptr;
+        size_t l_datum_size = dap_chain_datum_decree_get_size(l_decree);
+        if (l_datum_size != l_rec.size) {
+            log_it(L_WARNING, "Decree journal: record %" DAP_UINT64_FORMAT_U " has inconsistent size %zu != %" DAP_UINT64_FORMAT_U,
+                   i, l_datum_size, l_rec.size);
+            return -6;
+        }
+        dap_hash_fast_t l_hash = {};
+        dap_hash_fast(l_decree, l_rec.size, &l_hash);
+        // A known subtype must NOT re-apply here: its state was restored by the
+        // dedicated sections (net_params, esbocs_state, stake, ...), and a second
+        // application would corrupt it - a REWARD decree would add a second entry,
+        // a BAN decree would refuse an already-banned address. Old-format journals
+        // (this build and earlier stored every decree) degrade through this skip.
+        if (l_decree->header.type == DAP_CHAIN_DATUM_DECREE_TYPE_COMMON
+                && s_decree_subtype_is_known(l_decree->header.sub_type)) {
+            ++l_skipped;
+            l_ptr += l_rec.size;
+            continue;
+        }
+        // Replay through the ordinary path: verification, then apply. Already applied
+        // decrees are refused there (-123), which makes the replay idempotent.
+        int l_rc = dap_chain_net_decree_load(l_decree, l_chain, &l_hash);
+        if (!l_rc || l_rc == -123)
+            ++l_applied;
+        else
+            ++l_kept;   // recorded, not effective (unknown subtype, or already reverted)
+        l_ptr += l_rec.size;
+    }
+    log_it(L_NOTICE, "Decree journal: %zu decree(s) replayed (%zu effective, %zu recorded without effect, "
+           "%zu skipped - state carried by sections)",
+           (size_t)l_hdr.count, l_applied, l_kept, l_skipped);
+    return 0;
+}
+
+static int s_net_params_load(void *a_ctx, const uint8_t *a_data, size_t a_size)
+{
+    (void)a_ctx;
+    if (!a_data || a_size < sizeof(s_net_params_hdr_t))
+        return -1;
+    s_net_params_hdr_t l_hdr;
+    memcpy(&l_hdr, a_data, sizeof(l_hdr));
+    if (l_hdr.version != DAP_NET_PARAMS_VERSION) {
+        log_it(L_WARNING, "Net params: unsupported format version %u (this build understands %u)",
+               l_hdr.version, DAP_NET_PARAMS_VERSION);
+        return -2;
+    }
+    dap_chain_net_t *l_net = dap_chain_net_by_id((dap_chain_net_id_t){ .uint64 = l_hdr.net_id });
+    if (!l_net)
+        return -3;
+    const uint8_t *l_ptr = a_data + sizeof(l_hdr), *l_end = a_data + a_size;
+#define NP_TAKE(a_buf, a_sz) \
+    do { if ((size_t)(l_end - l_ptr) < (size_t)(a_sz)) return -4; \
+         memcpy((a_buf), l_ptr, (size_t)(a_sz)); l_ptr += (size_t)(a_sz); } while (0)
+    // Fee. Blank addresses never passed the dump, but the file is untrusted.
+    if (l_hdr.flags & S_NET_PARAMS_FLAG_FEE) {
+        s_net_params_fee_rec_t l_rec;
+        NP_TAKE(&l_rec, sizeof(l_rec));
+        uint256_t l_value;
+        dap_chain_addr_t l_addr;
+        memcpy(&l_value, l_rec.value, sizeof(l_value));
+        memcpy(&l_addr, l_rec.addr, sizeof(l_addr));
+        if (!dap_chain_addr_is_blank(&l_addr))
+            dap_chain_net_tx_set_fee(l_net->pub.id, l_value, l_addr);
+    }
+    // Owners: replace the verification list wholesale, like the OWNERS decree
+    // does - but only when the section actually carried one, so that a net whose
+    // previous run ran on config certificates keeps them.
+    if (l_hdr.n_owner_pkeys) {
+        dap_chain_net_decree_t *l_net_decree = dap_chain_net_get_net_decree(l_net);
+        dap_list_t *l_pkeys = NULL;
+        bool l_bad = false;
+        for (uint32_t i = 0; i < l_hdr.n_owner_pkeys && !l_bad; ++i) {
+            s_net_params_owner_rec_t l_rec;
+            NP_TAKE(&l_rec, sizeof(l_rec));
+            if (l_rec.size < sizeof(dap_pkey_t) || (size_t)(l_end - l_ptr) < l_rec.size) {
+                l_bad = true;
+                break;
+            }
+            dap_pkey_t *l_pkey = DAP_DUP_SIZE((void *)(uintptr_t)l_ptr, l_rec.size);
+            l_ptr += l_rec.size;
+            if (l_pkey->header.size != l_rec.size - sizeof(dap_pkey_t)) {
+                DAP_DELETE(l_pkey);
+                l_bad = true;
+                break;
+            }
+            l_pkeys = dap_list_append(l_pkeys, l_pkey);
+        }
+        if (l_bad) {
+            s_list_free_full(l_pkeys);
+            return -5;
+        }
+        if (l_net_decree) {
+            for (dap_list_t *l_it = l_net_decree->pkeys; l_it; l_it = l_it->next)
+                DAP_DELETE(l_it->data);
+            dap_list_free(l_net_decree->pkeys);
+            l_net_decree->pkeys = l_pkeys;
+            l_net_decree->num_of_owners = (uint16_t)l_hdr.n_owner_pkeys;
+            if (l_hdr.min_num_of_owners)
+                l_net_decree->min_num_of_owners = l_hdr.min_num_of_owners;
+        } else
+            s_list_free_full(l_pkeys);
+    }
+    // Rewards history, ascending block numbers; add_reward refuses retrospective
+    // entries on its own, so an already-restored (or config-preset) history is
+    // never duplicated.
+    for (uint32_t i = 0; i < l_hdr.n_rewards; ++i) {
+        s_net_params_reward_rec_t l_rec;
+        NP_TAKE(&l_rec, sizeof(l_rec));
+        uint256_t l_value;
+        memcpy(&l_value, l_rec.value, sizeof(l_value));
+        dap_chain_net_add_reward(l_net, l_value, l_rec.block_num);
+    }
+    // Stake limits: the setters recompute what depends on them (weights, locked
+    // values of config-era keys), same as the decree apply path does.
+    {
+        s_net_params_stake_rec_t l_rec;
+        NP_TAKE(&l_rec, sizeof(l_rec));
+        uint256_t l_min, l_max;
+        memcpy(&l_min, l_rec.allowed_min, sizeof(l_min));
+        memcpy(&l_max, l_rec.percent_max, sizeof(l_max));
+        dap_chain_net_srv_stake_set_allowed_min_value(l_net->pub.id, l_min);
+        dap_chain_net_srv_stake_set_percent_max(l_net->pub.id, l_max);
+    }
+    // Ban list: adds are deduplicated inside the ban list itself.
+    for (uint32_t i = 0; i < l_hdr.n_bans; ++i) {
+        s_net_params_ban_rec_t l_rec;
+        NP_TAKE(&l_rec, sizeof(l_rec));
+        if (!l_rec.addr_len || l_rec.addr_len > 255 || (size_t)(l_end - l_ptr) < l_rec.addr_len)
+            return -6;
+        char l_addr[256];
+        memcpy(l_addr, l_ptr, l_rec.addr_len);
+        l_ptr += l_rec.addr_len;
+        l_addr[l_rec.addr_len] = '\0';
+        dap_hash_fast_t l_hash;
+        memcpy(&l_hash, l_rec.decree_hash, sizeof(l_hash));
+        dap_http_ban_list_client_add(l_addr, l_hash, l_rec.ts);
+    }
+#undef NP_TAKE
+    // Last-change times: never move them backwards.
+    s_net_params_ts_note(l_hdr.net_id, S_NET_PARAMS_TS_FEE, l_hdr.ts_fee);
+    s_net_params_ts_note(l_hdr.net_id, S_NET_PARAMS_TS_OWNERS, l_hdr.ts_owners);
+    s_net_params_ts_note(l_hdr.net_id, S_NET_PARAMS_TS_REWARD, l_hdr.ts_reward);
+    s_net_params_ts_note(l_hdr.net_id, S_NET_PARAMS_TS_BAN, l_hdr.ts_ban);
+    s_net_params_ts_note(l_hdr.net_id, S_NET_PARAMS_TS_STAKE, l_hdr.ts_stake);
+    log_it(L_NOTICE, "Net params: restored fee %s, %u owner key(s) (min %u), %u reward(s), "
+           "%u ban(s), stake limits", (l_hdr.flags & S_NET_PARAMS_FLAG_FEE) ? "set" : "not set",
+           l_hdr.n_owner_pkeys, l_hdr.min_num_of_owners, l_hdr.n_rewards, l_hdr.n_bans);
+    return 0;
+}
+
+int dap_chain_net_decree_journal_init(void)
+{
+    // Registered back-to-front on purpose: the pending-section apply runs in the
+    // reverse registration order, so net_params restores the state first and the
+    // journal (unknown decrees only) is replayed after it.
+    dap_ledger_add_snapshot_section(DAP_NET_DECREE_JOURNAL_SECTION, 0,
+            s_decree_journal_dump, s_decree_journal_load, NULL);
+    dap_ledger_add_snapshot_section(DAP_NET_PARAMS_SECTION, 0,
+            s_net_params_dump, s_net_params_load, NULL);
+    return 0;
+}
 
 // Private fuctions prototype
 static bool s_verify_pkey (dap_sign_t *a_sign, dap_chain_net_t *a_net);
-static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain_net_t *a_net, bool a_apply, bool a_anchored);
+static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain_net_t *a_net, bool a_apply, bool a_anchored, uint64_t a_effective_ts);
 static int s_service_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain_net_t *a_net, bool a_apply);
 
 static bool s_debug_more = false;
@@ -101,15 +656,21 @@ int dap_chain_net_decree_init(dap_chain_net_t *a_net)
 
 int dap_chain_net_decree_deinit(dap_chain_net_t *a_net)
 {
+    dap_return_val_if_fail(a_net, -1);
     dap_chain_policy_net_purge(a_net->pub.id);
     dap_chain_net_decree_t *l_decree = dap_chain_net_get_net_decree(a_net);
-    dap_list_free_full(l_decree->pkeys, NULL);
-    DAP_DELETE(l_decree);
+    // No decree is a valid state: nets without PoA certificates never get one (decree_init
+    // returns early), and a repeated purge must not dereference the freed one.
+    if (l_decree) {
+        dap_list_free_full(l_decree->pkeys, NULL);
+        DAP_DELETE(l_decree);
+        dap_chain_net_set_net_decree(a_net, NULL);
+    }
     decree_table_t **l_decrees = dap_chain_net_get_decrees(a_net), *l_cur_decree, *l_tmp;
     HASH_ITER(hh, *l_decrees, l_cur_decree, l_tmp) {
         HASH_DEL(*l_decrees, l_cur_decree);
-        if ( l_cur_decree->decree && !dap_chain_find_by_id(l_cur_decree->decree->header.common_decree_params.net_id, l_cur_decree->decree->header.common_decree_params.chain_id)->is_mapped )
-            DAP_DELETE(l_cur_decree->decree);
+        // The table owns every decree copy (see dap_chain_net_decree_apply).
+        DAP_DELETE(l_cur_decree->decree);
         DAP_DELETE(l_cur_decree);
     }
     return 0;
@@ -210,13 +771,17 @@ static int s_decree_verify(dap_chain_net_t *a_net, dap_chain_datum_decree_t *a_d
     int l_ret = 0;
     switch(a_decree->header.type) {
     case DAP_CHAIN_DATUM_DECREE_TYPE_COMMON:
-        l_ret = s_common_decree_handler(a_decree, a_net, false, a_anchored);
+        l_ret = s_common_decree_handler(a_decree, a_net, false, a_anchored, 0);
         break;
     case DAP_CHAIN_DATUM_DECREE_TYPE_SERVICE:
     break;
     default:
-        log_it(L_WARNING, "Decree type is undefined!");
-        l_ret = -100;
+        // Unknown decree type: accepted, no effect. See the subtype default in
+        // s_common_decree_handler() - the datum is still recorded so that a later
+        // build, which knows the type, can apply it without a chain scan.
+        log_it(L_NOTICE, "Decree type 0x%04X is not known to this build - accepted without applying",
+               a_decree->header.type);
+        s_unknown_decree_count++;
     }
     if (l_ret) {
         log_it(L_WARNING, "TSD checking error. Decree verification failed");
@@ -231,7 +796,7 @@ int dap_chain_net_decree_verify(dap_chain_net_t *a_net, dap_chain_datum_decree_t
     return s_decree_verify(a_net, a_decree, a_data_size, a_decree_hash, false);
 }
 
-int dap_chain_net_decree_apply(dap_hash_fast_t *a_decree_hash, dap_chain_datum_decree_t *a_decree, dap_chain_t *a_chain, bool a_anchored)
+int dap_chain_net_decree_apply(dap_hash_fast_t *a_decree_hash, dap_chain_datum_decree_t *a_decree, dap_chain_t *a_chain, bool a_anchored, uint64_t a_effective_ts)
 {
     int ret_val = 0;
     dap_chain_net_t *l_net = NULL;
@@ -277,7 +842,15 @@ int dap_chain_net_decree_apply(dap_hash_fast_t *a_decree_hash, dap_chain_datum_d
             debug_if(s_debug_more, L_WARNING, "Decree with hash %s is already present", dap_hash_fast_to_str_static(a_decree_hash));
             return -123;
         }
-        l_new_decree->decree = a_chain->is_mapped ? a_decree : DAP_DUP_SIZE(a_decree, dap_chain_datum_decree_get_size(a_decree));
+        // Always own the copy: snapshot restore hands over section buffers that are
+        // freed when the section load ends, and a mapped chain's datum is not ours to keep.
+        l_new_decree->decree = DAP_DUP_SIZE(a_decree, dap_chain_datum_decree_get_size(a_decree));
+        if (!l_new_decree->decree) {
+            HASH_DEL(*l_decrees, l_new_decree);
+            DAP_DELETE(l_new_decree);
+            log_it(L_CRITICAL, "Memory allocation error (decree copy)");
+            return -1;
+        }
         if (a_decree->header.common_decree_params.chain_id.uint64 != a_chain->id.uint64 && !l_new_decree->wait_for_apply)
             // Apply it with corresponding anchor
             return ret_val;
@@ -286,13 +859,15 @@ int dap_chain_net_decree_apply(dap_hash_fast_t *a_decree_hash, dap_chain_datum_d
     // Process decree
     switch(l_new_decree->decree->header.type) {
     case DAP_CHAIN_DATUM_DECREE_TYPE_COMMON:
-        ret_val = s_common_decree_handler(l_new_decree->decree, l_net, true, a_anchored);
+        ret_val = s_common_decree_handler(l_new_decree->decree, l_net, true, a_anchored, a_effective_ts);
         break;
     case DAP_CHAIN_DATUM_DECREE_TYPE_SERVICE:
         break;
     default:
-        log_it(L_WARNING,"Decree type is undefined!");
-        ret_val = -100;
+        // Unknown decree type: accepted, no effect (see s_common_decree_handler())
+        log_it(L_NOTICE, "Decree type 0x%04X is not known to this build - accepted without applying",
+               l_new_decree->decree->header.type);
+        s_unknown_decree_count++;
     }
 
     if (!ret_val) {
@@ -326,7 +901,7 @@ int dap_chain_net_decree_load(dap_chain_datum_decree_t * a_decree, dap_chain_t *
         return ret_val;
     }
 
-    return dap_chain_net_decree_apply(a_decree_hash, a_decree, a_chain, false);
+    return dap_chain_net_decree_apply(a_decree_hash, a_decree, a_chain, false, 0);
 }
 
 int dap_chain_net_decree_reset_applied(dap_chain_net_t *a_net, dap_chain_hash_fast_t *a_decree_hash)
@@ -359,7 +934,7 @@ static bool s_verify_pkey (dap_sign_t *a_sign, dap_chain_net_t *a_net)
     return false;
 }
 
-static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain_net_t *a_net, bool a_apply, bool a_anchored)
+static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain_net_t *a_net, bool a_apply, bool a_anchored, uint64_t a_effective_ts)
 {
     uint256_t l_value;
     uint32_t l_sign_type;
@@ -398,8 +973,10 @@ static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain
                 }
                 if (!a_apply)
                     break;
-                if (!dap_chain_net_tx_set_fee(a_net->pub.id, l_value, l_addr))
+                if (!dap_chain_net_tx_set_fee(a_net->pub.id, l_value, l_addr)) {
                     log_it(L_ERROR, "Can't set fee value for network %s", a_net->pub.name);
+                } else
+                    s_net_params_ts_note(a_net->pub.id.uint64, S_NET_PARAMS_TS_FEE, a_decree->header.ts_created);
             break;
         case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_OWNERS:
             l_owners_list = dap_chain_datum_decree_get_owners(a_decree, &l_owners_num);
@@ -407,13 +984,41 @@ static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain
                 log_it(L_WARNING,"Can't get ownners from decree.");
                 return -104;
             }
-            if (!a_apply)
+            if (!a_apply) {
+                // The dry run only validates; the fetched TSD list is temporary here.
+                s_list_free_full(l_owners_list);
                 break;
+            }
+            // The owner keys arrive wrapped in TSD records, but the pkeys list - and
+            // s_verify_pkey with it - works with plain dap_pkey_t pointers (that is
+            // what the certificate path stores). Storing the TSD wrappers here made
+            // every later owner-signature check read the record header instead of
+            // the key and fail, silently breaking decree verification until restart.
             dap_chain_net_decree_t *l_net_decree = dap_chain_net_get_net_decree(a_net);
+            if (!l_net_decree) {
+                s_list_free_full(l_owners_list);
+                log_it(L_WARNING, "Decree module hasn't been initialized yet");
+                return -108;
+            }
+            dap_list_t *l_pkeys = NULL;
+            for (dap_list_t *l_it = l_owners_list; l_it; l_it = l_it->next) {
+                dap_tsd_t *l_tsd = (dap_tsd_t *)l_it->data;
+                if (!l_tsd || l_tsd->size < sizeof(dap_pkey_t)
+                        || l_tsd->size != sizeof(dap_pkey_t) + ((dap_pkey_t *)l_tsd->data)->header.size) {
+                    log_it(L_WARNING, "Invalid owner pkey record of size %u in decree", l_tsd ? l_tsd->size : 0);
+                    s_list_free_full(l_pkeys);
+                    s_list_free_full(l_owners_list);
+                    return -104;
+                }
+                l_pkeys = dap_list_append(l_pkeys, DAP_DUP_SIZE((byte_t *)l_tsd->data, l_tsd->size));
+            }
+            s_list_free_full(l_owners_list);
+            for (dap_list_t *l_it = l_net_decree->pkeys; l_it; l_it = l_it->next)
+                DAP_DELETE(l_it->data);
+            dap_list_free(l_net_decree->pkeys);
+            l_net_decree->pkeys = l_pkeys;
             l_net_decree->num_of_owners = l_owners_num;
-            dap_list_free_full(l_net_decree->pkeys, NULL);
-
-            l_net_decree->pkeys = l_owners_list;
+            s_net_params_ts_note(a_net->pub.id.uint64, S_NET_PARAMS_TS_OWNERS, a_decree->header.ts_created);
             break;
         case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_OWNERS_MIN:
             if (dap_chain_datum_decree_get_min_owners(a_decree, &l_value)) {
@@ -426,7 +1031,12 @@ static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain
             }
             if (!a_apply)
                 break;
+            if (!dap_chain_net_get_net_decree(a_net)) {
+                log_it(L_WARNING, "Decree module hasn't been initialized yet");
+                return -108;
+            }
             dap_chain_net_get_net_decree(a_net)->min_num_of_owners = dap_uint256_to_uint64(l_value);
+            s_net_params_ts_note(a_net->pub.id.uint64, S_NET_PARAMS_TS_OWNERS, a_decree->header.ts_created);
             break;
         case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_STAKE_APPROVE:
             if (dap_chain_datum_decree_get_hash(a_decree, &l_hash)){
@@ -493,6 +1103,7 @@ static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain
             if (!a_apply)
                 break;
             dap_chain_net_srv_stake_set_allowed_min_value(a_net->pub.id, l_value);
+            s_net_params_ts_note(a_net->pub.id.uint64, S_NET_PARAMS_TS_STAKE, a_decree->header.ts_created);
             break;
         case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_STAKE_MIN_VALIDATORS_COUNT: {
             if (dap_chain_datum_decree_get_stake_min_signers_count(a_decree, &l_value)){
@@ -519,7 +1130,7 @@ static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain
             }
             if (!a_apply)
                 break;
-            dap_chain_esbocs_set_min_validators_count(l_chain, l_decree_count);
+            dap_chain_esbocs_set_min_validators_count_at(l_chain, l_decree_count, a_effective_ts);
         } break;
         case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_BAN: {
             if (dap_chain_datum_decree_get_ban_addr(a_decree, &l_ban_addr)) {
@@ -535,6 +1146,7 @@ static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain
             dap_hash_fast_t l_decree_hash = {0};
             dap_hash_fast(a_decree, dap_chain_datum_decree_get_size(a_decree), &l_decree_hash);
             dap_http_ban_list_client_add(l_ban_addr, l_decree_hash, a_decree->header.ts_created);
+            s_net_params_ts_note(a_net->pub.id.uint64, S_NET_PARAMS_TS_BAN, a_decree->header.ts_created);
         } break;
         case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_UNBAN: {
             if (dap_chain_datum_decree_get_ban_addr(a_decree, &l_ban_addr)) {
@@ -548,6 +1160,7 @@ static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain
             if (!a_apply)
                 break;
             dap_http_ban_list_client_remove(l_ban_addr);
+            s_net_params_ts_note(a_net->pub.id.uint64, S_NET_PARAMS_TS_BAN, a_decree->header.ts_created);
         } break;
         case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_REWARD: {
             if (dap_chain_datum_decree_get_value(a_decree, &l_value)) {
@@ -566,7 +1179,14 @@ static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain
             if (!a_apply)
                 break;
             uint64_t l_cur_block_num = l_chain->callback_count_atom(l_chain);
+            // A re-applied reward decree (zone replay after an anchor holdback)
+            // must not add a second entry: the restored state already carries
+            // this value, and add_reward's retrospective guard only rejects
+            // entries anchored in the future.
+            if (compare256(dap_chain_net_get_reward(a_net, l_cur_block_num), l_value) == 0)
+                break;
             dap_chain_net_add_reward(a_net, l_value, l_cur_block_num);
+            s_net_params_ts_note(a_net->pub.id.uint64, S_NET_PARAMS_TS_REWARD, a_decree->header.ts_created);
         } break;
         case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_MAX_WEIGHT: {
             if (dap_chain_datum_decree_get_value(a_decree, &l_value)) {
@@ -589,6 +1209,7 @@ static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain
             if (!a_apply)
                 break;
             dap_chain_net_srv_stake_set_percent_max(a_net->pub.id, l_value);
+            s_net_params_ts_note(a_net->pub.id.uint64, S_NET_PARAMS_TS_STAKE, a_decree->header.ts_created);
         } break;
         case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_CHECK_SIGNS_STRUCTURE: {
             if (dap_chain_datum_decree_get_action(a_decree, &l_action)) {
@@ -607,6 +1228,59 @@ static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain
             if (!a_apply)
                 break;
             dap_chain_esbocs_set_signs_struct_check(l_chain, l_action);
+        } break;
+        case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_CONSENSUS_VERSION: {
+            uint64_t l_version = 0;
+            dap_tsd_t *l_tsd = dap_tsd_find(a_decree->data_n_signs, a_decree->header.data_size,
+                                            DAP_CHAIN_DATUM_DECREE_TSD_TYPE_CONSENSUS_VERSION);
+            if (!l_tsd || l_tsd->size != sizeof(uint64_t)) {
+                log_it(L_WARNING, "Can't get consensus version from decree.");
+                return -103;
+            }
+            _dap_tsd_get_scalar(l_tsd, &l_version);
+            if (l_version < 2) {
+                // Version 1 is the pre-decree era itself; a decree cannot downgrade below 2
+                log_it(L_WARNING, "Consensus version decree must be >= 2, got %"DAP_UINT64_FORMAT_U, l_version);
+                return -103;
+            }
+            dap_chain_t *l_chain = dap_chain_find_by_id(a_net->pub.id, a_decree->header.common_decree_params.chain_id);
+            if (!l_chain) {
+                log_it(L_WARNING, "Specified chain not found");
+                return -106;
+            }
+            if (dap_strcmp(dap_chain_get_cs_type(l_chain), "esbocs")) {
+                log_it(L_WARNING, "Can't apply this decree to specified chain");
+                return -115;
+            }
+            // Optional activation height: a rule change has to bind at a chain
+            // position, so the decree may say "from block N". Without it the decree
+            // keeps the legacy timestamp boundary (older builds read that one).
+            uint64_t l_activate_height = 0;
+            dap_tsd_t *l_height_tsd = dap_tsd_find(a_decree->data_n_signs, a_decree->header.data_size,
+                                                  DAP_CHAIN_DATUM_DECREE_TSD_TYPE_CONSENSUS_VERSION_HEIGHT);
+            if (l_height_tsd) {
+                if (l_height_tsd->size != sizeof(uint64_t)) {
+                    log_it(L_WARNING, "Can't get consensus version activation height from decree.");
+                    return -103;
+                }
+                _dap_tsd_get_scalar(l_height_tsd, &l_activate_height);
+                if (a_apply && l_activate_height
+                        && l_activate_height <= (uint64_t)l_chain->callback_count_atom(l_chain)) {
+                    // Anchoring after the announced height would make the switch
+                    // judge blocks that were already accepted leniently; refuse it
+                    // instead of silently splitting the network.
+                    log_it(L_ERROR, "Consensus version decree activation height %" DAP_UINT64_FORMAT_U
+                           " is not ahead of the chain height %" DAP_UINT64_FORMAT_U " on chain %s",
+                           l_activate_height, (uint64_t)l_chain->callback_count_atom(l_chain), l_chain->name);
+                    return -116;
+                }
+                log_it(L_NOTICE, "Consensus version %" DAP_UINT64_FORMAT_U " decree activates at block %"
+                       DAP_UINT64_FORMAT_U " on chain %s", l_version, l_activate_height, l_chain->name);
+            }
+            if (!a_apply)
+                break;
+            dap_chain_esbocs_set_consensus_version_at(l_chain, l_version, l_activate_height,
+                                                      (uint64_t)a_decree->header.ts_created);
         } break;
         case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_EMERGENCY_VALIDATORS: {
             if (dap_chain_datum_decree_get_action(a_decree, &l_action)) {
@@ -716,7 +1390,17 @@ static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain
             }
         } break;
         default:
-            return -1;
+            // A decree subtype this binary does not know yet. Accept it so the datum
+            // reaches the decree table (and, through it, the snapshot journal) instead
+            // of being rejected: after a software upgrade the same decree must be able
+            // to become effective without a full chain scan. Nothing is applied here -
+            // an unrecognized subtype has no effect by definition. Rejecting it, as was
+            // done before, silently discarded both the decree and the state it carries
+            // for every node running an older build.
+            log_it(L_NOTICE, "Decree subtype 0x%04X is not known to this build - accepted without applying (net %s)",
+                   a_decree->header.sub_type, a_net->pub.name);
+            s_unknown_decree_count++;
+            break;
     }
 
     return 0;

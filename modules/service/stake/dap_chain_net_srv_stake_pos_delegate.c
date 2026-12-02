@@ -25,6 +25,7 @@
 #include <math.h>
 #include "dap_chain_wallet.h"
 #include "dap_chain_wallet_cache.h"
+#include "dap_chain_ledger_snapshot.h"
 #include "dap_common.h"
 #include "dap_config.h"
 #include "dap_stream.h"
@@ -98,6 +99,7 @@ static int s_cli_srv_stake(int a_argc, char **a_argv, void **a_str_reply, int a_
 
 static int s_stake_verificator_callback(dap_ledger_t *a_ledger, dap_chain_tx_out_cond_t *a_cond,
                                                       dap_chain_datum_tx_t *a_tx_in, bool a_owner, bool a_check_for_apply);
+static void s_stake_recalculate_weights(dap_chain_net_id_t a_net_id);
 static void s_stake_updater_callback(dap_ledger_t *a_ledger, dap_chain_datum_tx_t *a_tx_in, dap_hash_fast_t *a_tx_in_hash, dap_chain_tx_out_cond_t *a_cond);
 
 static void s_stake_deleted_callback(dap_ledger_t *a_ledger, dap_chain_datum_tx_t *a_tx, dap_chain_tx_out_cond_t *a_cond);
@@ -185,6 +187,199 @@ static bool s_tag_check_key_delegation(dap_ledger_t *a_ledger, dap_chain_datum_t
     return false;
 }
 
+// CLI dispatcher cost class: "list tx" and "reward" walk the chain, "order
+// list" reads the whole orders group; the rest are point operations.
+static bool s_cli_srv_stake_is_heavy(int a_argc, char **a_argv)
+{
+    if (a_argc < 2 || !a_argv[1])
+        return false;
+    if (!strcmp(a_argv[1], "reward"))
+        return true;
+    if (!strcmp(a_argv[1], "list"))
+        return dap_cli_server_cmd_check_option(a_argv, 2, a_argc, "tx") >= 0;
+    if (!strcmp(a_argv[1], "order"))
+        return dap_cli_server_cmd_check_option(a_argv, 2, a_argc, "list") >= 0;
+    return false;
+}
+
+// Snapshot section "stake": the delegated-key registry. It is built ONLY by
+// replaying IN_COND/OUT_COND transactions, so a no-scan start would come up with
+// an empty registry and the esbocs verifier would reject every new block. The
+// section makes the registry part of the persisted state; load is idempotent
+// (keys already replayed are skipped) and weights are restored verbatim.
+static dap_chain_net_srv_stake_t *s_srv_stake_by_net_id(dap_chain_net_id_t a_net_id);
+
+static char *s_snapshot_group_stake_orders(dap_chain_net_t *a_net, void *a_ctx)
+{
+    (void)a_ctx;
+    return dap_chain_net_srv_order_get_gdb_group(a_net);
+}
+
+static char *s_snapshot_group_common_orders(dap_chain_net_t *a_net, void *a_ctx)
+{
+    (void)a_ctx;
+    return dap_chain_net_srv_order_get_common_group(a_net);
+}
+
+// Trailer magic that marks the decree-set parameters stored after the records.
+static const uint64_t s_stake_section_trailer_magic = 0x5354414B455F5032ull; // "STAKE_P2"
+
+typedef struct DAP_PACKED s_snapshot_stake_rec {
+    dap_chain_addr_t signing_addr;
+    dap_chain_addr_t sovereign_addr;
+    dap_chain_node_addr_t node_addr;
+    dap_chain_hash_fast_t tx_hash;
+    uint256_t locked_value;
+    uint256_t value;
+    uint256_t sovereign_tax;
+    uint32_t pkey_size;     // pkey bytes follow the record
+    uint8_t is_active;
+    uint8_t reserved[3];
+} s_snapshot_stake_rec_t;
+
+static int s_snapshot_stake_dump(void *a_ctx, uint64_t a_net_id, dap_string_t *a_out)
+{
+    (void)a_ctx;
+    dap_chain_net_srv_stake_t *l_srv = s_srv_stake_by_net_id((dap_chain_net_id_t){ .uint64 = a_net_id });
+    if (!l_srv)
+        return 0;
+    pthread_rwlock_rdlock(&l_srv->itemlist_rwlock);
+    uint64_t l_hdr[2] = { a_net_id, HASH_COUNT(l_srv->itemlist) };
+    bool l_ok = dap_string_append_len(a_out, (const char *)l_hdr, sizeof(l_hdr)) != NULL;
+    for (dap_chain_net_srv_stake_item_t *l_it = l_srv->itemlist; l_ok && l_it; l_it = l_it->hh.next) {
+        s_snapshot_stake_rec_t l_rec = {
+            .signing_addr = l_it->signing_addr,
+            .sovereign_addr = l_it->sovereign_addr,
+            .node_addr = l_it->node_addr,
+            .tx_hash = l_it->tx_hash,
+            .locked_value = l_it->locked_value,
+            .value = l_it->value,
+            .sovereign_tax = l_it->sovereign_tax,
+            .pkey_size = l_it->pkey ? (uint32_t)dap_pkey_get_size(l_it->pkey) : 0,
+            .is_active = l_it->is_active ? 1 : 0
+        };
+        l_ok = dap_string_append_len(a_out, (const char *)&l_rec, sizeof(l_rec)) != NULL
+                && (!l_rec.pkey_size || dap_string_append_len(a_out, (const char *)l_it->pkey, l_rec.pkey_size) != NULL);
+    }
+    // Trailer: the two decree-set parameters (stake min value / percent max). They
+    // are set by decree replay and had no persistence at all, so a restored
+    // registry would enforce the built-in default instead of the network's current
+    // policy. A reader that predates the trailer simply stops after the records.
+    struct DAP_PACKED {
+        uint64_t magic;
+        uint256_t allowed_min, percent_max;
+    } l_trailer = { .magic = s_stake_section_trailer_magic,
+            .allowed_min = l_srv->delegate_allowed_min, .percent_max = l_srv->delegate_percent_max };
+    if (l_ok)
+        l_ok = dap_string_append_len(a_out, (const char *)&l_trailer, sizeof(l_trailer)) != NULL;
+    pthread_rwlock_unlock(&l_srv->itemlist_rwlock);
+    return l_ok ? 0 : -2;
+}
+
+static int s_snapshot_stake_load(void *a_ctx, const uint8_t *a_data, size_t a_size)
+{
+    (void)a_ctx;
+    if (!a_data || a_size < 2 * sizeof(uint64_t))
+        return -1;
+    uint64_t l_hdr[2];
+    memcpy(l_hdr, a_data, sizeof(l_hdr));
+    uint64_t l_net_id = l_hdr[0], l_count = l_hdr[1];
+    size_t l_hdr_size = 2 * sizeof(uint64_t);
+    dap_chain_net_srv_stake_t *l_srv = s_srv_stake_by_net_id((dap_chain_net_id_t){ .uint64 = l_net_id });
+    if (!l_srv)
+        return 0;
+    const uint8_t *l_ptr = a_data + l_hdr_size, *l_end = a_data + a_size;
+    // Optional trailer with the decree-set parameters (see the dump). Everything
+    // after the records is the trailer, so it is located by magic, not by position.
+    uint256_t l_allowed_min = {}, l_percent_max = {};
+    {
+        struct DAP_PACKED { uint64_t magic; uint256_t allowed_min, percent_max; } l_trailer;
+        size_t l_trailer_size = sizeof(l_trailer);
+        if (a_size >= l_trailer_size) {
+            memcpy(&l_trailer, a_data + a_size - l_trailer_size, l_trailer_size);
+            if (l_trailer.magic == s_stake_section_trailer_magic) {
+                l_allowed_min = l_trailer.allowed_min;
+                l_percent_max = l_trailer.percent_max;
+                l_end -= l_trailer_size;
+            }
+        }
+    }
+    size_t l_loaded = 0;
+    for (uint64_t i = 0; i < l_count; ++i) {
+        if ((size_t)(l_end - l_ptr) < sizeof(s_snapshot_stake_rec_t))
+            return -3;
+        s_snapshot_stake_rec_t l_rec;
+        memcpy(&l_rec, l_ptr, sizeof(l_rec));
+        l_ptr += sizeof(l_rec);
+        if (l_rec.pkey_size > (uint32_t)(l_end - l_ptr))
+            return -4;
+        const uint8_t *l_pkey_data = l_ptr;
+        l_ptr += l_rec.pkey_size;
+        pthread_rwlock_wrlock(&l_srv->itemlist_rwlock);
+        dap_chain_net_srv_stake_item_t *l_existing = NULL;
+        HASH_FIND(hh, l_srv->itemlist, &l_rec.signing_addr.data.hash_fast,
+                  sizeof(dap_chain_hash_fast_t), l_existing);
+        if (!l_existing) {
+            dap_chain_net_srv_stake_item_t *l_stake = DAP_NEW_Z(dap_chain_net_srv_stake_item_t);
+            if (l_stake) {
+                l_stake->net = dap_chain_net_by_id((dap_chain_net_id_t){ .uint64 = l_net_id });
+                l_stake->is_active = l_rec.is_active != 0;
+                l_stake->locked_value = l_rec.locked_value;
+                l_stake->value = l_rec.value;
+                l_stake->signing_addr = l_rec.signing_addr;
+                l_stake->tx_hash = l_rec.tx_hash;
+                l_stake->node_addr = l_rec.node_addr;
+                l_stake->sovereign_addr = l_rec.sovereign_addr;
+                l_stake->sovereign_tax = l_rec.sovereign_tax;
+                if (l_rec.pkey_size)
+                    l_stake->pkey = DAP_DUP_SIZE((dap_pkey_t *)l_pkey_data, l_rec.pkey_size);
+                HASH_ADD(hh, l_srv->itemlist, signing_addr.data.hash_fast,
+                         sizeof(dap_chain_hash_fast_t), l_stake);
+                if (!dap_hash_fast_is_blank(&l_rec.tx_hash))
+                    HASH_ADD(ht, l_srv->tx_itemlist, tx_hash, sizeof(dap_chain_hash_fast_t), l_stake);
+                ++l_loaded;
+            }
+        }
+        pthread_rwlock_unlock(&l_srv->itemlist_rwlock);
+        if (l_rec.is_active && !dap_hash_fast_is_blank(&l_rec.signing_addr.data.hash_fast))
+            dap_chain_esbocs_add_validator_to_clusters((dap_chain_net_id_t){ .uint64 = l_net_id }, &l_rec.node_addr);
+    }
+    dap_chain_net_srv_stake_t *l_srv_param = s_srv_stake_by_net_id((dap_chain_net_id_t){ .uint64 = l_net_id });
+    if (l_srv_param) {
+        if (!IS_ZERO_256(l_allowed_min))
+            l_srv_param->delegate_allowed_min = l_allowed_min;
+        if (!IS_ZERO_256(l_percent_max))
+            l_srv_param->delegate_percent_max = l_percent_max;
+    }
+    log_it(L_NOTICE, "Ledger snapshot: stake registry restored (%zu keys)", l_loaded);
+    // An empty registry next to a ledger full of the service's transactions is not
+    // a coherent state: the ledger's cached records carry the service tag, so the
+    // count proves the history exists while the registry that describes its result
+    // is missing (live: a KelVPN snapshot restored 556k tx items with an empty
+    // stake section; the node then rejected every new block in the strict era,
+    // "signer holds no active delegated stake", and the registry could not rebuild
+    // itself because the complete-snapshot flag suppresses the datum replay).
+    // Report the section as failed: the ledger then drops the complete-state flag
+    // and the chain scan replays the datums, rebuilding the registry.
+    if (!l_loaded) {
+        dap_chain_net_t *l_net = dap_chain_net_by_id((dap_chain_net_id_t){ .uint64 = l_net_id });
+        uint64_t l_tagged = l_net ? dap_ledger_tx_cache_count_by_service_tag(l_net->pub.ledger,
+                                (dap_chain_net_srv_uid_t){ .uint64 = DAP_CHAIN_NET_SRV_STAKE_POS_DELEGATE_ID }) : 0;
+        if (l_tagged) {
+            log_it(L_WARNING, "Ledger snapshot: stake section is empty but the ledger holds "
+                   "%" DAP_UINT64_FORMAT_U " stake transaction(s) - restoring by datum replay",
+                   l_tagged);
+            return -5;
+        }
+    }
+    // Weights are derived values (they depend on the whole registry and on the
+    // current delegate_percent_max), and the dump stores them as they were at save
+    // time. Recompute them from the restored locked values so the registry matches
+    // what the live path would produce - same call the add path makes.
+    s_stake_recalculate_weights((dap_chain_net_id_t){ .uint64 = l_net_id });
+    return 0;
+}
+
 /**
  * @brief dap_stream_ch_vpn_init Init actions for VPN stream channel
  * @return 0 if everything is okay, lesser then zero if errors
@@ -192,6 +387,11 @@ static bool s_tag_check_key_delegation(dap_ledger_t *a_ledger, dap_chain_datum_t
 int dap_chain_net_srv_stake_pos_delegate_init()
 {
     dap_ledger_verificator_add(DAP_CHAIN_TX_OUT_COND_SUBTYPE_SRV_STAKE_POS_DELEGATE, s_stake_verificator_callback, s_stake_updater_callback, s_stake_deleted_callback);
+    dap_ledger_add_snapshot_section("stake", 0, s_snapshot_stake_dump, s_snapshot_stake_load, NULL);
+    // Order books are read from the GDB at request time; the snapshot carries
+    // them so a no-scan start does not depend on the GDB contents.
+    dap_ledger_add_snapshot_gdb_group("stake_orders", s_snapshot_group_stake_orders, NULL);
+    dap_ledger_add_snapshot_gdb_group("common_orders", s_snapshot_group_common_orders, NULL);
     dap_cli_server_cmd_add("srv_stake", s_cli_srv_stake, NULL, "Delegated stake service commands",
             "\t\t=== Commands for work with orders ===\n"
     "srv_stake order create [fee] -net <net_name> -value <value> -cert <priv_cert_name> [-H {hex(default) | base58}]\n"
@@ -234,6 +434,7 @@ int dap_chain_net_srv_stake_pos_delegate_init()
     "srv_stake reward -net <net_name> {-node_addr <node_address>} [-date_from <YYMMDD> -date_to <YYMMDD>] [-brief] [-limit] [-offset] [-head]\n"
         "\tShow the number of rewards for the validators\n"
     );
+    dap_cli_server_cmd_heavy_check_set("srv_stake", s_cli_srv_stake_is_heavy);
 
     dap_chain_net_srv_uid_t l_uid = { .uint64 = DAP_CHAIN_NET_SRV_STAKE_POS_DELEGATE_ID };
     dap_ledger_service_add(l_uid, "pos_delegate", s_tag_check_key_delegation);
@@ -640,8 +841,14 @@ void dap_chain_net_srv_stake_key_delegate(dap_chain_net_t *a_net, dap_chain_addr
     pthread_rwlock_unlock(&l_srv_stake->itemlist_rwlock);
     dap_chain_esbocs_add_validator_to_clusters(a_net->pub.id, a_node_addr);
     const char *l_value_str; dap_uint256_to_char(a_value, &l_value_str);
-    log_it(L_NOTICE, "Added key with fingerprint %s and locked value %s for node " NODE_ADDR_FP_STR,
-                            dap_chain_hash_fast_to_str_static(&a_signing_addr->data.hash_fast), l_value_str, NODE_ADDR_FP_ARGS(a_node_addr));
+    // The block is part of the record: a registry that ends up one key short is only
+    // diagnosable if every mutation can be placed at a height and compared with the
+    // delegation transactions of that block (0 = the mutation did not come from a
+    // chain load, e.g. a live block outside the loader context).
+    log_it(L_NOTICE, "Added key with fingerprint %s and locked value %s for node " NODE_ADDR_FP_STR
+                     " in block %" DAP_UINT64_FORMAT_U,
+                            dap_chain_hash_fast_to_str_static(&a_signing_addr->data.hash_fast), l_value_str,
+                            NODE_ADDR_FP_ARGS(a_node_addr), dap_chain_net_replay_block_num());
 }
 
 void dap_chain_net_srv_stake_key_invalidate(dap_chain_addr_t *a_signing_addr)
@@ -667,8 +874,12 @@ void dap_chain_net_srv_stake_key_invalidate(dap_chain_addr_t *a_signing_addr)
     pthread_rwlock_unlock(&l_srv_stake->itemlist_rwlock);
     dap_chain_esbocs_remove_validator_from_clusters(a_signing_addr->net_id, &l_node_addr);
     const char *l_value_str; dap_uint256_to_char(l_locked_value, &l_value_str);
-    log_it(L_NOTICE, "Removed key with fingerprint %s and locked value %s for node " NODE_ADDR_FP_STR,
-                            dap_chain_hash_fast_to_str_static(&a_signing_addr->data.hash_fast), l_value_str, NODE_ADDR_FP_ARGS_S(l_node_addr));
+    // Same record as the add path: the height lets a later verification failure
+    // ("not enough signs") be traced back to the exact block that dropped the key.
+    log_it(L_NOTICE, "Removed key with fingerprint %s and locked value %s for node " NODE_ADDR_FP_STR
+                     " in block %" DAP_UINT64_FORMAT_U,
+                            dap_chain_hash_fast_to_str_static(&a_signing_addr->data.hash_fast), l_value_str,
+                            NODE_ADDR_FP_ARGS_S(l_node_addr), dap_chain_net_replay_block_num());
 }
 
 void dap_chain_net_srv_stake_key_update(dap_chain_addr_t *a_signing_addr, uint256_t a_new_value, dap_hash_fast_t *a_new_tx_hash)
@@ -765,8 +976,10 @@ void dap_chain_net_srv_stake_set_percent_max(dap_chain_net_id_t a_net_id, uint25
 {
     dap_chain_net_srv_stake_t *l_srv_stake = s_srv_stake_by_net_id(a_net_id);
     dap_return_if_fail(l_srv_stake);
+    pthread_rwlock_wrlock(&l_srv_stake->itemlist_rwlock);
     l_srv_stake->delegate_percent_max = a_value;
     s_stake_recalculate_weights(a_net_id);
+    pthread_rwlock_unlock(&l_srv_stake->itemlist_rwlock);
 }
 
 uint256_t dap_chain_net_srv_stake_get_allowed_min_value(dap_chain_net_id_t a_net_id)
@@ -872,6 +1085,22 @@ int dap_chain_net_srv_stake_verify_key_and_node(dap_chain_addr_t *a_signing_addr
     if (dap_chain_addr_is_blank(a_signing_addr) || a_node_addr->uint64 == 0) {
         log_it(L_WARNING, "Trying to approve bad delegating TX. Node or key addr is blank");
         return -103;
+    }
+
+    // Replay (a rescan or a peer resync) must reproduce the canonical history,
+    // not re-run the live duplicate guard: whether this key or node was free
+    // depends on every earlier delegation having applied, and one missed
+    // application used to cascade into tens of thousands of lost delegations
+    // and unverifiable blocks. The apply itself (key_delegate) is idempotent -
+    // it updates an existing entry in place - so unconditional application is
+    // safe; live blocks above the load zone still get the full guard.
+    // Regression-tested in stake_replay_guard_unit_test: the guard rejects
+    // duplicates in ONLINE, passes them in replay states, and the blank-check
+    // is never bypassed.
+    {
+        dap_chain_net_t *l_net = dap_chain_net_by_id(a_signing_addr->net_id);
+        if (l_net && dap_chain_net_is_replay(l_net))
+            return 0;
     }
 
     dap_chain_net_srv_stake_item_t *l_stake = NULL, *l_tmp = NULL;
@@ -4167,6 +4396,8 @@ static json_object* s_dap_chain_net_srv_stake_reward_all(json_object* a_json_arr
             {
                 dap_chain_tx_in_reward_t *l_in_reward = (dap_chain_tx_in_reward_t *) it->data;            
                 dap_chain_block_cache_t *l_block_cache = dap_chain_block_cache_get_by_hash(DAP_CHAIN_CS_BLOCKS(a_chain), &l_in_reward->block_hash);
+                if (!l_block_cache)
+                    continue;
                 json_arr_sign_out = json_object_new_array();
                 json_block_hash = json_object_new_object();
                 json_object_object_add(json_block_hash, a_version == 1 ? "block hash" : "block_hash", json_object_new_string(dap_chain_hash_fast_to_str_static(&l_in_reward->block_hash))); 

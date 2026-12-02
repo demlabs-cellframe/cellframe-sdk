@@ -68,6 +68,12 @@ typedef struct dap_chain_datum_iter {
     int ret_code;
     char *token_ticker;
     void *cur_item;
+    // The current datum may come from a transiently parsed block (a thin
+    // index-restored entry, see dap_chain_block_cache_transient). This holds
+    // that snapshot, so cur/cur_hash stay valid until the step after next,
+    // and the source entry, so consecutive datums of one block reuse it.
+    void *transient;
+    void *transient_src;
 } dap_chain_datum_iter_t;
 
 typedef enum dap_chain_atom_verify_res{
@@ -119,6 +125,14 @@ typedef dap_chain_datum_t** (*dap_chain_callback_atom_get_datum_t)(dap_chain_ato
 typedef dap_time_t (*dap_chain_callback_atom_get_timestamp_t)(dap_chain_atom_ptr_t);
 
 typedef dap_chain_datum_t * (*dap_chain_callback_datum_find_by_hash_t)(dap_chain_t *, dap_chain_hash_fast_t *, dap_chain_hash_fast_t *, int *);
+
+// Borrowed-datum variant of the lookup: the body stays valid only until the
+// next call with the same handle, and the chain is free to serve it from a
+// transient parse instead of pinning the whole block in its cache. Bulk walks
+// (the wallet pass over the entire chain) must use this - the pinned variant
+// materializes every body it touches for the process's lifetime.
+typedef dap_chain_datum_t * (*dap_chain_callback_datum_peek_by_hash_t)(dap_chain_t *, dap_chain_hash_fast_t *, void *a_handle);
+typedef void (*dap_chain_callback_datum_peek_free_t)(dap_chain_t *, void *a_handle);
 
 typedef dap_chain_atom_ptr_t (*dap_chain_callback_block_find_by_hash_t)(dap_chain_t * ,dap_chain_hash_fast_t *, size_t *);
 
@@ -203,6 +217,12 @@ typedef struct dap_chain {
     dap_chain_callback_atom_t callback_atom_add;
     dap_chain_callback_atom_form_treshold_t callback_atom_add_from_treshold;
     dap_chain_callback_atom_verify_t callback_atom_verify;
+    // No-scan startup: build the consensus cache from the persisted state index
+    // instead of walking the cell body, and report the file position to resume
+    // from (the first block above the ledger anchor, at its 8-byte size prefix;
+    // the file size when the index does not go past the anchor). Returns the
+    // number of restored atoms, or <0 to refuse (the loader then scans the cell).
+    int64_t (*callback_restore_index)(dap_chain_t *a_chain, uint64_t *a_resume_offset);
 
     dap_chain_callback_add_datums_t callback_add_datums;
     dap_chain_callback_atom_get_hdr_size_t callback_atom_get_hdr_static_size; // Get atom header's size
@@ -213,6 +233,10 @@ typedef struct dap_chain {
     dap_chain_callback_atom_iter_find_by_hash_t callback_atom_find_by_hash;
     dap_chain_callback_atom_iter_get_by_num_t callback_atom_get_by_num;
     dap_chain_callback_datum_find_by_hash_t callback_datum_find_by_hash;
+    // Optional: borrowed-body lookup for bulk walks (see the typedefs above).
+    // NULL on chains that have nothing to gain from it.
+    dap_chain_callback_datum_peek_by_hash_t callback_datum_peek_by_hash;
+    dap_chain_callback_datum_peek_free_t callback_datum_peek_free;
     dap_chain_callback_atom_to_json callback_atom_dump_json;
 
     dap_chain_callback_block_find_by_hash_t callback_block_find_by_tx_hash;
@@ -306,6 +330,14 @@ void dap_chain_delete(dap_chain_t * a_chain);
 void dap_chain_add_callback_notify(dap_chain_t *a_chain, dap_chain_callback_notify_t a_callback, dap_proc_thread_t *a_thread, void *a_arg);
 void dap_chain_add_callback_datum_index_notify(dap_chain_t *a_chain, dap_chain_callback_datum_notify_t a_callback, dap_proc_thread_t *a_thread, void *a_callback_arg);
 void dap_chain_add_callback_datum_removed_from_index_notify(dap_chain_t *a_chain, dap_chain_callback_datum_removed_notify_t a_callback, dap_proc_thread_t *a_thread, void *a_callback_arg);
+// Same, with a counter of notifications queued for the callback but not yet
+// delivered (incremented on queueing, decremented after the callback ran):
+// lets a consumer that indexes datums asynchronously tell whether its index
+// has caught up with the chain.
+void dap_chain_add_callback_datum_index_notify_ex(dap_chain_t *a_chain, dap_chain_callback_datum_notify_t a_callback, dap_proc_thread_t *a_thread,
+                                                  void *a_callback_arg, _Atomic(uint64_t) *a_pending);
+void dap_chain_add_callback_datum_removed_from_index_notify_ex(dap_chain_t *a_chain, dap_chain_callback_datum_removed_notify_t a_callback,
+                                                               dap_proc_thread_t *a_thread, void *a_callback_arg, _Atomic(uint64_t) *a_pending);
 void dap_chain_atom_confirmed_notify_add(dap_chain_t *a_chain, dap_chain_callback_notify_t a_callback, void *a_arg, uint64_t a_conf_cnt);
 int dap_chain_add_callback_timer(dap_chain_t *a_chain, dap_chain_callback_blockchain_timer_t a_callback, void *a_callback_arg);
 void dap_chain_atom_notify(dap_chain_cell_t *a_chain_cell, dap_hash_fast_t *a_hash, const uint8_t *a_atom, size_t a_atom_size, dap_time_t a_atom_time);

@@ -23,6 +23,7 @@
 */
 
 #pragma once
+#include <stdbool.h>
 #include "dap_chain_net.h"
 #include "dap_chain_common.h"
 #include "dap_chain_ledger.h"
@@ -44,11 +45,29 @@ typedef struct dap_chain_wallet_cache_iter {
     char *token_ticker;
     void *cur_item;
     void *cur_addr_cache;
+    // The iterator never holds pointers into the cache across calls: the cache
+    // entries may be cleared/replaced while a history read is in progress. The
+    // address locates the wallet entry again on every step, and the hashes and
+    // ticker are returned from these copies.
+    dap_chain_addr_t addr;
+    dap_chain_hash_fast_t cur_item_hash;
+    dap_chain_hash_fast_t cur_hash_copy;
+    dap_chain_hash_fast_t cur_atom_hash_copy;
+    char token_ticker_copy[DAP_CHAIN_TICKER_SIZE_MAX];
+    bool has_cur_item;
 } dap_chain_wallet_cache_iter_t;
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/**
+ * @brief Early cache init: reads [wallets] wallets_cache and initializes the
+ *        cache lock. Must run BEFORE the network init - the ledger snapshot
+ *        restore (inside the net init) populates the unspent index and needs
+ *        the mode and the lock to be live. Idempotent.
+ */
+void dap_chain_wallet_cache_preinit(void);
 
 int dap_chain_wallet_cache_init();
 int dap_chain_wallet_cache_deinit();
@@ -61,7 +80,67 @@ int dap_chain_wallet_cache_deinit();
  * @return 0 on success, -1 on error
  */
 int dap_chain_wallet_cache_load_for_net(dap_chain_net_t *a_net);
+
+/**
+ * @brief Forget that the single-pass bulk build for the network has completed:
+ *        the next wallet cache load runs the full pass again (used when the
+ *        network's chains are (re)loaded from scratch).
+ */
+void dap_chain_wallet_cache_bulk_reset(dap_chain_net_id_t a_net_id);
+
+/**
+ * @brief Add one unspent output to the wallet cache directly (snapshot restore).
+ */
+void dap_chain_wallet_cache_restore_unspent(dap_chain_net_id_t a_net_id, const dap_chain_addr_t *a_addr,
+                                            dap_chain_hash_fast_t *a_tx_hash, uint16_t a_out_idx, uint8_t a_out_type,
+                                            dap_time_t a_ts_unlock, const char *a_ticker, uint256_t a_value);
+
+/**
+ * @brief Mark the wallet cache bulk pass as completed for the network (e.g.
+ *        the index was restored from the ledger snapshot and needs no pass).
+ */
+void dap_chain_wallet_cache_bulk_done_mark(dap_chain_net_id_t a_net_id);
 void dap_chain_wallet_cache_invalidate_net(dap_chain_net_id_t a_net_id);
+
+// Backlog of undelivered datum notifications above which the cache is
+// considered to be still catching up with the chain.
+#define DAP_WALLET_CACHE_PENDING_WARM_MAX 1024
+
+bool dap_chain_wallet_cache_mode_all(void);
+// True when the cache can answer address queries for the net from memory:
+// not loading, no bulk build running, notification backlog drained. Fills
+// a_reason (if given) when it returns false. Cheap: reads counters only.
+bool dap_chain_wallet_cache_is_warm(dap_chain_net_id_t a_net_id, char *a_reason, size_t a_reason_size);
+
+// True when the per-address index was restored from the ledger snapshot (its
+// completion marker is set). During a load pass such an index already holds every
+// output, so replaying one datum notification per transaction only fills the
+// pending queue that used to keep the node in "warming up" for a long time.
+bool dap_chain_wallet_cache_index_restored(dap_chain_net_id_t a_net_id);
+
+// Walks the unspent index of one network. Used by the ledger snapshot to persist
+// the wallet section after a no-scan start, where the ledger items carry no
+// datums (and therefore no output details) until they are attached lazily.
+typedef void (*dap_chain_wallet_cache_unspent_cb_t)(void *a_arg, const dap_chain_addr_t *a_addr,
+        const dap_chain_hash_fast_t *a_tx_hash, uint16_t a_out_idx, uint8_t a_out_type,
+        dap_time_t a_ts_unlock, const char *a_ticker, const uint256_t *a_value);
+size_t dap_chain_wallet_cache_foreach_unspent(dap_chain_net_id_t a_net_id,
+        dap_chain_wallet_cache_unspent_cb_t a_cb, void *a_arg);
+
+// Number of unspent outputs indexed for one network.
+size_t dap_chain_wallet_cache_unspent_count(dap_chain_net_id_t a_net_id);
+
+// Records one transaction in the per-address history of a_addr (if it touches
+// that address). Used by the address-history read path to fill wallet_txs on
+// its first (cache-missing) walk, so repeats and the next snapshot start are
+// served from the cache. Idempotent per tx hash.
+void dap_chain_wallet_cache_history_fill(dap_chain_t *a_chain, const dap_chain_addr_t *a_addr,
+                                         dap_chain_datum_tx_t *a_tx, dap_hash_fast_t *a_tx_hash,
+                                         dap_hash_fast_t *a_atom_hash, int a_ret_code);
+// [wallets] wallets_cache_cold_reply_unavailable (default true, ALL mode
+// only): RPC address queries the cache can't answer yet must be refused with
+// "index warming" instead of falling back to a full ledger scan.
+bool dap_chain_wallet_cache_cold_reply_unavailable(void);
 
 /**
  * @brief Find next transactions after l_tx_hash_curr for wallet addr and save pointer to datum into a_tx. If l_tx_hash_curr is NULL then function find first tx for addr.

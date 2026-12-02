@@ -137,6 +137,13 @@ int dap_chain_net_test_init();
 // once per chain, in chain-list order, right after creating that chain's
 // mempool cluster.
 void dap_chain_net_test_set_mempool_cluster(dap_chain_net_t *a_net, dap_global_db_cluster_t *a_cluster);
+// Test-only counterpart to the state transition dap_chain_net_load() performs: puts the network
+// into (or out of) the loading state, so ledger cache tests can exercise the "a chain load
+// continues on top of the restored cache" path of dap_ledger_tx_load().
+void dap_chain_net_test_set_load_mode(dap_chain_net_t *a_net, bool a_load_mode);
+// Drives the state machine directly (tests only): state_go_to is asynchronous
+// and refuses transitions out of LOADING.
+void dap_chain_net_test_set_state(dap_chain_net_t *a_net, dap_chain_net_state_t a_state);
 #endif
 
 DAP_STATIC_INLINE uint64_t dap_chain_net_get_cur_addr_int(dap_chain_net_t *a_net) { return g_node_addr.uint64; }
@@ -185,9 +192,14 @@ dap_global_db_cluster_t *dap_chain_net_get_mempool_cluster(dap_chain_t *a_chain)
 int dap_chain_net_add_reward(dap_chain_net_t *a_net, uint256_t a_reward, uint64_t a_block_num);
 void dap_chain_net_remove_last_reward(dap_chain_net_t *a_net);
 uint256_t dap_chain_net_get_reward(dap_chain_net_t *a_net, uint64_t a_block_num);
+// Walks the reward history from the oldest entry to the newest one; the list
+// lives in the net's private part, so the snapshot section uses this exporter.
+void dap_chain_net_enum_rewards(dap_chain_net_t *a_net,
+        void (*a_cb)(uint64_t a_block_num, uint256_t a_reward, void *a_arg), void *a_arg);
 int dap_chain_net_link_add(dap_chain_net_t *a_net, dap_stream_node_addr_t *a_addr, const char *a_host, uint16_t a_port);
 
 void dap_chain_net_purge(dap_chain_net_t *l_net);
+bool dap_chain_net_reload_async(dap_chain_net_t *a_net);
 
 /**
  * @brief dap_chain_net_get_gdb_group_mempool
@@ -234,6 +246,39 @@ dap_list_t *dap_chain_datum_list(dap_chain_net_t *a_net, dap_chain_t *a_chain, d
 
 int dap_chain_datum_add(dap_chain_t * a_chain, dap_chain_datum_t *a_datum, size_t a_datum_size, dap_hash_fast_t *a_datum_hash, void *a_datum_index_data);
 
+// Ledger replay statistics: every TX datum of a chain passes through
+// dap_ledger_tx_load() during a load pass, and the result distribution shows what a
+// from-scratch replay does with the chain (applied / already cached / rejected by code).
+void dap_chain_net_tx_replay_tally(int a_result, const dap_hash_fast_t *a_tx_hash);
+void dap_chain_net_tx_replay_summary(void);
+
+// Replay order merge ([ledger] replay_merged_order): a from-scratch load applies the
+// whole zerochain before main, so historical main datums are validated against the
+// present token permissions and get ADDR_FORBIDDEN (a ~646k tx cascade). Deferring
+// the zerochain token permission UPDATES (not declarations, not emissions) and
+// releasing them at main's block time restores the live order without turning
+// emissions into "not found" seeds. Off unless the config flag is set.
+void dap_chain_net_replay_defer_begin(dap_chain_net_t *a_net);
+void dap_chain_net_replay_defer_end(dap_chain_net_t *a_net);
+bool dap_chain_net_replay_defer_try(dap_chain_t *a_chain, dap_time_t a_ts, uint64_t a_file_offset,
+                                    uint32_t a_event_size, const dap_hash_fast_t *a_datum_hash);
+void dap_chain_net_replay_drain_until(dap_chain_net_t *a_net, dap_time_t a_ts);
+
+// The block a replayed datum belongs to. The tally gives only the distribution of
+// replay results; this ties a rejection to the block that produced it, so the first
+// non-cascade root is found in block order instead of guessed from the totals.
+// The blocks loader sets it around its datum loop; 0 means "not in a block".
+void dap_chain_net_replay_note_block(uint64_t a_block_num);
+uint64_t dap_chain_net_replay_block_num(void);
+
+// Loader context: the calling thread is applying datums that came out of an accepted
+// chain (cell block load, DAG event, merged-order drain, chain-cache rebuild).
+// Trusted replay gates its check bypasses on this - NOT on the net state alone -
+// so a mempool/live-RPC submission during a resync keeps full validation.
+void dap_chain_net_replay_loader_push(void);
+void dap_chain_net_replay_loader_pop(void);
+bool dap_chain_net_replay_in_loader(void);
+
 /**
  * @brief Flat record of one token datum of a chain, from the per-chain token
  * datum registry maintained at datum add/remove (see dap_chain_net.c).
@@ -255,6 +300,28 @@ size_t dap_chain_token_datum_list(dap_chain_t *a_chain, dap_chain_token_datum_in
 int dap_chain_datum_remove(dap_chain_t *a_chain, dap_chain_datum_t *a_datum, size_t a_datum_size, dap_hash_fast_t *a_datum_hash);
 
 bool dap_chain_net_get_load_mode(dap_chain_net_t * a_net);
+// True while the network reproduces canonical history instead of processing
+// live blocks: the local load pass (NET_STATE_LOADING) and a peer-driven
+// catch-up (NET_STATE_SYNC_CHAINS). Live-only guards (mempool-era duplicate
+// checks and the like) must key off THIS accessor - and every such guard
+// carries a regression test proving it still rejects in ONLINE mode.
+bool dap_chain_net_is_replay(dap_chain_net_t * a_net);
+/**
+ * @brief Do the new consensus rules bind at this block height?
+ *
+ * The single question every rule that differs between the legacy 5.7 behaviour and
+ * the new one asks (reward gap cap, vote answer index, per-chain HAL/HRL scope,
+ * ESBOCS strict era). Honours a block-height boundary from a consensus-version
+ * decree, the [esbocs] legacy_5_7_mode switch and, as the last resort, the decree's
+ * timestamp boundary. A net without an ESBOCS chain has no legacy era: true.
+ * @param a_block_num height of the datum's block, 0 = no block context (mempool)
+ */
+bool dap_chain_net_new_rules_in_force(dap_chain_net_t *a_net, uint64_t a_block_num);
+/** @brief Applied consensus version of the net's ESBOCS chain (0 = no decree). */
+uint64_t dap_chain_net_consensus_version(dap_chain_net_t *a_net);
+
+// Saves the ledger snapshot of every net (graceful shutdown). Idempotent.
+void dap_chain_net_snapshot_save_all(void);
 void dap_chain_net_announce_addr(dap_chain_net_t *a_net);
 void dap_chain_net_announce_addr_all();
 char *dap_chain_net_links_dump(dap_chain_net_t*);

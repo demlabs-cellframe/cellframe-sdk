@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include "errno.h"
 #include "uthash.h"
 #include "utlist.h"
@@ -45,6 +46,7 @@
 #include "dap_strfuncs.h"
 #include "dap_hash.h"
 #include "dap_chain_datum.h"
+#include "dap_chain_ledger_snapshot.h"
 #include "dap_chain_cs.h"
 #include "dap_chain_cs_dag.h"
 #include "dap_global_db.h"
@@ -57,24 +59,38 @@
 
 #define LOG_TAG "dap_chain_cs_dag"
 
-typedef struct dap_chain_cs_dag_event_item {
-    dap_chain_hash_fast_t hash;
-    dap_chain_hash_fast_t datum_hash;
-    dap_nanotime_t ts_added;
-    dap_time_t ts_created;
-    dap_chain_cs_dag_event_t *event;
-    size_t event_size;
-    uint64_t event_number;
-    int ret_code;
-    char *mapped_region;
-    UT_hash_handle hh, hh_select, hh_datums;
-} dap_chain_cs_dag_event_item_t;
+/* *** DAG event index (no-rescan startup) ***
+ * One record per accepted event: hash, absolute file offset, size, ordinal. On
+ * startup the event cache (events, datums, the unlinked frontier) is rebuilt by
+ * feeding every indexed event through the normal add path in RESTORE mode,
+ * which skips the PoA verification - the same trust model as the blocks skip
+ * zone. Events above the index form the tail the loader processes normally.
+ */
+#define DAG_INDEX_MAGIC "CFDAGIDX"
+#define DAG_INDEX_VERSION 2
 
-typedef struct dap_chain_cs_dag_blocked {
-    dap_chain_hash_fast_t hash;
-    UT_hash_handle hh;
-}dap_chain_cs_dag_blocked_t;
+typedef struct DAP_PACKED s_dag_idx_hdr {
+    char magic[8];
+    uint32_t version;
+    uint32_t hsize;
+    uint64_t net_id;
+    uint64_t cell_id;
+    uint64_t count;
+    uint64_t file_size;             // cell file size at the last header flush
+    uint8_t last_hash[sizeof(dap_chain_hash_fast_t)];  // hash of the last indexed event
+} s_dag_idx_hdr_t;
 
+typedef struct DAP_PACKED s_dag_idx_rec {
+    uint8_t hash[sizeof(dap_chain_hash_fast_t)];
+    uint64_t offset;    // absolute position of the event body in the cell file
+    uint64_t size;
+    uint64_t num;
+} s_dag_idx_rec_t;
+
+// The element types keep their full definitions below; the index helpers only
+// need them as pointers.
+typedef struct dap_chain_cs_dag_event_item dap_chain_cs_dag_event_item_t;
+typedef struct dap_chain_cs_dag_blocked dap_chain_cs_dag_blocked_t;
 
 typedef struct dap_chain_cs_dag_pvt {
     pthread_mutex_t events_mutex;
@@ -86,14 +102,313 @@ typedef struct dap_chain_cs_dag_pvt {
     dap_chain_cs_dag_blocked_t *removed_events_from_treshold;
     dap_interval_timer_t treshold_free_timer;
     uint64_t tx_count;
+    // Monotonic event ordinal for the events table; see the add path for why it
+    // cannot be a HASH_COUNT call. Reset by the purge that clears the table.
+    uint64_t events_count;
+    // Records covered by the current .dagindex (restored or appended). The ledger
+    // snapshot stores it as a watermark: records below it were already applied to
+    // the ledger when the snapshot was taken, so the replay can skip that work.
+    _Atomic uint64_t index_records;
+    // Per-chain index stream (see s_dag_index_append for why it cannot be shared).
+    FILE *index_file;
+    bool index_adopted;             // continue an existing index instead of creating one
+    dap_chain_hash_fast_t index_last_hash;
+    pthread_mutex_t index_mutex;
 } dap_chain_cs_dag_pvt_t;
 
 #define PVT(a) ((dap_chain_cs_dag_pvt_t *) a->_pvt )
+
+static _Thread_local bool s_dag_restore_mode;
+// File offset of the body currently being fed to the add path by the index
+// replay; zero on the live path. Threshold events must remember where their
+// body sits so the promotion indexes it instead of appending a duplicate.
+static _Thread_local uint64_t s_dag_current_file_offset;
+// Restore timing split (nanoseconds), logged once per replay.
+static _Thread_local uint64_t s_restore_t_datum, s_restore_t_frontier, s_restore_t_body;
+static _Thread_local uint64_t s_restore_n_skipped;
+
+static dap_chain_atom_verify_res_t s_chain_callback_atom_add(dap_chain_t *a_chain,
+        dap_chain_atom_ptr_t a_atom, size_t a_atom_size, dap_hash_fast_t *a_hash, bool a_atom_new);
+// The index stream state is PER CHAIN (dap_chain_cs_dag_pvt_t.index_*): two DAG
+// chains load in one process (Backbone and KelVPN zerochains, their scans
+// overlapping), and the old process-wide stream/counter made each chain's
+// appends close, truncate and renumber the other chain's index - the surviving
+// index then began with record #1 in the middle of the file and every start had
+// to rescan (live on 0-rpc, 2026-10-23).
+// The DAG private struct is defined below the index helpers; these thin wrappers
+// keep the per-chain applied-record counter accessible from both places.
+static void s_dag_index_records_store(dap_chain_t *a_chain, uint64_t a_count);
+static uint64_t s_dag_index_records_get(dap_chain_t *a_chain);
+static dap_chain_cs_dag_pvt_t *s_dag_index_pvt(dap_chain_t *a_chain);
+
+static char *s_dag_index_path(dap_chain_t *a_chain)
+{
+    dap_chain_cell_t *l_cell = a_chain ? dap_chain_cell_find_by_id(a_chain, a_chain->active_cell_id) : NULL;
+    return l_cell ? dap_strdup_printf("%s.dagindex", l_cell->file_storage_path) : NULL;
+}
+
+static dap_chain_cs_dag_pvt_t *s_dag_index_pvt(dap_chain_t *a_chain)
+{
+    dap_chain_cs_dag_t *l_dag = a_chain ? DAP_CHAIN_CS_DAG(a_chain) : NULL;
+    return (l_dag && l_dag->_pvt) ? PVT(l_dag) : NULL;
+}
+
+static void s_dag_index_flush_header(dap_chain_t *a_chain)
+{
+    dap_chain_cs_dag_pvt_t *l_pvt = s_dag_index_pvt(a_chain);
+    if (!l_pvt || !l_pvt->index_file)
+        return;
+    // Every field is listed explicitly: gcc and clang build this file with
+    // -Werror, where a partial designated initializer trips
+    // -Wmissing-field-initializers (Apple clang, used by local builds, does not warn).
+    s_dag_idx_hdr_t l_hdr = {
+        .magic = { 0 },
+        .version = DAG_INDEX_VERSION,
+        .hsize = sizeof(s_dag_idx_hdr_t),
+        .net_id = a_chain->net_id.uint64,
+        .cell_id = a_chain->active_cell_id.uint64,
+        .count = atomic_load(&l_pvt->index_records),
+        .file_size = 0,
+        .last_hash = { 0 }
+    };
+    memcpy(l_hdr.last_hash, &l_pvt->index_last_hash, sizeof(l_hdr.last_hash));
+    dap_chain_cell_t *l_cell = dap_chain_cell_find_by_id(a_chain, a_chain->active_cell_id);
+    struct stat l_st = {0};
+    // stat(), not fseeko on the cell's FILE: the non-mapped loader reads that
+    // stream sequentially and any seek here truncates its view of the file.
+    if (l_cell && l_cell->file_storage_path[0] && !stat(l_cell->file_storage_path, &l_st) && l_st.st_size > 0)
+        l_hdr.file_size = (uint64_t)l_st.st_size;
+    memcpy(l_hdr.magic, DAG_INDEX_MAGIC, sizeof(l_hdr.magic));
+    if (!fflush(l_pvt->index_file) && !fseeko(l_pvt->index_file, 0, SEEK_SET)
+            && fwrite(&l_hdr, sizeof(l_hdr), 1, l_pvt->index_file) == 1)
+        fflush(l_pvt->index_file);
+    fseeko(l_pvt->index_file, 0, SEEK_END);
+}
+
+static void s_dag_index_append_at(dap_chain_t *a_chain, const dap_chain_hash_fast_t *a_hash,
+                                  uint64_t a_offset, size_t a_size)
+{
+    if (s_dag_restore_mode || !a_chain || !a_hash || !a_size || !a_offset)
+        return;
+    dap_chain_cell_t *l_cell = dap_chain_cell_find_by_id(a_chain, a_chain->active_cell_id);
+    dap_chain_cs_dag_pvt_t *l_pvt = s_dag_index_pvt(a_chain);
+    if (!l_cell || !l_pvt)
+        return;
+    uint64_t l_off = a_offset;
+    pthread_mutex_lock(&l_pvt->index_mutex);
+    if (!l_pvt->index_file) {
+        // Continue an adopted index; a chain whose index was not restored starts
+        // a fresh one (its own file only - this stream is per chain).
+        char *l_path = s_dag_index_path(a_chain);
+        l_pvt->index_file = l_path ? fopen(l_path, l_pvt->index_adopted ? "r+b" : "wb") : NULL;
+        DAP_DELETE(l_path);
+        if (!l_pvt->index_file) {
+            pthread_mutex_unlock(&l_pvt->index_mutex);
+            return;
+        }
+        if (l_pvt->index_adopted) {
+            fseeko(l_pvt->index_file, 0, SEEK_END);
+            off_t l_size = ftello(l_pvt->index_file);
+            uint64_t l_recs = l_size > (off_t)sizeof(s_dag_idx_hdr_t)
+                    ? (uint64_t)(l_size - sizeof(s_dag_idx_hdr_t)) / sizeof(s_dag_idx_rec_t) : 0;
+            atomic_store(&l_pvt->index_records, l_recs);
+        } else {
+            atomic_store(&l_pvt->index_records, 0);
+            s_dag_index_flush_header(a_chain);
+        }
+    }
+    uint64_t l_records = atomic_load(&l_pvt->index_records);
+    s_dag_idx_rec_t l_rec = { .offset = l_off, .size = a_size, .num = l_records + 1 };
+    memcpy(l_rec.hash, a_hash, sizeof(l_rec.hash));
+    if (fwrite(&l_rec, sizeof(l_rec), 1, l_pvt->index_file) == 1) {
+        atomic_store(&l_pvt->index_records, l_records + 1);
+        l_pvt->index_last_hash = *a_hash;
+        // Flush the header on every append: the restore validates the LAST record
+        // against header.last_hash, so a lagging count/hash rejects a valid index.
+        s_dag_index_flush_header(a_chain);
+    }
+    pthread_mutex_unlock(&l_pvt->index_mutex);
+}
+
+// Index a body that lives in the cell file or in a freshly appended atom: the
+// offset comes from the mapped window when the pointer is inside it, and from
+// the loader's position when a non-mapped loader feeds the atom.
+static void s_dag_index_append(dap_chain_t *a_chain, const dap_chain_hash_fast_t *a_hash,
+                               const void *a_event_ptr, size_t a_size)
+{
+    if (s_dag_restore_mode || !a_chain || !a_event_ptr)
+        return;
+    dap_chain_cell_t *l_cell = dap_chain_cell_find_by_id(a_chain, a_chain->active_cell_id);
+    if (!l_cell)
+        return;
+    uint64_t l_off = 0;
+    if (a_chain->is_mapped && (const char *)a_event_ptr >= l_cell->map
+            && (const char *)a_event_ptr < l_cell->map_end)
+        l_off = (uint64_t)l_cell->cur_vol_start + (uint64_t)((const char *)a_event_ptr - l_cell->map);
+    else
+        l_off = dap_chain_cell_load_offset();
+    s_dag_index_append_at(a_chain, a_hash, l_off, a_size);
+}
+
+static void s_dag_index_drop(dap_chain_t *a_chain)
+{
+    dap_chain_cs_dag_pvt_t *l_pvt = s_dag_index_pvt(a_chain);
+    if (l_pvt) {
+        pthread_mutex_lock(&l_pvt->index_mutex);
+        if (l_pvt->index_file) {
+            fclose(l_pvt->index_file);
+            l_pvt->index_file = NULL;
+        }
+        atomic_store(&l_pvt->index_records, 0);
+        l_pvt->index_adopted = false;
+        pthread_mutex_unlock(&l_pvt->index_mutex);
+    }
+    char *l_path = s_dag_index_path(a_chain);
+    if (l_path) {
+        remove(l_path);
+        DAP_DELETE(l_path);
+    }
+}
+
+// Set while replaying index records the ledger snapshot already covers.
+static _Thread_local bool s_dag_restore_skip_apply;
+
+
+// Index position per DAG chain as stored in the ledger snapshot ("dag_state"
+// section, applied early - before the chain loader runs). Several networks load
+// one after another in the same process, so each entry carries its network id:
+// a per-net load must not clobber the other network's watermarks.
+typedef struct s_dag_watermark {
+    uint64_t net_id;
+    uint64_t chain_id;
+    uint64_t records;
+} s_dag_watermark_t;
+
+typedef struct DAP_PACKED s_dag_wm_hdr {
+    uint64_t net_id;
+    uint32_t n;
+    uint32_t rsv;
+} s_dag_wm_hdr_t;
+#define S_DAG_WATERMARKS_MAX 16
+static s_dag_watermark_t s_dag_watermarks[S_DAG_WATERMARKS_MAX];
+static size_t s_dag_watermarks_count;
+
+static uint64_t s_dag_watermark_get(uint64_t a_net_id, uint64_t a_chain_id)
+{
+    for (size_t i = 0; i < s_dag_watermarks_count; ++i)
+        if (s_dag_watermarks[i].net_id == a_net_id && s_dag_watermarks[i].chain_id == a_chain_id)
+            return s_dag_watermarks[i].records;
+    return 0;
+}
+
+static int s_dag_snapshot_dump(void *a_ctx, uint64_t a_net_id, dap_string_t *a_out)
+{
+    (void)a_ctx;
+    dap_chain_net_t *l_net = dap_chain_net_by_id((dap_chain_net_id_t){ .uint64 = a_net_id });
+    if (!l_net)
+        return 0;
+    s_dag_wm_hdr_t l_hdr = { a_net_id, 0, 0 };
+    size_t l_body_at = a_out->len;
+    if (!dap_string_append_len(a_out, (const char *)&l_hdr, sizeof(l_hdr)))
+        return -2;
+    for (dap_chain_t *l_c = l_net->pub.chains; l_c; l_c = l_c->next) {
+        // Identify the chain by its consensus implementation, not by the config
+        // string: a zerochain can be registered as "dag-poa" and would be skipped.
+        dap_chain_cs_dag_t *l_dag = DAP_CHAIN_CS_DAG(l_c);
+        if (!l_dag || !l_dag->_pvt || l_c->callback_atom_add != s_chain_callback_atom_add)
+            continue;
+        s_dag_watermark_t l_wm = { .net_id = a_net_id, .chain_id = l_c->id.uint64,
+                .records = s_dag_index_records_get(l_c) };
+        if (!dap_string_append_len(a_out, (const char *)&l_wm, sizeof(l_wm)))
+            return -2;
+        ++l_hdr.n;
+    }
+    if (!l_hdr.n) {
+        dap_string_truncate(a_out, l_body_at);
+        return 0;
+    }
+    memcpy(a_out->str + l_body_at, &l_hdr, sizeof(l_hdr));
+    return 0;
+}
+
+static int s_dag_snapshot_load(void *a_ctx, const uint8_t *a_data, size_t a_size)
+{
+    (void)a_ctx;
+    s_dag_wm_hdr_t l_hdr = {};
+    if (!a_data || a_size < sizeof(l_hdr))
+        return -1;
+    memcpy(&l_hdr, a_data, sizeof(l_hdr));
+    // Older builds wrote {chain_id, records} (16 bytes) per entry; the network id
+    // came from the section header. Accept both so a snapshot written before the
+    // per-net fix keeps its watermark.
+    size_t l_entry_size = sizeof(s_dag_watermark_t);
+    if (a_size == sizeof(l_hdr) + l_hdr.n * 16)
+        l_entry_size = 16;
+    else if (a_size < sizeof(l_hdr) + l_hdr.n * sizeof(s_dag_watermark_t))
+        return -2;
+    // Append, do not reset: the networks' snapshots are read one after another and
+    // both sets of watermarks must survive until the chains load.
+    const uint8_t *l_ptr = a_data + sizeof(l_hdr);
+    for (uint32_t i = 0; i < l_hdr.n && s_dag_watermarks_count < S_DAG_WATERMARKS_MAX;
+            ++i, l_ptr += l_entry_size) {
+        s_dag_watermark_t l_wm = {};
+        if (l_entry_size == 16) {
+            uint64_t l_pair[2] = {};
+            memcpy(l_pair, l_ptr, sizeof(l_pair));
+            l_wm = (s_dag_watermark_t){ .net_id = l_hdr.net_id, .chain_id = l_pair[0], .records = l_pair[1] };
+        } else
+            memcpy(&l_wm, l_ptr, sizeof(l_wm));
+        bool l_dup = false;
+        for (size_t k = 0; k < s_dag_watermarks_count && !l_dup; ++k)
+            l_dup = s_dag_watermarks[k].net_id == l_wm.net_id && s_dag_watermarks[k].chain_id == l_wm.chain_id;
+        if (!l_dup)
+            s_dag_watermarks[s_dag_watermarks_count++] = l_wm;
+    }
+    log_it(L_INFO, "DAG snapshot: %u index watermark(s) for net 0x%016" DAP_UINT64_FORMAT_x " loaded",
+           l_hdr.n, l_hdr.net_id);
+    return 0;
+}
+
+struct dap_chain_cs_dag_event_item {
+    dap_chain_hash_fast_t hash;
+    dap_chain_hash_fast_t datum_hash;
+    dap_nanotime_t ts_added;
+    dap_time_t ts_created;
+    dap_chain_cs_dag_event_t *event;
+    size_t event_size;
+    uint64_t event_number;
+    int ret_code;
+    char *mapped_region;
+    // File offset of the body when the event entered the cache from the cell
+    // file (load/scan). Zero for live events - those are not in the file yet,
+    // the promotion from the threshold writes and indexes them.
+    uint64_t file_offset;
+    UT_hash_handle hh, hh_select, hh_datums;
+};
+
+struct dap_chain_cs_dag_blocked {
+    dap_chain_hash_fast_t hash;
+    UT_hash_handle hh;
+};
+
+static void s_dag_index_records_store(dap_chain_t *a_chain, uint64_t a_count)
+{
+    dap_chain_cs_dag_t *l_dag = a_chain ? DAP_CHAIN_CS_DAG(a_chain) : NULL;
+    if (l_dag && l_dag->_pvt)
+        atomic_store(&PVT(l_dag)->index_records, a_count);
+}
+
+static uint64_t s_dag_index_records_get(dap_chain_t *a_chain)
+{
+    dap_chain_cs_dag_t *l_dag = a_chain ? DAP_CHAIN_CS_DAG(a_chain) : NULL;
+    return (l_dag && l_dag->_pvt) ? atomic_load(&PVT(l_dag)->index_records) : 0;
+}
 
 static int s_chain_cs_dag_new(dap_chain_t *a_chain, dap_config_t *a_chain_cfg);
 static void s_chain_cs_dag_start(dap_chain_t *a_chain);
 static void s_chain_cs_dag_delete(dap_chain_t *a_chain);
 static void s_dap_chain_cs_dag_purge(dap_chain_t *a_chain);
+static int64_t s_dag_restore_index(dap_chain_t *a_chain, uint64_t *a_resume_offset);
 static void s_threshold_free(dap_chain_cs_dag_t *a_dag);
 static dap_chain_cs_dag_event_item_t *s_dag_proc_treshold(dap_chain_cs_dag_t *a_dag);
 
@@ -143,6 +458,15 @@ static dap_list_t *s_callback_get_atoms(dap_chain_t *a_chain, size_t a_count, si
 
 static bool s_seed_mode = false, s_debug_more = false, s_threshold_enabled = false;
 
+// CLI dispatcher cost class: event/round list and find walk whole event tables.
+static bool s_cli_dag_is_heavy(int a_argc, char **a_argv)
+{
+    for (int i = 1; i < a_argc; i++)
+        if (a_argv[i] && (!strcmp(a_argv[i], "list") || !strcmp(a_argv[i], "find")))
+            return true;
+    return false;
+}
+
 /**
  * @brief dap_chain_cs_dag_init
  * @return always 0
@@ -176,6 +500,7 @@ int dap_chain_cs_dag_init()
         "dag event find -net <net_name> [-chain <chain_name>] -datum <datum_hash>\n"
             "\tSearches for events that contain the specified datum.\n\n"
                                         );
+    dap_cli_server_cmd_heavy_check_set("dag", s_cli_dag_is_heavy);
     log_it(L_NOTICE,"Initialized DAG chain items organization class");
     return 0;
 }
@@ -213,12 +538,14 @@ static int s_chain_cs_dag_new(dap_chain_t * a_chain, dap_config_t * a_chain_cfg)
     pthread_mutexattr_settype(&l_mutex_attr, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&PVT(l_dag)->events_mutex, &l_mutex_attr);
     pthread_mutexattr_destroy(&l_mutex_attr);
+    pthread_mutex_init(&PVT(l_dag)->index_mutex, NULL);
 
     a_chain->callback_delete = s_chain_cs_dag_delete;
     a_chain->callback_purge = s_dap_chain_cs_dag_purge;
 
     // Atom element callbacks
     a_chain->callback_atom_add = s_chain_callback_atom_add ;  // Accept new element in chain
+    a_chain->callback_restore_index = s_dag_restore_index;     // No-rescan startup
     a_chain->callback_atom_add_from_treshold = s_chain_callback_atom_add_from_treshold;  // Accept new elements in chain from treshold
     a_chain->callback_atom_verify = s_chain_callback_atom_verify ;  // Verify new element in chain
     a_chain->callback_atom_get_hdr_static_size = s_chain_callback_atom_get_static_hdr_size; // Get dag event hdr size
@@ -257,6 +584,11 @@ static int s_chain_cs_dag_new(dap_chain_t * a_chain, dap_config_t * a_chain_cfg)
 
     // Others
     a_chain->_inheritor = l_dag;
+    // The ledger snapshot carries this chain's applied-index position, applied
+    // EARLY (before the loader runs): the index replay below the watermark can
+    // then skip the ledger application, which the snapshot already reflects.
+    dap_ledger_add_snapshot_section("dag_state", DAP_LEDGER_SNAPSHOT_SECTION_FLAG_EARLY,
+                                    s_dag_snapshot_dump, s_dag_snapshot_load, NULL);
 
     const char * l_static_genesis_event_hash_str = dap_config_get_item_str_default(a_chain_cfg,"dag","static_genesis_event",NULL);
     if ( l_static_genesis_event_hash_str ){
@@ -354,6 +686,7 @@ static void s_threshold_free(dap_chain_cs_dag_t *a_dag)
 static void s_dap_chain_cs_dag_purge(dap_chain_t *a_chain)
 {
     dap_chain_cs_dag_pvt_t *l_dag_pvt = PVT(DAP_CHAIN_CS_DAG(a_chain));
+    s_dag_index_drop(a_chain);   // offsets are meaningless after a rewrite
     pthread_mutex_lock(&l_dag_pvt->events_mutex);
     HASH_CLEAR(hh_datums, l_dag_pvt->datums);
     dap_chain_cs_dag_event_item_t *l_event_current, *l_event_tmp;
@@ -364,6 +697,7 @@ static void s_dap_chain_cs_dag_purge(dap_chain_t *a_chain)
             DAP_DELETE(l_event_current->event);
         DAP_DELETE(l_event_current);
     }
+    l_dag_pvt->events_count = 0;    // the table is empty again
     HASH_ITER(hh, l_dag_pvt->events_lasts_unlinked, l_event_current, l_event_tmp) {
         HASH_DEL(l_dag_pvt->events_lasts_unlinked, l_event_current);
         //if (!a_chain->is_mapped && !l_event_current->mapped_region)
@@ -398,6 +732,11 @@ static void s_chain_cs_dag_delete(dap_chain_t * a_chain)
     dap_return_if_pass(!PVT(l_dag));
     dap_interval_timer_delete(PVT(l_dag)->treshold_free_timer);
     s_dap_chain_cs_dag_purge(a_chain);
+    if (PVT(l_dag)->index_file) {
+        fclose(PVT(l_dag)->index_file);
+        PVT(l_dag)->index_file = NULL;
+    }
+    pthread_mutex_destroy(& PVT(l_dag)->index_mutex);
     pthread_mutex_destroy(& PVT(l_dag)->events_mutex);
     if(l_dag->callback_delete )
         l_dag->callback_delete(l_dag);
@@ -410,13 +749,18 @@ static void s_chain_cs_dag_delete(dap_chain_t * a_chain)
 
 static int s_dap_chain_add_atom_to_events_table(dap_chain_cs_dag_t *a_dag, dap_chain_cs_dag_event_item_t *a_event_item)
 {
+    // Loader context: the datum below came out of an accepted DAG event. Trusted
+    // replay keys its check bypasses on this context (dap_chain_net_replay_in_loader).
+    dap_chain_net_replay_loader_push();
     dap_chain_datum_t *l_datum = (dap_chain_datum_t*) dap_chain_cs_dag_event_get_datum(a_event_item->event, a_event_item->event_size);
     if (!l_datum) {
         log_it(L_WARNING, "Corrupted event, failed to extract datum from event.");
+        dap_chain_net_replay_loader_pop();
         return -2;
     }
     if(a_event_item->event_size < sizeof(l_datum->header) ){
         log_it(L_WARNING, "Corrupted event, too small to fit datum in it");
+        dap_chain_net_replay_loader_pop();
         return -1;
     }
     size_t l_datum_size = dap_chain_datum_size(l_datum);
@@ -427,46 +771,80 @@ static int s_dap_chain_add_atom_to_events_table(dap_chain_cs_dag_t *a_dag, dap_c
     }
     dap_hash_fast_t l_datum_hash;
     dap_chain_datum_calc_hash(l_datum, &l_datum_hash);
-    int l_ret = dap_chain_datum_add(a_dag->chain, l_datum, l_datum_size, &l_datum_hash, NULL);
+    uint64_t l_t0 = s_dag_restore_mode ? dap_nanotime_now() : 0;
+    int l_ret;
+    dap_chain_net_t *l_net = dap_chain_net_by_id(a_dag->chain->net_id);
+    dap_ledger_t *l_ledger = l_net ? l_net->pub.ledger : NULL;
+    // Below the snapshot's watermark the effects are already in the restored
+    // ledger. A transaction is skipped only when the ledger really tracks it
+    // (the watermark is taken from the index, and an event applied between the
+    // ledger payload and the section dump would otherwise be lost); non-ledger
+    // datums (decrees/anchors/certificates) are persistent and idempotent.
+    bool l_skip_apply = s_dag_restore_skip_apply && l_ledger
+            && (l_datum->header.type_id != DAP_CHAIN_DATUM_TX
+                || dap_ledger_tx_is_known(l_ledger, &l_datum_hash));
+    if (l_skip_apply) {
+        l_ret = DAP_LEDGER_CHECK_ALREADY_CACHED;
+        if (l_datum->header.type_id == DAP_CHAIN_DATUM_TX && a_dag->chain->callback_count_tx_increase)
+            a_dag->chain->callback_count_tx_increase(a_dag->chain);
+    } else if (l_datum->header.type_id == DAP_CHAIN_DATUM_TOKEN && l_datum_size >= sizeof(dap_chain_datum_token_t)
+            && (((dap_chain_datum_token_t *)l_datum->data)->type == DAP_CHAIN_DATUM_TOKEN_TYPE_UPDATE
+                || ((dap_chain_datum_token_t *)l_datum->data)->type == DAP_CHAIN_DATUM_TOKEN_TYPE_OLD_PRIVATE_UPDATE
+                || ((dap_chain_datum_token_t *)l_datum->data)->type == DAP_CHAIN_DATUM_TOKEN_TYPE_OLD_NATIVE_UPDATE)) {
+        // Replay order merge: a token PERMISSION update is released at main's block
+        // time instead of before the whole main chain, so historical main datums see
+        // the token permissions of their own era (live nodes interleave the chains).
+        // Only updates are deferred. Declarations carry the initial state and must be
+        // in place for the emissions that follow them; emissions carry value, not
+        // permissions, and a live node applies them as soon as the zerochain delivers
+        // them. Deferring emissions made their DAG event time (which may be later than
+        // the block of the transaction that spends them) the availability time, and
+        // every such gap seeded a PREV_TX_NOT_FOUND cascade (measured: first missing
+        // emissions at blocks 4-6, the first cascade root at block 335).
+        // The threshold path records the body offset in event_item->file_offset; a
+        // straight accept during a cell scan does not, so derive it from the current
+        // mapping window with the same arithmetic the threshold path uses.
+        uint64_t l_defer_off = a_event_item->file_offset;
+        if (!l_defer_off && a_dag->chain->is_mapped) {
+            dap_chain_cell_t *l_defer_cell = dap_chain_cell_find_by_id(a_dag->chain, a_dag->chain->active_cell_id);
+            const char *l_defer_ev = (const char *)a_event_item->event;
+            if (l_defer_cell && l_defer_ev >= l_defer_cell->map && l_defer_ev < l_defer_cell->map_end)
+                l_defer_off = (uint64_t)l_defer_cell->cur_vol_start
+                        + (uint64_t)(l_defer_ev - l_defer_cell->map);
+        }
+        if (l_defer_off
+                && dap_chain_net_replay_defer_try(a_dag->chain, a_event_item->ts_created, l_defer_off,
+                                                  (uint32_t)a_event_item->event_size, &l_datum_hash))
+            l_ret = 0;
+        else
+            l_ret = dap_chain_datum_add(a_dag->chain, l_datum, l_datum_size, &l_datum_hash, NULL);
+    } else {
+        l_ret = dap_chain_datum_add(a_dag->chain, l_datum, l_datum_size, &l_datum_hash, NULL);
+    }
+    if (l_t0) {
+        s_restore_t_datum += (uint64_t)(dap_nanotime_now() - l_t0);
+        if (l_skip_apply)
+            s_restore_n_skipped++;
+    }
     // Note: tx_count increment moved to dap_ledger_tx_add() to ensure it only increments for successfully verified transactions
     a_event_item->datum_hash = l_datum_hash;
     a_event_item->ret_code = l_ret;
-    a_event_item->event_number = HASH_COUNT(PVT(a_dag)->events) + 1;
+    // O(1) instead of HASH_COUNT(PVT(a_dag)->events): the full-table walk per
+    // event made a 106k-event index replay quadratic (150+ s of pure counting
+    // on 0-rpc). The table is only cleared wholesale (purge), never decremented
+    // one by one, so a counter that grows with every add stays accurate.
+    a_event_item->event_number = ++PVT(a_dag)->events_count;
     unsigned l_hash_item_hashv;
     HASH_VALUE(&l_datum_hash, sizeof(l_datum_hash), l_hash_item_hashv);
     pthread_mutex_lock(&PVT(a_dag)->events_mutex);
-    // Count datums manually using hh_datums field (HASH_COUNT uses hardcoded 'hh' field)
-    size_t l_datums_count_before = 0;
-    for (dap_chain_cs_dag_event_item_t *ptr = PVT(a_dag)->datums; ptr != NULL; ptr = ptr->hh_datums.next)
-        l_datums_count_before++;
     dap_chain_cs_dag_event_item_t *l_datum_present = NULL;
     HASH_FIND_BYHASHVALUE(hh_datums, PVT(a_dag)->datums, &l_datum_hash, sizeof(l_datum_hash),
                           l_hash_item_hashv, l_datum_present);
-    debug_if(s_debug_more, L_DEBUG, "[DATUMS] Checking datum hash %s in datums table (count before: %zu, found: %s, datums head: %p)",
-             dap_chain_hash_fast_to_str_static(&l_datum_hash), l_datums_count_before,
-             l_datum_present ? "YES" : "NO", (void*)PVT(a_dag)->datums);
-    if (!l_datum_present) {
+    // No full-list walks here: counting the datums table per event made every add
+    // O(n) and a 52k-event index replay quadratic (150+ s of pure list walking).
+    if (!l_datum_present)
         HASH_ADD_BYHASHVALUE(hh_datums, PVT(a_dag)->datums, datum_hash, sizeof(l_datum_hash),
                              l_hash_item_hashv, a_event_item);
-        // Count datums manually using hh_datums field after add
-        size_t l_datums_count_after = 0;
-        for (dap_chain_cs_dag_event_item_t *ptr = PVT(a_dag)->datums; ptr != NULL; ptr = ptr->hh_datums.next)
-            l_datums_count_after++;
-        debug_if(s_debug_more, L_DEBUG, "[DATUMS] Added datum hash %s to datums table (count after: %zu, event_item: %p, hh_datums.tbl: %p, hh.tbl: %p)",
-                 dap_chain_hash_fast_to_str_static(&l_datum_hash), l_datums_count_after,
-                 (void*)a_event_item,
-                 (void*)(a_event_item ? a_event_item->hh_datums.tbl : NULL),
-                 (void*)(a_event_item ? a_event_item->hh.tbl : NULL));
-        if (l_datums_count_after == l_datums_count_before) {
-            log_it(L_WARNING, "[DATUMS] CRITICAL: Datum hash %s was NOT added to datums table! Count unchanged: %zu -> %zu (hh_datums.tbl: %p, hh.tbl: %p)",
-                   dap_chain_hash_fast_to_str_static(&l_datum_hash), l_datums_count_before, l_datums_count_after,
-                   (void*)(a_event_item ? a_event_item->hh_datums.tbl : NULL),
-                   (void*)(a_event_item ? a_event_item->hh.tbl : NULL));
-        }
-    } else {
-        debug_if(s_debug_more, L_DEBUG, "[DATUMS] Datum hash %s already present in datums table, skipping add",
-                 dap_chain_hash_fast_to_str_static(&l_datum_hash));
-    }
     pthread_mutex_unlock(&PVT(a_dag)->events_mutex);
     if (s_debug_more) {
         char l_buf_hash[DAP_CHAIN_HASH_FAST_STR_SIZE] = {'\0'};
@@ -474,6 +852,7 @@ static int s_dap_chain_add_atom_to_events_table(dap_chain_cs_dag_t *a_dag, dap_c
         log_it(L_INFO, "Dag event %s checked, ret code %d : %s", l_buf_hash, l_ret,
                l_ret ? dap_chain_net_verify_datum_err_code_to_str(l_datum, l_ret) : "Ok");
     }
+    dap_chain_net_replay_loader_pop();
     return l_ret;
 }
 
@@ -512,7 +891,8 @@ static dap_chain_atom_verify_res_t s_chain_callback_atom_add(dap_chain_t * a_cha
     // verify hashes and consensus
     switch (ret) {
     case ATOM_ACCEPT:
-        ret = s_chain_callback_atom_verify(a_chain, a_atom, a_atom_size, &l_event_hash);
+        if (!s_dag_restore_mode)
+            ret = s_chain_callback_atom_verify(a_chain, a_atom, a_atom_size, &l_event_hash);
         if (ret == ATOM_MOVE_TO_THRESHOLD) {
             if (!s_threshold_enabled /*&& !dap_chain_net_get_load_mode(dap_chain_net_by_id(a_chain->net_id))*/)
                 ret = ATOM_REJECT;
@@ -545,8 +925,26 @@ static dap_chain_atom_verify_res_t s_chain_callback_atom_add(dap_chain_t * a_cha
         dap_chain_cs_dag_blocked_t *el = NULL;
         HASH_FIND(hh, PVT(l_dag)->removed_events_from_treshold, &l_event_hash, sizeof(dap_chain_hash_fast_t), el);
         if (!el) {
-            if ( a_chain->is_mapped && dap_chain_net_get_load_mode(dap_chain_net_by_id(a_chain->net_id)) )
-                l_event_item->mapped_region = (char*)l_event;
+            bool l_load_mode = dap_chain_net_get_load_mode(dap_chain_net_by_id(a_chain->net_id));
+            if (l_load_mode) {
+                // The body already sits in the cell file: remember where, so the
+                // promotion can index that position instead of appending a
+                // duplicate body (which would also grow the file on every start).
+                // The replay knows the exact record offset; the loaders their
+                // position. A live event (load_mode off) has no file body yet -
+                // the promotion appends it and yields its own offset.
+                dap_chain_cell_t *l_cell_th = dap_chain_cell_find_by_id(a_chain, a_chain->active_cell_id);
+                uint64_t l_body_off = s_dag_current_file_offset;
+                if (!l_body_off && a_chain->is_mapped && l_cell_th
+                        && (const char *)l_event >= l_cell_th->map && (const char *)l_event < l_cell_th->map_end)
+                    l_body_off = (uint64_t)l_cell_th->cur_vol_start
+                            + (uint64_t)((const char *)l_event - l_cell_th->map);
+                if (!l_body_off)
+                    l_body_off = dap_chain_cell_load_offset();
+                l_event_item->file_offset = l_body_off;
+                if (a_chain->is_mapped && l_body_off)
+                    l_event_item->mapped_region = (char*)l_event;
+            }
             HASH_ADD(hh, PVT(l_dag)->events_treshold, hash, sizeof(l_event_hash), l_event_item);
             debug_if(s_debug_more, L_DEBUG, "... added to threshold");
         } else {
@@ -590,6 +988,13 @@ static dap_chain_atom_verify_res_t s_chain_callback_atom_add(dap_chain_t * a_cha
         
         dap_chain_cs_dag_event_item_t *l_tail = HASH_LAST(PVT(l_dag)->events);
         if (l_tail && l_tail->ts_created > l_event->header.ts_created) {
+            // The live accept path only APPENDS the event: the offsets of the
+            // already-indexed events do not move, so the index stays valid and
+            // must be kept. Dropping it here (as an earlier build did) left a
+            // tail-only index - every start then "restored" a handful of events
+            // and the net re-downloaded the whole chain into the same file
+            // (live on 0-rpc). The actual rewrite paths (net load reorder, DAG
+            // purge, CLI round complete) drop the index themselves.
             DAP_CHAIN_PVT(a_chain)->need_reorder = true;
         
             HASH_ADD_INORDER(hh, PVT(l_dag)->events, hash, sizeof(l_event_item->hash), l_event_item, s_sort_event_item);
@@ -598,8 +1003,17 @@ static dap_chain_atom_verify_res_t s_chain_callback_atom_add(dap_chain_t * a_cha
                 it->event_number = ++i;
         } else
             HASH_ADD(hh, PVT(l_dag)->events, hash, sizeof(l_event_item->hash), l_event_item);
+        uint64_t l_tf = s_dag_restore_mode ? dap_nanotime_now() : 0;
         s_dag_events_lasts_process_new_last_event(l_dag, l_event_item);
-        dap_chain_atom_notify(l_cell, &l_event_item->hash, (const byte_t *)l_event_item->event, l_event_item->event_size, l_event->header.ts_created);
+        if (l_tf)
+            s_restore_t_frontier += (uint64_t)(dap_nanotime_now() - l_tf);
+        // Index for the next start (skipped while restoring the index itself).
+        s_dag_index_append(a_chain, &l_event_hash, l_event_item->event, l_event_item->event_size);
+        // Index replay: the wallet cache and the services are already restored by
+        // the ledger snapshot, so per-event notifications would only rebuild the
+        // pending queue (they cost ~1 ms per event on a 52k-event zerochain).
+        if (!s_dag_restore_mode)
+            dap_chain_atom_notify(l_cell, &l_event_item->hash, (const byte_t *)l_event_item->event, l_event_item->event_size, l_event->header.ts_created);
         dap_chain_atom_add_from_threshold(a_chain);
     } break;
     default:
@@ -620,6 +1034,237 @@ static dap_chain_atom_verify_res_t s_chain_callback_atom_add(dap_chain_t * a_cha
  * @param a_chain DAG object
  * @return true if added one item, otherwise false
  */
+static int64_t s_dag_restore_index(dap_chain_t *a_chain, uint64_t *a_resume_offset)
+{
+    if (!a_chain || !a_resume_offset)
+        return -1;
+    char *l_path = s_dag_index_path(a_chain);
+    FILE *l_f = l_path ? fopen(l_path, "rb") : NULL;
+    DAP_DELETE(l_path);
+    if (!l_f)
+        return -2;
+    s_dag_idx_hdr_t l_hdr = {};
+    if (fread(&l_hdr, sizeof(l_hdr), 1, l_f) != 1 || memcmp(l_hdr.magic, DAG_INDEX_MAGIC, sizeof(l_hdr.magic))
+            || l_hdr.version != DAG_INDEX_VERSION || l_hdr.net_id != a_chain->net_id.uint64
+            || l_hdr.cell_id != a_chain->active_cell_id.uint64) {
+        fclose(l_f);
+        return -3;
+    }
+    if (fseeko(l_f, 0, SEEK_END)) {
+        fclose(l_f);
+        return -3;
+    }
+    off_t l_size = ftello(l_f);
+    uint64_t l_file_recs = l_size > (off_t)sizeof(l_hdr) ? (uint64_t)(l_size - sizeof(l_hdr)) / sizeof(s_dag_idx_rec_t) : 0;
+    // The header count is authoritative: a record appended after the last header
+    // flush (crash window) is not validated and stays part of the tail.
+    uint64_t l_count = (l_hdr.count && l_hdr.count <= l_file_recs) ? l_hdr.count : l_file_recs;
+    dap_chain_cell_t *l_cell = dap_chain_cell_find_by_id(a_chain, a_chain->active_cell_id);
+    if (!l_count || !l_cell || !l_cell->file_storage || fseeko(l_f, sizeof(l_hdr), SEEK_SET)) {
+        fclose(l_f);
+        return -4;
+    }
+    // Same rule as the blocks index: replaying the events without a COMPLETE
+    // ledger snapshot would skip their ledger/service application (the replay
+    // feeds only the event cache, the loader resumes past them).
+    {
+        dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
+        dap_ledger_t *l_ledger = l_net ? l_net->pub.ledger : NULL;
+        if (!l_ledger || !dap_ledger_snapshot_full_apply_enabled(l_ledger)) {
+            fclose(l_f);
+            return -9;
+        }
+    }
+    uint64_t l_restored = 0, l_resume = 0;
+    // Coverage: the index must describe the cell file from its FIRST atom. An
+    // index whose first record sits deeper in the file covers only a tail - the
+    // events before it would silently disappear from the cache while the loader
+    // resumes past them (live on 0-rpc: `need_reorder` dropped the index, the
+    // next appends recreated it as a tail, every start then restored a handful
+    // of events, the net saw an empty chain and re-downloaded the whole
+    // zerochain INTO THE SAME FILE, 3.3 GB per cycle until OOM).
+    {
+        s_dag_idx_rec_t l_first = {};
+        if (fseeko(l_f, sizeof(l_hdr), SEEK_SET) || fread(&l_first, sizeof(l_first), 1, l_f) != 1
+                || !l_first.size || l_first.offset != dap_chain_cell_first_atom_offset()) {
+            log_it(L_WARNING, "DAG index: the first record (offset %" DAP_UINT64_FORMAT_U
+                   ") does not start at the beginning of the cell file (%zu) - the index covers a tail only, rescanning",
+                   l_first.offset, dap_chain_cell_first_atom_offset());
+            fclose(l_f);
+            return -15;
+        }
+    }
+    // Continuity: the cell file must still be the one the index was built on.
+    // A purge/reorder rewrites it with different offsets, and a stale index would
+    // otherwise feed wrong bodies (the add path trusts the indexed hash).
+    if (l_cell->file_storage && !fseeko(l_cell->file_storage, 0, SEEK_END)) {
+        off_t l_cell_size = ftello(l_cell->file_storage);
+        s_dag_idx_rec_t l_last = {};
+        if (l_hdr.file_size && (off_t)l_hdr.file_size > l_cell_size)
+            { fclose(l_f); return -6; }
+        if (fseeko(l_f, sizeof(l_hdr) + (off_t)((l_count - 1) * sizeof(l_last)), SEEK_SET)
+                || fread(&l_last, sizeof(l_last), 1, l_f) != 1 || !l_last.size
+                || l_last.offset + l_last.size > (uint64_t)l_cell_size)
+            { fclose(l_f); return -6; }
+        dap_chain_hash_fast_t l_last_hash = {};
+        bool l_have_body = false;
+        if (a_chain->is_mapped) {
+            if (!dap_chain_cell_map_window_force(l_cell, (size_t)l_last.offset)
+                    && l_last.offset >= l_cell->cur_vol_start) {
+                size_t l_off = (size_t)(l_last.offset - l_cell->cur_vol_start);
+                if (l_cell->map + l_off + l_last.size <= l_cell->map_end) {
+                    dap_hash_fast(l_cell->map + l_off, l_last.size, &l_last_hash);
+                    l_have_body = true;
+                }
+            }
+        } else {
+            uint8_t *l_buf = DAP_NEW_SIZE(uint8_t, l_last.size);
+            if (l_buf && !fseeko(l_cell->file_storage, (off_t)l_last.offset, SEEK_SET)
+                    && fread(l_buf, 1, l_last.size, l_cell->file_storage) == l_last.size) {
+                dap_hash_fast(l_buf, l_last.size, &l_last_hash);
+                l_have_body = true;
+            }
+            DAP_DEL_Z(l_buf);
+        }
+        if (!l_have_body || !dap_hash_fast_compare(&l_last_hash, (dap_chain_hash_fast_t *)l_hdr.last_hash)) {
+            log_it(L_WARNING, "DAG index: the cell file does not match the index (rewritten?), rescanning");
+            fclose(l_f);
+            return -6;
+        }
+    }
+    // The continuity check above moved the stream to the last record; the replay
+    // below starts from the first one.
+    if (fseeko(l_f, sizeof(l_hdr), SEEK_SET)) {
+        fclose(l_f);
+        return -4;
+    }
+    s_dag_restore_mode = true;
+    // Records the ledger snapshot already covers: their ledger application is
+    // skipped, the event/datum tables are still rebuilt.
+    uint64_t l_watermark = s_dag_watermark_get(a_chain->net_id.uint64, a_chain->id.uint64);
+    if (l_watermark > l_count)
+        l_watermark = l_count;
+    log_it(L_INFO, "DAG index: replaying %" DAP_UINT64_FORMAT_U " record(s), %" DAP_UINT64_FORMAT_U
+           " of them already covered by the ledger snapshot", l_count, l_watermark);
+    const char *l_why = "done";
+    uint64_t l_read = 0, l_stop_at = 0;
+    for (uint64_t i = 0; i < l_count; ++i) {
+        s_dag_idx_rec_t l_rec = {};
+        if (fread(&l_rec, sizeof(l_rec), 1, l_f) != 1 || !l_rec.size) {
+            l_why = "record read";
+            l_stop_at = i;
+            break;
+        }
+        ++l_read;
+        dap_chain_hash_fast_t l_hash = {};
+        memcpy(&l_hash, l_rec.hash, sizeof(l_hash));
+        dap_chain_cs_dag_event_t *l_event = NULL;
+        uint8_t *l_heap = NULL;
+        if (a_chain->is_mapped) {
+            if (l_cell->map && l_rec.offset >= l_cell->cur_vol_start
+                    && l_cell->map + (size_t)(l_rec.offset - l_cell->cur_vol_start) + l_rec.size <= l_cell->map_end) {
+                l_event = (dap_chain_cs_dag_event_t *)(l_cell->map + (size_t)(l_rec.offset - l_cell->cur_vol_start));
+            } else {
+                // The event crosses the current window end: remap so it starts
+                // inside the new window (the in-place check above cannot cover it).
+                if (dap_chain_cell_map_window_force(l_cell, (size_t)l_rec.offset)
+                        || l_rec.offset < l_cell->cur_vol_start) {
+                    l_why = "window remap";
+                    l_stop_at = i;
+                    break;
+                }
+                size_t l_off = (size_t)(l_rec.offset - l_cell->cur_vol_start);
+                if (l_cell->map + l_off + l_rec.size > l_cell->map_end) {
+                    l_why = "window bounds";
+                    l_stop_at = i;
+                    break;
+                }
+                l_event = (dap_chain_cs_dag_event_t *)(l_cell->map + l_off);
+            }
+        } else {
+            l_heap = DAP_NEW_SIZE(uint8_t, l_rec.size);
+            if (!l_heap || fseeko(l_cell->file_storage, (off_t)l_rec.offset, SEEK_SET)
+                    || fread(l_heap, 1, l_rec.size, l_cell->file_storage) != l_rec.size) {
+                DAP_DEL_Z(l_heap);
+                l_why = "heap read";
+                l_stop_at = i;
+                break;
+            }
+            l_event = (dap_chain_cs_dag_event_t *)l_heap;
+        }
+        uint64_t l_tb0 = dap_nanotime_now();
+        s_dag_restore_skip_apply = (i < l_watermark);
+        s_dag_current_file_offset = l_rec.offset;
+        dap_chain_atom_verify_res_t l_res = s_chain_callback_atom_add(a_chain,
+                (dap_chain_atom_ptr_t)l_event, l_rec.size, &l_hash, false);
+        s_dag_current_file_offset = 0;
+        s_dag_restore_skip_apply = false;
+        s_restore_t_body += (uint64_t)(dap_nanotime_now() - l_tb0);
+        if (l_res == ATOM_ACCEPT || l_res == ATOM_PASS)
+            ++l_restored;
+        DAP_DEL_Z(l_heap);   // the add path duplicates the body for non-mapped chains
+        // Max, not last: a promotion from the threshold indexes a body that was
+        // written earlier in the file, so record order need not follow offsets.
+        // Resuming at the highest covered end keeps every un-indexed body in the
+        // tail for the loader to pick up.
+        if (l_rec.offset + l_rec.size > l_resume)
+            l_resume = l_rec.offset + l_rec.size;
+    }
+    s_dag_restore_mode = false;
+    fclose(l_f);
+    if (!l_restored) {
+        log_it(L_WARNING, "DAG index: replay restored nothing (of %" DAP_UINT64_FORMAT_U
+               ", read %" DAP_UINT64_FORMAT_U ", stopped at %" DAP_UINT64_FORMAT_U " by '%s', mapped %d, "
+               "map %p..%p, volume start %" DAP_UINT64_FORMAT_U ")",
+               l_count, l_read, l_stop_at, l_why, (int)a_chain->is_mapped,
+               (void *)l_cell->map, (void *)l_cell->map_end, (uint64_t)l_cell->cur_vol_start);
+        return -5;
+    }
+    // Only the header-count records were validated; anything appended after the
+    // last header flush (a crash window) is not covered by the replay. Trim it so
+    // the loader's tail does not append duplicate records for the same events.
+    char *l_idx_path = s_dag_index_path(a_chain);
+    FILE *l_idx = l_idx_path ? fopen(l_idx_path, "r+b") : NULL;
+    if (l_idx) {
+        uint64_t l_keep = sizeof(s_dag_idx_hdr_t) + l_count * sizeof(s_dag_idx_rec_t);
+        if (!fseeko(l_idx, 0, SEEK_END) && (uint64_t)ftello(l_idx) > l_keep)
+            if (ftruncate(fileno(l_idx), (off_t)l_keep))
+                log_it(L_WARNING, "DAG index: can't trim the unvalidated tail: %s", dap_strerror(errno));
+        fclose(l_idx);
+    }
+    DAP_DELETE(l_idx_path);
+    dap_chain_cs_dag_pvt_t *l_pvt = s_dag_index_pvt(a_chain);
+    if (l_pvt) {
+        pthread_mutex_lock(&l_pvt->index_mutex);
+        if (l_pvt->index_file) {
+            // The next append reopens the adopted file at EOF and recomputes the
+            // record count; a stream left open by an earlier append must not be reused.
+            fclose(l_pvt->index_file);
+            l_pvt->index_file = NULL;
+        }
+        l_pvt->index_adopted = true;
+        pthread_mutex_unlock(&l_pvt->index_mutex);
+    }
+    *a_resume_offset = l_resume;
+    s_dag_index_records_store(a_chain, l_count);
+    // The chain's atom position must reflect the restored content: without it the
+    // net sync FSM sees "0 known atoms", requests the chain from scratch and the
+    // peer answers MISS for every atom the index already covers - the node then
+    // spins on "reached MISS count limit, will sync from zero" forever (live on
+    // 0-rpc: 2026-10-22). The blocks layer does the same in its own restore.
+    if (a_chain->atom_num_last < l_restored)
+        a_chain->atom_num_last = l_restored;
+    log_it(L_NOTICE, "DAG index: restored %" DAP_UINT64_FORMAT_U " of %" DAP_UINT64_FORMAT_U
+           " events, resuming the cell at %" DAP_UINT64_FORMAT_U " (add %" DAP_UINT64_FORMAT_U
+           " ms, of it datum %" DAP_UINT64_FORMAT_U " ms for %" DAP_UINT64_FORMAT_U " snapshot-covered,"
+           " frontier %" DAP_UINT64_FORMAT_U " ms)",
+           l_restored, l_count, l_resume,
+           s_restore_t_body / 1000000, s_restore_t_datum / 1000000, s_restore_n_skipped,
+           s_restore_t_frontier / 1000000);
+    s_restore_t_body = s_restore_t_datum = s_restore_t_frontier = s_restore_n_skipped = 0;
+    return (int64_t)l_restored;
+}
+
 static dap_chain_atom_ptr_t s_chain_callback_atom_add_from_treshold(dap_chain_t * a_chain, size_t *a_event_size_out)
 {
     dap_chain_cs_dag_t *l_dag = DAP_CHAIN_CS_DAG(a_chain);
@@ -972,7 +1617,12 @@ dap_chain_cs_dag_event_item_t* s_dag_proc_treshold(dap_chain_cs_dag_t * a_dag)
             debug_if(s_debug_more, L_DEBUG, "Processing event (threshold): %s...",
                     dap_chain_hash_fast_to_str_static(&l_event_item->hash));
             dap_chain_cell_t *l_cell = dap_chain_cell_find_by_id(a_dag->chain, l_event_item->event->header.cell_id);
-            if ( !l_event_item->mapped_region ) {
+            // The body may already be in the cell file: the mapped loader and the
+            // index replay know its offset, the non-mapped loader read it from
+            // there. Saving again would append a duplicate body (and, during the
+            // replay, grow the file on every start). Only a live event - whose
+            // body exists nowhere but in memory - is appended here.
+            if ( !l_event_item->mapped_region && !l_event_item->file_offset ) {
                 if ( dap_chain_atom_save(l_cell, (const byte_t*)l_event_item->event, l_event_item->event_size, NULL) < 0 ) {
                     log_it(L_CRITICAL, "Can't move atom from threshold to file");
                     res = false;
@@ -987,8 +1637,21 @@ dap_chain_cs_dag_event_item_t* s_dag_proc_treshold(dap_chain_cs_dag_t * a_dag)
             if (!l_add_res) {
                 HASH_ADD(hh, PVT(a_dag)->events, hash, sizeof(l_event_item->hash), l_event_item);
                 s_dag_events_lasts_process_new_last_event(a_dag, l_event_item);
+                // The promotion writes a body into the cell file just like a direct
+                // accept, so it must be indexed the same way: a file body without
+                // an index record falls out of the cache on the next start (the
+                // loader resumes past it). A live non-mapped event is the one
+                // exception - it is appended at the file end and stays the tail
+                // for the next start, exactly as on the direct-accept path.
+                if (l_event_item->file_offset)
+                    s_dag_index_append_at(a_dag->chain, &l_event_item->hash, l_event_item->file_offset,
+                            l_event_item->event_size);
+                else if (a_dag->chain->is_mapped)
+                    s_dag_index_append(a_dag->chain, &l_event_item->hash, l_event_item->event,
+                            l_event_item->event_size);
                 debug_if(s_debug_more, L_INFO, "... moved from threshold to chain");
-                dap_chain_atom_notify(l_cell, &l_event_item->hash, (byte_t *)l_event_item->event, l_event_item->event_size, l_event_item->event->header.ts_created);
+                if (!s_dag_restore_mode)
+                    dap_chain_atom_notify(l_cell, &l_event_item->hash, (byte_t *)l_event_item->event, l_event_item->event_size, l_event_item->event->header.ts_created);
                 res = true;
             } else {
                 // TODO clear other threshold items linked with this one
@@ -1464,6 +2127,9 @@ static int s_cli_dag(int argc, char ** argv, void **a_str_reply, int a_version)
                 }
             }
             if(l_list_to_del) {
+                // The file_update below rewrites the cell from the event table,
+                // so the stored offsets may change: the index must not survive it.
+                s_dag_index_drop(l_chain);
                 dap_chain_cell_file_update(l_chain->cells);
                 dap_list_t *l_el;
                 DL_FOREACH(l_list_to_del, l_el) {

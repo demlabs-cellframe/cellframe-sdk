@@ -31,9 +31,12 @@
 #include <pthread.h>
 
 #include "dap_chain_net_srv_voting.h"
+#include "dap_chain_net.h"     // dap_chain_net_new_rules_in_force, replay block number
 #include "dap_chain_net_srv_stake_pos_delegate.h"
 #include "dap_chain_net_tx.h"
 #include "dap_chain_mempool.h"
+#include "dap_chain_ledger_snapshot.h"
+#include "dap_string.h"
 #include "dap_chain_policy.h"
 #include "dap_common.h"
 #include "dap_strfuncs.h"
@@ -54,6 +57,10 @@ typedef enum {
 
 typedef struct dap_chain_net_voting_params_offsets{
     dap_chain_datum_tx_t* voting_tx;
+    // true when voting_tx is a private copy (a poll rebuilt from a snapshot
+    // section whose block is not in the local cell files); the ledger owns
+    // every other datum and frees it itself.
+    bool voting_tx_owned;
     size_t voting_question_offset;
     size_t voting_question_length;
     dap_list_t *option_offsets_list;
@@ -241,10 +248,430 @@ static bool s_tag_check_voting(dap_ledger_t *a_ledger, dap_chain_datum_tx_t *a_t
     return false;
 }
 
+static int s_voting_verificator(dap_ledger_t *a_ledger, dap_chain_tx_item_type_t a_type, dap_chain_datum_tx_t *a_tx_in, dap_hash_fast_t *a_tx_hash, bool a_apply);
+
+// Snapshot section "polls": the list of polls per net plus their final vote
+// state (votes, tally, spent conditional outs) in a trailer. A vote replay is
+// not idempotent by itself, so votes are restored only for polls that the
+// section had to CREATE (the replay did not produce them): in that case no vote
+// transaction of the covered range ran, and the trailer is the only source.
+// For polls the datum replay already created, restoring the trailer would have
+// to guess whether a covered vote is still current (vote changing, cancels), so
+// it is skipped - the replay is authoritative there.
+typedef struct DAP_PACKED s_snapshot_poll_rec {
+    dap_chain_hash_fast_t voting_hash;
+    uint64_t net_id;
+    uint64_t votes_count;
+    uint32_t status;
+    uint32_t options_count;
+} s_snapshot_poll_rec_t;
+
+// Trailer after the fixed records. An older snapshot has no trailer at all;
+// the loader then stops after the poll records (remainder < trailer size).
+// VOT2 carried states/votes/cond-outs; VOT3 adds the voting transaction datums,
+// so a poll can be rebuilt from the section alone - without them a poll whose
+// block is not yet in the local cell files (the scan ended below the snapshot
+// anchor) could not be created when the full-apply mode suppresses the replay.
+#define S_SNAPSHOT_POLLS_TRAILER_MAGIC_V2 0x32544f56u   // "VOT2"
+#define S_SNAPSHOT_POLLS_TRAILER_MAGIC    0x33544f56u   // "VOT3"
+typedef struct DAP_PACKED s_snapshot_polls_trailer_base {
+    uint32_t magic;
+    uint32_t n_states;
+    uint32_t n_votes;
+    uint32_t n_cond_outs;
+} s_snapshot_polls_trailer_base_t;
+
+typedef struct DAP_PACKED s_snapshot_polls_trailer {
+    s_snapshot_polls_trailer_base_t base;
+    uint32_t n_poll_txs;
+    uint32_t reserved;
+} s_snapshot_polls_trailer_t;
+
+typedef struct DAP_PACKED s_snapshot_poll_tx_rec {
+    dap_chain_hash_fast_t voting_hash;
+    uint64_t tx_size;       // followed by tx_size bytes of dap_chain_datum_tx_t
+} s_snapshot_poll_tx_rec_t;
+
+typedef struct DAP_PACKED s_snapshot_poll_state_rec {
+    dap_chain_hash_fast_t voting_hash;
+    uint32_t status;
+    uint32_t reserved;
+    dap_chain_hash_fast_t cancelled_by_tx;
+} s_snapshot_poll_state_rec_t;
+
+typedef struct DAP_PACKED s_snapshot_poll_vote_rec {
+    dap_chain_hash_fast_t voting_hash;
+    dap_chain_hash_fast_t vote_hash;
+    dap_chain_hash_fast_t pkey_hash;
+    uint64_t answer_idx;
+    uint256_t weight;
+} s_snapshot_poll_vote_rec_t;
+
+typedef struct DAP_PACKED s_snapshot_poll_cond_rec {
+    dap_chain_hash_fast_t voting_hash;
+    dap_chain_hash_fast_t tx_hash;
+    dap_chain_hash_fast_t pkey_hash;
+    int32_t out_idx;
+    uint32_t reserved;
+} s_snapshot_poll_cond_rec_t;
+
+static void s_voting_tally_apply(dap_chain_net_votings_t *a_voting, uint64_t a_answer_idx,
+                                 const uint256_t *a_weight, int a_sign);
+
+static int s_snapshot_polls_dump(void *a_ctx, uint64_t a_net_id, dap_string_t *a_out)
+{
+    (void)a_ctx;
+    uint64_t l_count = 0;
+    uint32_t l_n_states = 0, l_n_votes = 0, l_n_cond = 0, l_n_txs = 0;
+    pthread_rwlock_rdlock(&s_votings_rwlock);
+    for (dap_chain_net_votings_t *l_v = s_votings; l_v; l_v = l_v->hh.next) {
+        if (l_v->net_id.uint64 != a_net_id)
+            continue;
+        ++l_count;
+        ++l_n_states;
+        if (l_v->voting_params.voting_tx)
+            ++l_n_txs;
+        pthread_rwlock_rdlock(&l_v->votes_rwlock);
+        l_n_votes += (uint32_t)dap_list_length(l_v->votes);
+        pthread_rwlock_unlock(&l_v->votes_rwlock);
+        pthread_rwlock_rdlock(&l_v->s_tx_outs_rwlock);
+        l_n_cond += (uint32_t)HASH_COUNT(l_v->voting_spent_cond_outs);
+        pthread_rwlock_unlock(&l_v->s_tx_outs_rwlock);
+    }
+    bool l_ok = dap_string_append_len(a_out, (const char *)&l_count, sizeof(l_count)) != NULL;
+    for (dap_chain_net_votings_t *l_v = s_votings; l_ok && l_v; l_v = l_v->hh.next) {
+        if (l_v->net_id.uint64 != a_net_id)
+            continue;
+        s_snapshot_poll_rec_t l_rec = {
+            .voting_hash = l_v->voting_hash,
+            .net_id = l_v->net_id.uint64,
+            .votes_count = l_v->votes_count,
+            .status = (uint32_t)l_v->voting_params.status,
+            .options_count = (uint32_t)dap_list_length(l_v->voting_params.option_offsets_list)
+        };
+        l_ok = dap_string_append_len(a_out, (const char *)&l_rec, sizeof(l_rec)) != NULL;
+    }
+    s_snapshot_polls_trailer_t l_tr = { .base = {
+            .magic = S_SNAPSHOT_POLLS_TRAILER_MAGIC,
+            .n_states = l_n_states, .n_votes = l_n_votes, .n_cond_outs = l_n_cond },
+            .n_poll_txs = l_n_txs };
+    if (l_ok)
+        l_ok = dap_string_append_len(a_out, (const char *)&l_tr, sizeof(l_tr)) != NULL;
+    for (dap_chain_net_votings_t *l_v = s_votings; l_ok && l_v; l_v = l_v->hh.next) {
+        if (l_v->net_id.uint64 != a_net_id)
+            continue;
+        s_snapshot_poll_state_rec_t l_rec = {
+            .voting_hash = l_v->voting_hash,
+            .status = (uint32_t)l_v->voting_params.status,
+            .cancelled_by_tx = l_v->voting_params.cancelled_by_tx_hash
+        };
+        l_ok = dap_string_append_len(a_out, (const char *)&l_rec, sizeof(l_rec)) != NULL;
+    }
+    for (dap_chain_net_votings_t *l_v = s_votings; l_ok && l_v; l_v = l_v->hh.next) {
+        if (l_v->net_id.uint64 != a_net_id)
+            continue;
+        pthread_rwlock_rdlock(&l_v->votes_rwlock);
+        for (dap_list_t *it = l_v->votes; l_ok && it; it = it->next) {
+            dap_chain_net_vote_t *l_vote = (dap_chain_net_vote_t *)it->data;
+            s_snapshot_poll_vote_rec_t l_rec = {
+                .voting_hash = l_v->voting_hash,
+                .vote_hash = l_vote->vote_hash,
+                .pkey_hash = l_vote->pkey_hash,
+                .answer_idx = l_vote->answer_idx,
+                .weight = l_vote->weight
+            };
+            l_ok = dap_string_append_len(a_out, (const char *)&l_rec, sizeof(l_rec)) != NULL;
+        }
+        pthread_rwlock_unlock(&l_v->votes_rwlock);
+    }
+    for (dap_chain_net_votings_t *l_v = s_votings; l_ok && l_v; l_v = l_v->hh.next) {
+        if (l_v->net_id.uint64 != a_net_id)
+            continue;
+        pthread_rwlock_rdlock(&l_v->s_tx_outs_rwlock);
+        for (dap_chain_net_voting_cond_outs_t *l_out = l_v->voting_spent_cond_outs; l_ok && l_out;
+                l_out = l_out->hh.next) {
+            s_snapshot_poll_cond_rec_t l_rec = {
+                .voting_hash = l_v->voting_hash,
+                .tx_hash = l_out->tx_hash,
+                .pkey_hash = l_out->pkey_hash,
+                .out_idx = l_out->out_idx
+            };
+            l_ok = dap_string_append_len(a_out, (const char *)&l_rec, sizeof(l_rec)) != NULL;
+        }
+        pthread_rwlock_unlock(&l_v->s_tx_outs_rwlock);
+    }
+    // Voting transaction datums: the poll's parameters are offsets into this
+    // datum, and the section must be able to rebuild a poll whose block is not
+    // in the local cell files yet (full-apply mode does not replay it).
+    for (dap_chain_net_votings_t *l_v = s_votings; l_ok && l_v; l_v = l_v->hh.next) {
+        if (l_v->net_id.uint64 != a_net_id || !l_v->voting_params.voting_tx)
+            continue;
+        size_t l_tx_size = dap_chain_datum_tx_get_size(l_v->voting_params.voting_tx);
+        s_snapshot_poll_tx_rec_t l_rec = { .voting_hash = l_v->voting_hash, .tx_size = l_tx_size };
+        l_ok = dap_string_append_len(a_out, (const char *)&l_rec, sizeof(l_rec)) != NULL
+                && dap_string_append_len(a_out, (const char *)l_v->voting_params.voting_tx,
+                                         (ssize_t)l_tx_size) != NULL;
+    }
+    pthread_rwlock_unlock(&s_votings_rwlock);
+    return l_ok ? 0 : -2;
+}
+
+static dap_chain_net_votings_t *s_snapshot_poll_find(const dap_chain_hash_fast_t *a_hash)
+{
+    dap_chain_net_votings_t *l_v = NULL;
+    pthread_rwlock_rdlock(&s_votings_rwlock);
+    HASH_FIND(hh, s_votings, a_hash, sizeof(*a_hash), l_v);
+    pthread_rwlock_unlock(&s_votings_rwlock);
+    return l_v;
+}
+
+static int s_snapshot_polls_load(void *a_ctx, const uint8_t *a_data, size_t a_size)
+{
+    (void)a_ctx;
+    if (!a_data || a_size < sizeof(uint64_t))
+        return -1;
+    const uint8_t *l_ptr = a_data, *l_end = a_data + a_size;
+    uint64_t l_count = 0;
+    memcpy(&l_count, l_ptr, sizeof(l_count));
+    l_ptr += sizeof(l_count);
+    if (l_count > (uint64_t)(l_end - l_ptr) / sizeof(s_snapshot_poll_rec_t))
+        return -2;
+    s_snapshot_poll_rec_t *l_recs = DAP_NEW_Z_COUNT(s_snapshot_poll_rec_t, l_count ? l_count : 1);
+    if (!l_recs)
+        return -8;
+    memcpy(l_recs, l_ptr, sizeof(*l_recs) * l_count);
+    l_ptr += sizeof(*l_recs) * l_count;
+
+    // Trailer. An older snapshot ends right after the poll records; a VOT2
+    // trailer has no poll transactions, VOT3 does.
+    s_snapshot_polls_trailer_base_t l_base = {};
+    const uint8_t *l_states = NULL, *l_votes = NULL, *l_cond = NULL, *l_txs = NULL;
+    uint32_t l_n_txs = 0;
+    if ((size_t)(l_end - l_ptr) >= sizeof(l_base)) {
+        memcpy(&l_base, l_ptr, sizeof(l_base));
+        size_t l_tr_size = 0;
+        if (l_base.magic == S_SNAPSHOT_POLLS_TRAILER_MAGIC_V2) {
+            l_tr_size = sizeof(l_base);
+        } else if (l_base.magic == S_SNAPSHOT_POLLS_TRAILER_MAGIC
+                && (size_t)(l_end - l_ptr) >= sizeof(s_snapshot_polls_trailer_t)) {
+            s_snapshot_polls_trailer_t l_tr;
+            memcpy(&l_tr, l_ptr, sizeof(l_tr));
+            l_tr_size = sizeof(l_tr);
+            l_n_txs = l_tr.n_poll_txs;
+        } else {
+            l_base = (s_snapshot_polls_trailer_base_t){ 0 }; // unknown trailer: replay result stands
+        }
+        if (l_tr_size) {
+            l_ptr += l_tr_size;
+            // Validate every block before applying anything.
+            if ((size_t)(l_end - l_ptr) < (size_t)l_base.n_states * sizeof(s_snapshot_poll_state_rec_t)) {
+                DAP_DELETE(l_recs);
+                return -3;
+            }
+            l_states = l_ptr;
+            l_ptr += (size_t)l_base.n_states * sizeof(s_snapshot_poll_state_rec_t);
+            if ((size_t)(l_end - l_ptr) < (size_t)l_base.n_votes * sizeof(s_snapshot_poll_vote_rec_t)) {
+                DAP_DELETE(l_recs);
+                return -4;
+            }
+            l_votes = l_ptr;
+            l_ptr += (size_t)l_base.n_votes * sizeof(s_snapshot_poll_vote_rec_t);
+            if ((size_t)(l_end - l_ptr) < (size_t)l_base.n_cond_outs * sizeof(s_snapshot_poll_cond_rec_t)) {
+                DAP_DELETE(l_recs);
+                return -5;
+            }
+            l_cond = l_ptr;
+            l_ptr += (size_t)l_base.n_cond_outs * sizeof(s_snapshot_poll_cond_rec_t);
+            if (l_n_txs) {
+                const uint8_t *l_p = l_ptr;
+                for (uint32_t i = 0; i < l_n_txs; ++i) {
+                    if ((size_t)(l_end - l_p) < sizeof(s_snapshot_poll_tx_rec_t)) {
+                        DAP_DELETE(l_recs);
+                        return -6;
+                    }
+                    s_snapshot_poll_tx_rec_t l_tx_rec;
+                    memcpy(&l_tx_rec, l_p, sizeof(l_tx_rec));
+                    l_p += sizeof(l_tx_rec);
+                    if (l_tx_rec.tx_size < sizeof(dap_chain_datum_tx_t)
+                            || l_tx_rec.tx_size > (uint64_t)(l_end - l_p)) {
+                        DAP_DELETE(l_recs);
+                        return -6;
+                    }
+                    l_p += l_tx_rec.tx_size;
+                }
+                l_txs = l_ptr;
+            }
+        }
+    }
+
+    // Polls the section creates here; only for them the trailer state applies.
+    dap_chain_hash_fast_t *l_created = DAP_NEW_Z_COUNT(dap_chain_hash_fast_t, l_count ? l_count : 1);
+    if (!l_created) {
+        DAP_DELETE(l_recs);
+        return -8;
+    }
+    size_t l_created_count = 0;
+    for (uint64_t i = 0; i < l_count; ++i) {
+        s_snapshot_poll_rec_t *l_rec = &l_recs[i];
+        dap_chain_net_t *l_net = dap_chain_net_by_id((dap_chain_net_id_t){ .uint64 = l_rec->net_id });
+        dap_ledger_t *l_ledger = l_net ? l_net->pub.ledger : NULL;
+        if (!l_ledger)
+            continue;
+        if (s_snapshot_poll_find(&l_rec->voting_hash))
+            continue; // already created by the datum replay: replay is authoritative
+        dap_chain_datum_tx_t *l_tx = dap_ledger_tx_find_by_hash(l_ledger, &l_rec->voting_hash);
+        size_t l_section_tx_size = 0;
+        if (!l_tx && l_txs) {
+            // The block may not be in the local cell files yet (the scan ended
+            // below the snapshot anchor): recreate the poll from the datum the
+            // section carries instead of losing it until the catch-up.
+            const uint8_t *l_p = l_txs;
+            for (uint32_t k = 0; k < l_n_txs; ++k) {
+                s_snapshot_poll_tx_rec_t l_tx_rec;
+                memcpy(&l_tx_rec, l_p, sizeof(l_tx_rec));
+                l_p += sizeof(l_tx_rec);
+                if (dap_hash_fast_compare(&l_tx_rec.voting_hash, &l_rec->voting_hash)) {
+                    l_tx = (dap_chain_datum_tx_t *)l_p;
+                    l_section_tx_size = (size_t)l_tx_rec.tx_size;
+                    break;
+                }
+                l_p += l_tx_rec.tx_size;
+            }
+        }
+        if (!l_tx)
+            continue;
+        // The poll keeps a pointer into its transaction for the process lifetime;
+        // the section buffer is freed after this callback, so a section-provided
+        // datum is copied BEFORE the poll is created (the poll then owns the copy).
+        if (l_section_tx_size) {
+            dap_chain_datum_tx_t *l_tx_copy = DAP_DUP_SIZE(l_tx, l_section_tx_size);
+            if (!l_tx_copy)
+                continue;
+            l_tx = l_tx_copy;
+        }
+        dap_hash_fast_t l_hash = l_rec->voting_hash;
+        if (s_voting_verificator(l_ledger, TX_ITEM_TYPE_VOTING, l_tx, &l_hash, true) != DAP_LEDGER_CHECK_OK) {
+            if (l_section_tx_size)
+                DAP_DELETE(l_tx);
+            continue;
+        }
+        if (l_section_tx_size) {
+            dap_chain_net_votings_t *l_v = s_snapshot_poll_find(&l_hash);
+            if (!l_v) { // the verificator stores it, but never keep an untracked copy
+                DAP_DELETE(l_tx);
+                continue;
+            }
+            l_v->voting_params.voting_tx_owned = true;
+        }
+        l_created[l_created_count++] = l_rec->voting_hash;
+    }
+
+    int l_ret = 0;
+    // Final status/cancellation of the polls this load created.
+    for (uint32_t i = 0; i < l_base.n_states; ++i) {
+        s_snapshot_poll_state_rec_t l_rec;
+        memcpy(&l_rec, l_states + (size_t)i * sizeof(l_rec), sizeof(l_rec));
+        bool l_is_created = false;
+        for (size_t k = 0; k < l_created_count; ++k)
+            if (dap_hash_fast_compare(&l_created[k], &l_rec.voting_hash)) {
+                l_is_created = true;
+                break;
+            }
+        if (!l_is_created)
+            continue;
+        dap_chain_net_votings_t *l_v = s_snapshot_poll_find(&l_rec.voting_hash);
+        if (!l_v)
+            continue;
+        pthread_rwlock_wrlock(&s_votings_rwlock);
+        l_v->voting_params.status = (dap_chain_net_voting_status_t)l_rec.status;
+        l_v->voting_params.cancelled_by_tx_hash = l_rec.cancelled_by_tx;
+        pthread_rwlock_unlock(&s_votings_rwlock);
+    }
+    // Votes and the conditional outs they marked.
+    for (uint32_t i = 0; i < l_base.n_votes; ++i) {
+        s_snapshot_poll_vote_rec_t l_rec;
+        memcpy(&l_rec, l_votes + (size_t)i * sizeof(l_rec), sizeof(l_rec));
+        bool l_is_created = false;
+        for (size_t k = 0; k < l_created_count; ++k)
+            if (dap_hash_fast_compare(&l_created[k], &l_rec.voting_hash)) {
+                l_is_created = true;
+                break;
+            }
+        if (!l_is_created)
+            continue;
+        dap_chain_net_votings_t *l_v = s_snapshot_poll_find(&l_rec.voting_hash);
+        if (!l_v)
+            continue;
+        dap_chain_net_vote_t *l_new = DAP_NEW_Z(dap_chain_net_vote_t);
+        if (!l_new) {
+            l_ret = -7;
+            goto polls_done;
+        }
+        l_new->vote_hash = l_rec.vote_hash;
+        l_new->pkey_hash = l_rec.pkey_hash;
+        l_new->answer_idx = l_rec.answer_idx;
+        l_new->weight = l_rec.weight;
+        pthread_rwlock_wrlock(&l_v->votes_rwlock);
+        bool l_dup = false;
+        for (dap_list_t *it = l_v->votes; it; it = it->next)
+            if (dap_hash_fast_compare(&((dap_chain_net_vote_t *)it->data)->vote_hash, &l_new->vote_hash)) {
+                l_dup = true;
+                break;
+            }
+        if (!l_dup) {
+            l_v->votes = dap_list_append(l_v->votes, l_new);
+            s_voting_tally_apply(l_v, l_new->answer_idx, &l_new->weight, +1);
+        }
+        pthread_rwlock_unlock(&l_v->votes_rwlock);
+        if (l_dup)
+            DAP_DELETE(l_new);
+    }
+    for (uint32_t i = 0; i < l_base.n_cond_outs; ++i) {
+        s_snapshot_poll_cond_rec_t l_rec;
+        memcpy(&l_rec, l_cond + (size_t)i * sizeof(l_rec), sizeof(l_rec));
+        bool l_is_created = false;
+        for (size_t k = 0; k < l_created_count; ++k)
+            if (dap_hash_fast_compare(&l_created[k], &l_rec.voting_hash)) {
+                l_is_created = true;
+                break;
+            }
+        if (!l_is_created)
+            continue;
+        dap_chain_net_votings_t *l_v = s_snapshot_poll_find(&l_rec.voting_hash);
+        if (!l_v)
+            continue;
+        pthread_rwlock_wrlock(&l_v->s_tx_outs_rwlock);
+        dap_chain_net_voting_cond_outs_t *l_exists = NULL;
+        HASH_FIND(hh, l_v->voting_spent_cond_outs, &l_rec.tx_hash, sizeof(l_rec.tx_hash), l_exists);
+        if (!l_exists) {
+            dap_chain_net_voting_cond_outs_t *l_new = DAP_NEW_Z(dap_chain_net_voting_cond_outs_t);
+            if (!l_new) {
+                pthread_rwlock_unlock(&l_v->s_tx_outs_rwlock);
+                l_ret = -8;
+                goto polls_done;
+            }
+            l_new->tx_hash = l_rec.tx_hash;
+            l_new->out_idx = (int)l_rec.out_idx;
+            l_new->pkey_hash = l_rec.pkey_hash;
+            HASH_ADD(hh, l_v->voting_spent_cond_outs, tx_hash, sizeof(l_rec.tx_hash), l_new);
+        }
+        pthread_rwlock_unlock(&l_v->s_tx_outs_rwlock);
+    }
+    log_it(L_NOTICE, "Ledger snapshot: polls section restored %zu created poll(s), "
+           "%u vote(s), %u spent conditional out(s)", l_created_count,
+           l_base.n_votes, l_base.n_cond_outs);
+
+polls_done:
+    DAP_DEL_Z(l_created);
+    DAP_DELETE(l_recs);
+    return l_ret;
+}
+
 int dap_chain_net_srv_voting_init()
 {
     pthread_rwlock_init(&s_votings_rwlock, NULL);
     dap_chain_ledger_voting_verificator_add(s_datum_tx_voting_verification_callback, s_datum_tx_voting_verification_delete_callback);
+    dap_ledger_add_snapshot_section("polls", 0, s_snapshot_polls_dump, s_snapshot_polls_load, NULL);
     dap_cli_cmd_t *l_poll_cmd = dap_cli_server_cmd_add(
                 "poll", s_cli_voting, NULL, "Voting/poll commands",
                             "poll create -net <net_name> -question <\"Question_string\"> -options <\"Option0\", \"Option1\" ... \"OptionN\"> [-expire <poll_expire_time_in_RCF822>]"
@@ -266,6 +693,41 @@ int dap_chain_net_srv_voting_init()
 void dap_chain_net_srv_voting_deinit()
 {
 
+}
+// Drops all poll state of a net. dap_ledger_purge() fires no tx notifiers, so
+// after "remove -chains"/reorder the in-memory polls would survive the wipe
+// while the chain gets reloaded from scratch - and the verificator's blind
+// HASH_ADD would then duplicate them with split tallies.
+void dap_chain_net_srv_voting_purge_net(dap_chain_net_id_t a_net_id)
+{
+    dap_chain_net_votings_t *l_voting = NULL, *l_tmp = NULL;
+    pthread_rwlock_wrlock(&s_votings_rwlock);
+    HASH_ITER(hh, s_votings, l_voting, l_tmp) {
+        if (l_voting->net_id.uint64 != a_net_id.uint64)
+            continue;
+        HASH_DEL(s_votings, l_voting);
+        pthread_rwlock_wrlock(&l_voting->votes_rwlock);
+        pthread_rwlock_wrlock(&l_voting->s_tx_outs_rwlock);
+        DAP_DEL_Z(l_voting->tally_votes);
+        DAP_DEL_Z(l_voting->tally_weights);
+        if (l_voting->voting_params.option_offsets_list)
+            dap_list_free_full(l_voting->voting_params.option_offsets_list, NULL);
+        if (l_voting->votes)
+            dap_list_free_full(l_voting->votes, NULL);
+        dap_chain_net_voting_cond_outs_t *l_el = NULL, *l_el_tmp = NULL;
+        HASH_ITER(hh, l_voting->voting_spent_cond_outs, l_el, l_el_tmp) {
+            HASH_DEL(l_voting->voting_spent_cond_outs, l_el);
+            DAP_DELETE(l_el);
+        }
+        pthread_rwlock_unlock(&l_voting->s_tx_outs_rwlock);
+        pthread_rwlock_unlock(&l_voting->votes_rwlock);
+        pthread_rwlock_destroy(&l_voting->votes_rwlock);
+        pthread_rwlock_destroy(&l_voting->s_tx_outs_rwlock);
+        if (l_voting->voting_params.voting_tx_owned)
+            DAP_DEL_Z(l_voting->voting_params.voting_tx);
+        DAP_DELETE(l_voting);
+    }
+    pthread_rwlock_unlock(&s_votings_rwlock);
 }
 
 uint64_t* dap_chain_net_voting_get_result(dap_ledger_t* a_ledger, dap_chain_hash_fast_t* a_voting_hash)
@@ -351,6 +813,7 @@ static int s_voting_verificator(dap_ledger_t *a_ledger, dap_chain_tx_item_type_t
     pthread_rwlock_init(&l_item->s_tx_outs_rwlock, NULL);
 
     dap_list_t* l_tsd_list = dap_chain_datum_tx_items_get(a_tx_in, TX_ITEM_TYPE_TSD, NULL);
+    unsigned l_tsd_count = (unsigned)dap_list_length(l_tsd_list);
     for (dap_list_t *it = l_tsd_list; it; it = it->next) {
         dap_chain_tx_tsd_t *l_tx_tsd = it->data;
         dap_tsd_t *l_tsd = (dap_tsd_t *)l_tx_tsd->tsd;
@@ -438,6 +901,9 @@ static int s_voting_verificator(dap_ledger_t *a_ledger, dap_chain_tx_item_type_t
     pthread_rwlock_wrlock(&s_votings_rwlock);
     HASH_ADD(hh, s_votings, voting_hash, sizeof(dap_hash_fast_t), l_item);
     pthread_rwlock_unlock(&s_votings_rwlock);
+    log_it(L_NOTICE, "Poll with hash %s succefully added to ledger (%zu option(s), %u TSD item(s))",
+           dap_hash_fast_to_str_static(a_tx_hash),
+           dap_list_length(l_item->voting_params.option_offsets_list), (unsigned)l_tsd_count);
     log_it(L_NOTICE, "Poll with hash %s succefully added to ledger", dap_hash_fast_to_str_static(a_tx_hash));
     return DAP_LEDGER_CHECK_OK;
 }
@@ -530,9 +996,27 @@ static int s_vote_verificator(dap_ledger_t *a_ledger, dap_chain_tx_item_type_t a
         return DAP_LEDGER_CHECK_OK;
     }
 
-    if (l_vote_tx_item->answer_idx >= dap_list_length(l_voting->voting_params.option_offsets_list)) {
-        log_it(L_WARNING, "Invalid vote option index %" DAP_UINT64_FORMAT_U " for vote tx %s",
-                                                l_vote_tx_item->answer_idx, dap_chain_hash_fast_to_str_static(a_tx_hash));
+    // The comparison is `>`, not `>=`: the poll's tally reserves one slot past the
+    // answers (tally_slots = options + 1), and the votes already in the chain use it -
+    // 104 votes for one measured poll are spread over indices 0..4 while the poll
+    // carries four answers. Tightening this to `>=` (commit be55d19ca, an RPC-overload
+    // change that had no business altering consensus) makes those historical votes
+    // invalid: the vote transaction is rejected as a verificator failure and
+    // everything spending its result goes with it - on Backbone that subtree held the
+    // CPUNK/QEVM distributions. A rule must not judge what the network already agreed on.
+    // The legacy era accepted the slot past the last answer (the tally reserves it);
+    // the new rules accept only the answers themselves. Which one binds is decided
+    // by the net's consensus era at this vote's block.
+    size_t l_options_count = dap_list_length(l_voting->voting_params.option_offsets_list);
+    bool l_new_rules = dap_chain_net_new_rules_in_force(a_ledger->net, dap_chain_net_replay_block_num());
+    bool l_index_invalid = l_new_rules ? (l_vote_tx_item->answer_idx >= l_options_count)
+                                       : (l_vote_tx_item->answer_idx > l_options_count);
+    if (l_index_invalid) {
+        log_it(L_WARNING, "Invalid vote option index %" DAP_UINT64_FORMAT_U " for vote tx %s "
+               "(poll %s has %zu option(s))", l_vote_tx_item->answer_idx,
+               dap_chain_hash_fast_to_str_static(a_tx_hash),
+               dap_hash_fast_to_str_static(&l_vote_tx_item->voting_hash),
+               dap_list_length(l_voting->voting_params.option_offsets_list));
         return -6;
     }
     pthread_rwlock_rdlock(&l_voting->votes_rwlock);
@@ -786,6 +1270,13 @@ static bool s_datum_tx_voting_verification_delete_callback(dap_ledger_t *a_ledge
 
         char l_hash_str[DAP_CHAIN_HASH_FAST_STR_SIZE] = {};
         dap_chain_hash_fast_to_str(&l_hash, l_hash_str, sizeof(l_hash_str));
+
+        // Free under votes_rwlock: a reader that already holds the pointer can
+        // still be walking tallies or the votes list (it found the poll before
+        // the HASH_DEL); the wrlock handshake guarantees it has finished.
+        // voting_spent_cond_outs is guarded by s_tx_outs_rwlock.
+        pthread_rwlock_wrlock(&l_voting->votes_rwlock);
+        pthread_rwlock_wrlock(&l_voting->s_tx_outs_rwlock);
         log_it(L_INFO, "Ledger delete voting poll tx %s: removed poll state with %u vote(s)",
                l_hash_str, (uint32_t)dap_list_length(l_voting->votes));
 
@@ -806,7 +1297,13 @@ static bool s_datum_tx_voting_verification_delete_callback(dap_ledger_t *a_ledge
                 }
             }
         }
+        pthread_rwlock_unlock(&l_voting->s_tx_outs_rwlock);
+        pthread_rwlock_unlock(&l_voting->votes_rwlock);
+        pthread_rwlock_destroy(&l_voting->votes_rwlock);
+        pthread_rwlock_destroy(&l_voting->s_tx_outs_rwlock);
 
+        if (l_voting->voting_params.voting_tx_owned)
+            DAP_DEL_Z(l_voting->voting_params.voting_tx);
         DAP_DELETE(l_voting);
 
         return true;
