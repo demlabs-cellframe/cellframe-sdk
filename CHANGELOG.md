@@ -1,232 +1,241 @@
 # cellframe-sdk Changelog
 
-All changes relative to the SDK state pinned by the cellframe-node `master`
-branch (the 5.7 line). Entries shipped with cellframe-node 5.8 (release-5.8).
+## Shipped with cellframe-node 5.8 — 2026-12-03
 
-The 5.8 SDK pins are a **superset** of the pins the 5.7 line uses: every SDK
-fix that landed on the 5.7 side (wallet-cache hotfixes, the GIL deadlock fix,
-the UAF batch) is an ancestor of the 5.8 pins as well - the 5.7 line has
-nothing SDK-side that 5.8 lacks.
+Changes in this SDK compared to the 5.7 release. The 5.8 SDKs contain every
+fix the 5.7 line received after the split — nothing on the 5.7 side is missing
+here.
 
-## [Shipped with cellframe-node 5.8] - 2026-12-03
+This is the blockchain core: chains, blocks, the ledger, consensus, the stake
+and DEX services. The 5.8 work follows one rule: **a node must reproduce the
+history the 5.7 network actually built** — every balance a 5.7 node credited
+stays credited, and nothing the network never accepted is invented. On top of
+that, restarts stop re-reading the whole chain.
 
-The 5.8 line is built around one goal: **a 5.8 node replays the 5.7 history to
-the same ledger the 5.7 fleet reached live** - nothing a 5.7 recipient was
-credited is lost, and no double spend the network never enforced is invented.
-On top of it, the load path moves from "replay everything" to "restore a
-verified state and watch the tail".
+### The ledger matches the live fleet (union ledger)
 
-### Added
+The 5.7 nodes accepted some transactions during normal operation that a
+strict replay of the same chain rejects. Without help, a replayed ledger would
+come out with balances below what the recipients actually hold. Three
+configuration lists close that gap:
 
-#### Union ledger (5.7-compatible replay)
+- **`accept_double_spend_list`** — historical double spends the fleet
+  processed live. The listed transactions are applied the way the 5.7 ledger
+  has them: the recipient is credited, without deducting the spent inputs a
+  second time.
 
-- `[ledger] accept_double_spend_list` - grandfathered double spends: listed
-  transactions are applied as the 5.7 ledger has them (credit without a second
-  deduction; only the loser of an in-chain race).
-- `[ledger] replay_retry_list` - deferred replay of datums the canonical walk
-  rejected as children of a later-arriving parent (code 24). Applied after the
-  walk, in dependency rounds (block-number order the arrival-ordered cell file
-  does not keep); `Replay retry: N of M applied, K left` is reported per chain.
-- `[ledger] hard_accept_list` - per-chain force-accept of datums the network
-  itself credited while the replay's local rules (in/out sums and the like)
-  rejected them.
-- `[ledger] hard_reject_list` keeps full force over these lists, so policy
-  rejections are never resurrected by the union lists.
-- Replay failure classification: "our loss" (a parent the chain carries was not
-  applied) vs "chain-wide verdict" (the datum is unsatisfiable for everyone) -
-  only the first arms the snapshot anchor holdback, the second is reported and
-  the anchor stays at the tip. A cascade under a policy-rejected transaction is
-  classified under the same verdict, keeping the report honest.
-- Replay order merge (`[ledger] replay_merged_order`): on a from-scratch load
-  the zerochain token/emission datums are deferred and released at main's
-  block time; replay is reproducible and block-attributed.
-- Per-transaction diagnostics: a rejected datum's items and signature
-  public-key hashes are traced on demand.
+- **`replay_retry_list`** — transactions a replay rejected only because their
+  parent transaction sat later in the chain file (the file keeps blocks in
+  arrival order, not dependency order). After the main replay ends, these are
+  applied again in dependency rounds — children after parents — and the
+  result is reported per chain.
 
-#### Ledger snapshot cache (flat-file state cache)
+- **`hard_accept_list`** — transactions the network itself credited even
+  though the replay's local rules (input/output sums and the like) rejected
+  them.
 
-- New `[ledger] snapshot_cache` subsystem: periodic flat-file dumps of the
-  in-memory ledger (transaction cache with spent-outs bookkeeping and every
-  account balance) anchored to a chain position; no GlobalDB interaction, so a
-  full replay cannot overflow the node's GDB limit. Atomic save (unique tmp +
-  rename, EINTR retry), versioned header, mmap payload.
-- Section registry (v3, growing to v4): services persist their state as named
-  sections - `ledger_state` (complete ledger state), `esbocs_state`,
-  `net_params`, `stake` (delegated-key registry and decree-set parameters),
-  `anchors` (decree rollbacks), `decrees` (approval state), `tokens` (datum
-  registry), `wallet` (unspent outs per address, history), `wallet_txs`,
-  `dex` (governance state), `policy`, `poll votes`, `emissions` with used-out
-  marks, `service_groups` (stake/dex order books, shared wallets). Unknown
-  sections are skipped by size, so a newer snapshot still loads on an older
-  node; every section is scoped to its network.
-- `ledger_state` marks the snapshot a **complete** ledger state: with
-  `snapshot_full_apply` (default true) the service-side replay of restored
-  transactions (polls/votes, events, rewards, conditional-service
-  notifications) is skipped - a restored ledger is a state, not a queue of
-  datums. A section that did not restore withdraws the complete-state claim.
-- `blocks_index` section: the block index the snapshot was written from, so a
-  start with a missing/refused chain-state sidecar (a fork switch drops it)
-  needs no rescan.
-- Atom links for restored transactions (v4): lazy datum attach from the
-  snapshot instead of a chain walk; a snapshot is never saved while the ledger
-  is being rebuilt, mid-load, or losing token declarations.
+Additional guarantees:
 
-#### Chain-state index and no-scan start
+- A **hard reject list** keeps full force over these three lists: an operator
+  policy decision is never overridden by the union lists.
+- Every replay rejection is **classified**: either "this ledger lost
+  something" (a parent the chain carries was not applied — our problem) or
+  "the whole network shares this verdict" (the transaction could never have
+  been accepted by anyone). Only the first case pauses snapshot saving;
+  the second is reported and does not freeze the node.
+- A cascade of rejections under a policy-rejected transaction is classified
+  under the policy's verdict, so the report does not blame the replay for
+  operator decisions.
+- **Replay order merging** (optional): on a from-scratch replay, token and
+  emission datums from the zerochain are held back and released at main
+  chain's block time, which makes the replay reproducible and lets every
+  datum be attributed to a block.
 
-- Persistent chain-state sidecar, versions v2-v5: a full linear block index
-  with continuity validation (contiguous index covering the anchor; a
-  truncated file or an index starting above the anchor is refused with an
-  explanation), then datum counts, absolute file offsets with lazy body reads,
-  the chain TX counter, and thin-restore support for non-mapped chains.
-- No-scan fast path: restore the block index from the sidecar (or the
-  snapshot's `blocks_index`) instead of walking the cell; the loader resumes
-  at the tail. Requires a complete snapshot and explicit opt-in; the restored
-  index rebuilds the datum index from the snapshot atom links, not by replay.
-- Thin block-cache entries everywhere (body ownership tracked per entry),
-  lazy `ensure()` for index-restored entries, per-chain block index iterators.
-- Loader diagnostics: the per-cell accept/fork/reject split and the first
-  continuity rejects (used to diagnose a KelVPN file break).
+### Restarts restore a state instead of re-reading history
 
-#### DAG event index
+- **Ledger snapshot cache.** A new flat-file cache stores the ledger state —
+  the transaction cache with its spent-outputs bookkeeping and every account
+  balance — together with the chain position it belongs to. It is written
+  periodically and atomically, never goes through GlobalDB, and is mapped
+  into memory on load. A full replay can no longer push the node's database
+  over its size limit.
 
-- Persistent per-chain event index: a no-rescan startup for DAG chains, an O(1)
-  event ordinal instead of `HASH_COUNT` per event, index bodies promoted from
-  a threshold, continuity validation (file size + last hash), a window remap
-  for events crossing the mmap boundary, and the pre-fix 16-byte entry format
-  still readable. A DAG restore requires a complete ledger snapshot like the
-  blocks index.
+- **Service state travels with the snapshot.** Named sections carry the state
+  of the other subsystems: consensus parameters, network parameters, stake
+  registry and decree-set values, anchor rollbacks, decree approvals, token
+  registry, wallet unspent outputs and history, DEX governance, policy,
+  poll votes, emission marks. Unknown sections are skipped by size, so a
+  newer snapshot still loads on an older node, and every section belongs to
+  its network only.
 
-#### Fork compaction
+- **A complete snapshot restores a state, not a queue.** When the ledger
+  section is complete, the service-side replay of restored transactions
+  (polls, votes, events, rewards, notifications) is skipped — the state
+  already includes their effects. A section that failed to restore cancels
+  the "complete" claim, so a damaged snapshot degrades to a normal replay
+  instead of silently losing data.
 
-- `block compact` CLI and the offline runner: a `compact.request` next to the
-  cell file is consumed on the next node start, before the loader threads
-  exist; the rewrite keeps the main branch (by heights over the prev-graph)
-  and every atom carrying a datum named in the union lists, keeps the original
-  as `0.dchaincell.precompact`, and drops the chain state + snapshot so the
-  same start rebuilds both from the compacted file.
+- **The block index is inside the snapshot.** A start whose separate chain
+  index is missing or refused (a fork switch removes it) can rebuild from the
+  snapshot itself — no rescan.
 
-#### ESBOCS consensus era switch
+### Startups without reading the chain file
 
-- `[esbocs] legacy_5_7_mode`: a transition-era switch that keeps the 5.7
-  acceptance rules until the network is ready; the strict rules return by
-  decree at a block height.
-- `consensus_version` decree with an activation height (`-activate_in` /
-  `-activate_block`), a strict-era one-way door, and the era decision as one
-  pure function (`dap_chain_esbocs_era_decision`) pinned by a unit test. The
-  boundary comes from the decree, not from block metadata.
-- `esbocs_state` v3: consensus version, its boundary and the activation height
-  persist as state (not a decree replay) and survive cache starts; the payload
-  is addressed by the header size of its own format version.
+- **A persistent chain index** (the "sidecar") records every block: number,
+  hash, predecessor, file offset, datum count. Version by version it gained
+  absolute file offsets with lazy body reads, the chain's transaction
+  counter, and support for chains that are not memory-mapped. The index is
+  validated on load: an index that does not cover the ledger anchor, a
+  truncated file or a gap is refused with an explanation, and the node falls
+  back to a scan.
 
-#### RPC reply cache
+- **A fast path that skips the scan** restores the block index from the
+  sidecar (or from the snapshot) and resumes reading at the chain tail. It
+  requires a complete snapshot and an explicit opt-in.
 
-- Universal serialized-response cache engine for RPC: block dump, wallet
-  outputs and tx history, DEX ohlc/volume/orders/orderbook (with a min_fill
-  LRU), and O(1) block number seeks with a cursor-based block list. Chain-event
-  and address-scoped invalidation; the cache is disabled when the RPC server
-  is off; consumers skip building the payload when the cache is disabled. Its
-  configuration moved into `[rpc-server]`.
+- **Block entries stay thin.** The block cache keeps small entries without
+  block bodies; bodies are read from disk only when needed and their
+  ownership is tracked per entry.
 
-#### Chain cache CLI management
+- **DAG chains get the same treatment**: a persistent event index with the
+  same continuity validation, constant-time event numbering, and a no-rescan
+  start.
 
-- `chain cache { show | verify | save | drop state|datums|rpc | rebuild }` with
-  a management gate (`[chain_cache] allow_management`), a chain-type guard and
-  a datum-index rebuild that suppresses snapshot saves while it re-applies.
+### Fork compaction
 
-#### Local state store
+- **`block compact`** schedules an offline cleanup of a chain's cell file: on
+  the next start, before the loaders begin, the file is rewritten keeping the
+  main branch (found through the block predecessor graph) and every block
+  that carries a transaction named in the union lists. The original is kept
+  as a backup next to the file, and the node rebuilds its index and ledger
+  from the compacted file in the same start.
 
-- Shared-wallet state and the DEX order books / history journal left the
-  GlobalDB for the chain-state cache (binary pkey sets, no string formatting on
-  the hot path); the DEX history journal is persistent across restarts.
+### Consensus rules switch by decree, not by rebuild
 
-### Changed
+- **A transition mode** (`legacy_5_7_mode`) keeps the 5.7 acceptance rules
+  while the network is still mixed. The strict rules return by decree at a
+  chosen block height, so the switch is one moment for the whole network
+  instead of each operator's upgrade date.
 
-- **Kicked validators can be lifted again** (`START_SYNC` accept rule): in
-  legacy mode the peers accept the sync message of a delegated-but-inactive
-  key (the 5.7 rule), so the miss counter drops and the LIFT directive is
-  reachable - a routine 10-25 min reload no longer costs the full 72 h
-  penalty. Inactive keys stay out of candidate selection: liveness
-  bookkeeping only, not block production. The era-aware signer stake check
-  in the block verificator, the lenient first-signer path before the
-  consensus boundary and the emergency-block exemption from the
-  committee-metadata requirement keep the legacy line acceptable.
-- **The reward time-gap cap does not judge history**: blocks that predate the
-  cap are accepted as 5.7 accepted them; the cap applies from the era that
-  introduced it.
-- **Blocklist reading restored for the 5.7 era**
-  (`[ledger] blocklist_zero_era_blocks`): entries with a zero activation time
-  judge history the way the 5.7 fleet did.
-- **`min_validators_count` is era-dependent**; the in/out sum check and the
-  voting index rule bind from the era that introduced them, not retroactively.
-- **Ledger cache**: the GlobalDB transaction/balance cache (cache_enabled, now
-  on by default, with a reset command and an integration test) is no longer
-  the load path's state source - the snapshot cache is. The GDB cache path
-  stays as the compatibility fallback; it no longer hangs the loader on a
-  failed group read and survives storage-full conditions.
-- **Wallet cache**: one coalesced bulk pass per network load instead of a
-  thread per address (a stuck "bulk in progress" marker is fixed), an address
-  restored from the snapshot index does not restart a full pass, no warming
-  backlog after a snapshot restart, fills from the ledger index instead of a
-  full scan, history iterator safe against cache mutation, chain-event
-  invalidation, and wallet outputs revalidate their address cache against the
-  wallet file (a foreign-network address is rejected before any scan).
-- **Network reloads** happen on a timer (the CLI answer survives the restart),
-  one reload per network at a time; anchor verification and decree teardown
-  are NULL-safe.
-- Thin caches and transient body parsing throughout: block bodies stay out of
-  the process on single-pass datum walks; the loader trims its volume.
+- **The decree carries an activation height** (`-activate_in` or
+  `-activate_block`). The era decision is one pure function covered by a unit
+  test, and it is a one-way door: once the strict era begins, it does not
+  roll back. The boundary comes from the decree, never from data inside
+  blocks being verified.
+
+- **The consensus state persists.** The version, its boundary and the
+  activation height are saved as state (not re-derived from decree history)
+  and survive restarts from cache.
+
+### RPC answers from a cache
+
+- A **serialized-response cache** covers the heavy queries: block dumps,
+  wallet outputs and transaction history, DEX orderbook/price/volume
+  queries. Entries are invalidated by chain events and per address, the block
+  list seeks by number in constant time, and the cache turns itself off when
+  the RPC service is off.
+
+### Chain cache management
+
+- **`chain cache show | verify | save | drop | rebuild`** gives operators
+  visibility into the chain index and safe ways to rebuild or drop it. The
+  destructive verbs require an explicit management permission.
+
+### State that used to live in the database
+
+- **Shared wallets and the DEX order books / history journal** moved from
+  GlobalDB into the chain-state cache: binary key sets instead of formatted
+  strings on the hot path, and a DEX journal that survives restarts.
+
+### Changed behaviour
+
+- **Kicked validators can be lifted again.** In the transition mode, peers
+  accept the "I am synced" message from a validator whose stake is delegated
+  but marked inactive — exactly the rule the 5.7 network used. Its missed-round
+  counter can fall again, which is what issues the lift. A routine 10-25
+  minute restart no longer costs the full three-day penalty. Inactive keys
+  still never take part in block production: the change touches liveness
+  bookkeeping only.
+
+- **The reward time-gap cap does not judge history.** Blocks created before
+  the cap existed are accepted the way 5.7 accepted them; the cap applies
+  from the era that introduced it.
+
+- **The block list reads the 5.7 way for the transition era**
+  (`blocklist_zero_era_blocks`): entries without an activation time judge
+  history the way the 5.7 fleet read them.
+
+- **Era-dependent rules.** The minimum validator count, the input/output sum
+  check and the voting index rule apply from the era that introduced them
+  and never retroactively.
+
+- **The database ledger cache steps back.** Its role as the load path's state
+  source is taken by the snapshot cache; it remains as a compatibility
+  fallback, no longer hangs the loader when a read fails, and survives a full
+  disk.
+
+- **The wallet cache works in one pass.** One coalesced bulk pass per network
+  load replaces a thread per address (and a stuck "bulk in progress" marker is
+  fixed). Addresses restored from the snapshot do not restart the pass, there
+  is no warming backlog after a restart, unspent outputs fill from the ledger
+  index instead of a full scan, history iteration is safe against cache
+  mutation, and wallet outputs revalidate their address cache against the
+  wallet file.
+
+- **Network reloads are orderly**: at most one reload per network at a time,
+  run on a timer so a command-line answer survives the restart, with
+  null-safe anchor checks and decree teardown.
 
 ### Fixed
 
-- **Security (Oct-2026 batch)**: the arbitrage auth bypass and the unbacked
-  m-token mint paths are closed; the cert-only arbitrage claim path is ported;
-  policy rules 0x8 (shared-wallet minimum), 0xB (order-creation gate) and 0xD
-  (embedded order signature) are enforced; UTXO blocklist regression pair and
-  an out_idx bounds test added.
-- **ESBOCS intake hardening**: message intake and block metadata are
-  bounds-checked; submitter/replay bypasses closed; committee signing rights
-  enforced; the inactive-stake bypass on START_SYNC closed for the strict era.
-- **Wallet files**: a salted iterated KDF (format v3), 0600 file mode, no empty
-  passwords; the v3 salt-aware rewind works on all platforms.
-- **Memory safety**: use-after-free in reply caches, a double free in the
-  ledger cache buffers, an out-of-bounds free in `dap_ledger_tx_remove`
-  (SIGSEGV in `__libc_free`), a NULL net deref in `wallet outputs -addr`,
-  NULL checks for peer-supplied chain ids, TSD item payload validation.
-- **The main-chain sync no longer deadlocks**: the chain rwlock is
-  recursion-safe (nested acquisition) and a double unlock in the block find
-  path is gone; a live atom's cache entry owns its body.
-- **Ledger security**: cache-restored transactions that no chain contains are
-  dropped at load end; the balance restore is locked.
-- Anchors: a stake approval is reverted only when it was applied; the anchor
-  state (decree rollbacks) persists in the snapshot.
-- Stake: the registry weights are recomputed after a snapshot restore; an
-  empty registry restored next to real stake history is refused; the cache
-  lock is released on every rejection path; duplicate-guard skip while
-  replaying.
-- Decrees: unknown decrees are kept and journalled; approvals persist as
-  state.
-- Tokens: the token datum registry persists and is rebuilt on demand after a
-  no-scan start; a snapshot that would lose token declarations is never
-  written; an unknown ticker is guarded.
-- Snapshot validation: a header whose payload start is past the file end, a
-  truncated payload and a snapshot losing token declarations are refused;
-  the payload is mapped (not heap-read) and the pending datum-links array
-  grows geometrically.
-- `dap_ledger_load_end()` is idempotent; removing a transaction that never
-  entered the ledger is a no-op.
-- Portability: MinGW/Windows, 32-bit Android and gcc/clang build fixes across
-  chain-cell, chain-state, DAG and snapshot paths.
+- **Security.** The arbitrage authorization bypass and the unbacked m-token
+  mint paths are closed; the certificate-only arbitrage claim path is
+  restored; three policy rules are enforced (shared-wallet minimum, order
+  creation gate, embedded order signature); the UTXO blocklist gets a
+  regression pair and output indices get a bounds test.
+
+- **Consensus message intake.** Block metadata and protocol messages are
+  bounds-checked, submitter and replay bypasses are closed, and committee
+  signing rights are enforced.
+
+- **Memory safety.** Use-after-free in the reply caches, a double free in the
+  ledger cache buffers, an out-of-bounds free in the ledger transaction
+  removal routine (a crash inside the allocator), a null dereference in
+  `wallet outputs`, missing checks on peer-supplied chain identifiers, and
+  missing validation of typed-datum payloads.
+
+- **Deadlocks.** The chain lock is recursion-safe (nested acquisition used to
+  wedge the main sync) and a double unlock in the block search path is gone.
+
+- **Ledger integrity.** Transactions restored from a cache that no chain
+  contains are dropped when the load ends, and the balance restore is locked
+  against concurrent readers.
+
+- **Stake state.** A stake approval is rolled back only if it was applied;
+  registry weights are recomputed after a snapshot restore; an empty registry
+  arriving with real stake history is refused; the cache lock is released on
+  every rejection path; the duplicate guard is skipped during replay.
+
+- **Snapshot validation.** A snapshot whose payload starts past the end of
+  the file, whose payload is truncated, or that would lose token
+  declarations is refused. The payload is mapped rather than copied, and the
+  pending datum list grows geometrically.
+
+- **Repeated cleanup is harmless.** Load finalization is idempotent, and
+  removing a transaction that never entered the ledger does nothing.
+
+- **Wallet files** use a salted iterated key derivation (format v3), are
+  created owner-only, and reject empty passwords; the salted format loads
+  correctly on every platform.
+
+- **Portability**: Windows/MinGW, 32-bit Android and gcc/clang build fixes
+  across the chain-state, DAG and snapshot code.
 
 ### Tests
 
-- New/extended unit and regression tests: the era decision, replay failure
-  classification, CLI backpressure (empty 429 = BUSY), ledger cache resume,
-  DAG watermark continuity, stake replay in replay mode, cert-only arbitrage
-  CLI, snapshot refusals, deterministic DEX fixtures, UTXO blocklist
-  regression pair, out_idx bounds, the executor microbench as a ctest target,
-  and the fork-shape guard in number seek.
-
----
-
-*Older entries for the 3.x/5.x line before the 5.7->5.8 split live in the
-cellframe-node CHANGELOG.*
+New and extended tests pin: the era decision, replay failure classification,
+command-line backpressure, ledger cache resume, the DAG event index
+continuity, stake replay, the certificate-only arbitrage path, snapshot
+refusals, deterministic DEX fixtures, the UTXO blocklist regression pair, and
+output-index bounds, plus an executor microbenchmark and a fork-shape guard
+for block number search.
