@@ -28,6 +28,7 @@
 #include "dap_chain_ledger.h"
 
 typedef struct dap_chain_cs_blocks dap_chain_cs_blocks_t;
+struct dap_chain_cell;
 
 typedef struct dap_chain_block_cache {
     // Block's general non-nested attributes
@@ -65,6 +66,15 @@ typedef struct dap_chain_block_cache {
 
     // Pointer to block itself
     dap_chain_block_t * block;
+    // Thin (index-restored) entry: absolute file position and the owning cell.
+    // block is NULL until ensure() reads the body into heap (block_owned).
+    uint64_t file_offset;
+    struct dap_chain_cell *cell;
+    bool block_owned;
+    // Set by dap_chain_block_cache_update(): body, datums and signatures are
+    // parsed. A thin entry stays false until ensure() reads and parses it; an
+    // empty block keeps datum == NULL while still being fully parsed.
+    bool parsed;
 
     // List for keeping pointers to list of atoms in side branches
     dap_list_t *forked_branches;
@@ -94,8 +104,39 @@ void dap_chain_block_cache_deinit();
 
 dap_chain_block_cache_t *dap_chain_block_cache_new(dap_hash_fast_t *a_block_hash, dap_chain_block_t *a_block,
                                                    size_t a_block_size, uint64_t a_block_number, bool a_copy_block);
+// Index-style entry: hash/size/number/ts/prev-hash plus where the body lives, but
+// NO body pointer, no datum parse and no signature walk (block == NULL,
+// parsed == false). A scan over a 20 GB chain creates one entry per block, so a
+// body pointer (or a heap copy) per entry is what makes "all blocks in memory"
+// true: the entries are the index, not the data. The first consumer calls
+// ensure(), which serves the bytes from the loader's hint when the loader is
+// feeding that very atom, or from the cell's read-only view otherwise.
+// a_datum_count is what the consensus layer already knows from the block header
+// (it is what the chain-state index records); the parsed value replaces it.
+dap_chain_block_cache_t *dap_chain_block_cache_new_indexed(dap_hash_fast_t *a_block_hash, size_t a_block_size,
+                                                          uint64_t a_block_number, time_t a_ts_created,
+                                                          const dap_chain_hash_fast_t *a_prev_hash,
+                                                          uint64_t a_file_offset, struct dap_chain_cell *a_cell,
+                                                          size_t a_datum_count);
 dap_chain_block_cache_t *dap_chain_block_cache_dup(dap_chain_block_cache_t *a_block);
 int dap_chain_block_cache_update(dap_chain_block_cache_t *a_block_cache, dap_hash_fast_t *a_block_hash);
+// Thin entries restored from the chain-state index carry block/size/number/ts
+// only; the first consumer calls this to parse metadata and datums from the
+// mapped cell. Idempotent, not thread-safe (the caller holds the blocks lock).
+int dap_chain_block_cache_ensure(dap_chain_block_cache_t *a_block_cache);
+// Transient variant for single-pass walks (the wallet bulk pass reads every
+// datum of the chain): the body is read and parsed into a detached snapshot
+// that the caller releases with dap_chain_block_cache_transient_free(). The
+// cache entry itself stays thin. A walk over a 20 GB chain must not pin every
+// block body in the heap - that is exactly what took 0-rpc from 2.2 GB to
+// 6.8 GB of RSS and into the OOM killer. Returns NULL when the entry is thin
+// and its body cannot be read (the caller skips the block).
+typedef struct dap_chain_block_cache_transient {
+    dap_chain_block_cache_t cache;      // parsed copy; owns its own buffers
+    uint8_t *body;                      // the file body it was parsed from
+} dap_chain_block_cache_transient_t;
+dap_chain_block_cache_transient_t *dap_chain_block_cache_transient(dap_chain_block_cache_t *a_block_cache);
+void dap_chain_block_cache_transient_free(dap_chain_block_cache_transient_t *a_transient);
 void dap_chain_block_cache_delete(dap_chain_block_cache_t *a_block_cache);
 
 // Get the list of 'out_cond' items from previous transactions with summary out value. Put this summary value to a_value_out

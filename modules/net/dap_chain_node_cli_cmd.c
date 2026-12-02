@@ -74,6 +74,7 @@
 #include "dap_global_db_driver.h"
 #include "dap_chain_node_client.h"
 #include "dap_chain_node_cli_cmd.h"
+#include "dap_rpc_cache.h"
 #include "dap_chain_node_cli_cmd_tx.h"
 #include "dap_chain_node_cli_cmd_arbitrage.h"
 #include "dap_net.h"
@@ -92,6 +93,7 @@
 #include "dap_chain_datum_token.h"
 #include "dap_chain_datum_tx_items.h"
 #include "dap_chain_ledger.h"
+#include "dap_chain_ledger_utxo.h"
 #include "dap_chain_mempool.h"
 #include "dap_global_db.h"
 #include "dap_global_db_pkt.h"
@@ -1772,6 +1774,79 @@ void s_wallet_list(const char *a_wallet_path, json_object *a_json_arr_out, dap_c
  * @param str_reply
  * @return int
  */
+/* Fast path for repeated `wallet outputs -w` polls (crawlers): the wallet file (v3 salted KDF)
+ * is opened only to derive the PUBLIC address, which is deterministic per (wallet, net) - the
+ * private key material never enters this cache, so it stays out of the security posture. */
+typedef struct s_wallet_addr_cache_entry {
+    char *key;                /* "wallet_name|net_id" */
+    dap_chain_addr_t addr;
+    time_t file_mtime;        /* wallet file stamp at derivation time: the entry is valid only
+                                 while the file is untouched (a `wallet new -force` or convert
+                                 rewrites it, and a rewritten cert means a different address) */
+    off_t file_size;
+    UT_hash_handle hh;
+} s_wallet_addr_cache_entry_t;
+static s_wallet_addr_cache_entry_t *s_wallet_addr_cache;
+static pthread_mutex_t s_wallet_addr_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+#define S_WALLET_ADDR_CACHE_MAX 256
+
+static const dap_chain_addr_t *s_wallet_addr_cache_get(const char *a_wallet_name, dap_chain_net_t *a_net) {
+    char l_key[256];
+    snprintf(l_key, sizeof(l_key), "%s|%llu", a_wallet_name, (unsigned long long)a_net->pub.id.uint64);
+    // Revalidate against the file itself (one stat, ~a microsecond): a rewritten wallet
+    // (`wallet new -force`, convert with a new cert) has a different address, so the entry
+    // must die with the old file stamp.
+    char l_path[1024];
+    snprintf(l_path, sizeof(l_path), "%s/%s.dwallet", dap_chain_wallet_get_path(g_config), a_wallet_name);
+    struct stat l_st = {0};
+    if (stat(l_path, &l_st))
+        return NULL;
+    pthread_mutex_lock(&s_wallet_addr_cache_lock);
+    s_wallet_addr_cache_entry_t *l_e = NULL;
+    HASH_FIND_STR(s_wallet_addr_cache, l_key, l_e);
+    const dap_chain_addr_t *l_ret = NULL;
+    if (l_e && l_e->file_mtime == l_st.st_mtime && l_e->file_size == l_st.st_size)
+        l_ret = &l_e->addr;
+    else if (l_e) {   /* stale: file changed since derivation */
+        HASH_DEL(s_wallet_addr_cache, l_e);
+        DAP_DEL_Z(l_e->key);
+        DAP_DEL_Z(l_e);
+    }
+    pthread_mutex_unlock(&s_wallet_addr_cache_lock);
+    return l_ret;
+}
+
+static void s_wallet_addr_cache_put(const char *a_wallet_name, dap_chain_net_t *a_net, const dap_chain_addr_t *a_addr) {
+    char l_path[1024];
+    snprintf(l_path, sizeof(l_path), "%s/%s.dwallet", dap_chain_wallet_get_path(g_config), a_wallet_name);
+    struct stat l_st = {0};
+    if (stat(l_path, &l_st))
+        return;
+    if (HASH_COUNT(s_wallet_addr_cache) >= S_WALLET_ADDR_CACHE_MAX) {
+        pthread_mutex_lock(&s_wallet_addr_cache_lock);
+        s_wallet_addr_cache_entry_t *l_it, *l_tmp;
+        HASH_ITER(hh, s_wallet_addr_cache, l_it, l_tmp) {   /* bounded: drop all, repopulate lazily */
+            HASH_DEL(s_wallet_addr_cache, l_it);
+            DAP_DEL_Z(l_it->key);
+            DAP_DEL_Z(l_it);
+        }
+        pthread_mutex_unlock(&s_wallet_addr_cache_lock);
+    }
+    s_wallet_addr_cache_entry_t *l_e = DAP_NEW_Z(s_wallet_addr_cache_entry_t);
+    if (!l_e)
+        return;
+    l_e->key = dap_strdup_printf("%s|%llu", a_wallet_name, (unsigned long long)a_net->pub.id.uint64);
+    if (!l_e->key) {
+        DAP_DEL_Z(l_e);
+        return;
+    }
+    l_e->addr = *a_addr;
+    l_e->file_mtime = l_st.st_mtime;
+    l_e->file_size = l_st.st_size;
+    pthread_mutex_lock(&s_wallet_addr_cache_lock);
+    HASH_ADD_KEYPTR(hh, s_wallet_addr_cache, l_e->key, strlen(l_e->key), l_e);
+    pthread_mutex_unlock(&s_wallet_addr_cache_lock);
+}
 int com_tx_wallet(int a_argc, char **a_argv, void **a_str_reply, int a_version)
 {
 json_object ** a_json_arr_reply = (json_object **) a_str_reply;
@@ -1829,6 +1904,10 @@ int l_arg_index = 1, l_rc, cmd_num = CMD_NONE;
     dap_chain_net_t * l_net = l_net_name ? dap_chain_net_by_name(l_net_name) : NULL;
     dap_chain_wallet_t *l_wallet = NULL;
     dap_chain_addr_t *l_addr = NULL;
+    // Serialized-reply cache key for 'wallet outputs': filled once the address is
+    // resolved, so '-w' and '-addr' requests share entries.
+    char l_wo_cache_key[512] = {0};
+    bool l_wo_cache_store = false;
 
     if(l_net_name && !l_net) {
         dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_TX_WALLET_NET_PARAM_ERR,
@@ -2019,6 +2098,17 @@ int l_arg_index = 1, l_rc, cmd_num = CMD_NONE;
                     json_object_put(json_arr_out);
                     return DAP_CHAIN_NODE_CLI_COM_TX_WALLET_NET_PARAM_ERR;
                 }
+                // The wallet file (v3 salted KDF) is needed only to derive the public address:
+                // serve repeats from the name->addr cache and skip the KDF + file read entirely.
+                const dap_chain_addr_t *l_cached_addr = s_wallet_addr_cache_get(l_wallet_name, l_net);
+                if (l_cached_addr) {
+                    l_addr = DAP_NEW(dap_chain_addr_t);
+                    if (!l_addr) {
+                        json_object_put(json_arr_out);
+                        return DAP_CHAIN_NODE_CLI_COM_TX_WALLET_MEMORY_ERR;
+                    }
+                    *l_addr = *l_cached_addr;
+                } else {
                 l_wallet = dap_chain_wallet_open(l_wallet_name, c_wallets_path, NULL);
                 if (!l_wallet){
                     dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_TX_WALLET_NET_PARAM_ERR,
@@ -2027,6 +2117,10 @@ int l_arg_index = 1, l_rc, cmd_num = CMD_NONE;
                     return DAP_CHAIN_NODE_CLI_COM_TX_WALLET_NET_PARAM_ERR;
                 }
                 l_addr = (dap_chain_addr_t *) dap_chain_wallet_get_addr(l_wallet, l_net->pub.id );
+                s_wallet_addr_cache_put(l_wallet_name, l_net, l_addr);
+                dap_chain_wallet_close(l_wallet);
+                l_wallet = NULL;
+                }
                 if (!l_addr){
                     dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_TX_WALLET_NET_PARAM_ERR,
                                            "Can't get addr from wallet (%s)", l_wallet_name);
@@ -2042,6 +2136,9 @@ int l_arg_index = 1, l_rc, cmd_num = CMD_NONE;
                     json_object_put(json_arr_out);
                     return DAP_CHAIN_NODE_CLI_COM_TX_WALLET_ADDR_ERR;
                 }
+                // The network may not be passed together with -addr (the address string
+                // encodes its own network), so resolve it before the comparison below
+                // dereferences it - this used to segfault on '-addr' without '-net'.
                 if (!l_net)
                     l_net = dap_chain_net_by_id(l_addr->net_id);
                 if (!l_net) {
@@ -2050,6 +2147,17 @@ int l_arg_index = 1, l_rc, cmd_num = CMD_NONE;
                     json_object_put(json_arr_out);
                     DAP_DELETE(l_addr);
                     return DAP_CHAIN_NODE_CLI_COM_TX_WALLET_NET_PARAM_ERR;
+                }
+                // The address string encodes its own network; a SubZero/testnet
+                // address asked against Backbone (-net) must fail fast instead of
+                // silently scanning a ledger where it will never match
+                if (l_addr->net_id.uint64 != l_net->pub.id.uint64) {
+                    dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_TX_WALLET_ADDR_ERR,
+                                           "Address '%s' belongs to a different network than '%s'",
+                                           l_addr_str, l_net->pub.name);
+                    json_object_put(json_arr_out);
+                    DAP_DELETE(l_addr);
+                    return DAP_CHAIN_NODE_CLI_COM_TX_WALLET_ADDR_ERR;
                 }
             }
 
@@ -2064,6 +2172,33 @@ int l_arg_index = 1, l_rc, cmd_num = CMD_NONE;
                 return DAP_CHAIN_NODE_CLI_COM_TX_WALLET_PARAM_ERR;
             }
 
+            // Serialized-reply cache: keyed by the resolved address, so '-w' and '-addr'
+            // requests share entries. Mempool-dependent requests are cached too, keyed by
+            // the mempool spent-outs index version: a hit lives only while the mempool is
+            // unchanged. While that index is inactive its version is 0 - bypass the cache.
+            bool l_wo_mempool = dap_cli_server_cmd_find_option_val(a_argv, l_arg_index, a_argc, "-mempool_check", NULL);
+            uint64_t l_wo_mempool_ver = l_wo_mempool ? dap_chain_mempool_out_version() : 0;
+            if (!l_wo_mempool || l_wo_mempool_ver) {
+                const char *l_wo_value = NULL, *l_wo_type = NULL;
+                dap_cli_server_cmd_find_option_val(a_argv, l_arg_index, a_argc, "-value", &l_wo_value);
+                dap_cli_server_cmd_find_option_val(a_argv, l_arg_index, a_argc, "-type", &l_wo_type);
+                bool l_wo_cond = dap_cli_server_cmd_check_option(a_argv, l_arg_index, a_argc, "-cond") != -1;
+                snprintf(l_wo_cache_key, sizeof(l_wo_cache_key), "%s|%s|%s|%d|%s|%s|d%d|m%" DAP_UINT64_FORMAT_U,
+                         dap_chain_addr_to_str_static(l_addr), l_net->pub.name, l_token_tiker,
+                         l_wo_cond ? 1 : 0, l_wo_value ? l_wo_value : "-",
+                         l_wo_type ? l_wo_type : "-", a_version, l_wo_mempool_ver);
+                char *l_wo_hit = dap_rpc_cache_get(dap_rpc_cache_class_get("wallet_outputs"), l_wo_cache_key, NULL);
+                if (l_wo_hit) {
+                    // Hand the ready reply to the executor verbatim; its envelope is built
+                    // around this fragment and no tree re-serialization is needed.
+                    json_object_put(json_arr_out);
+                    DAP_DELETE(l_addr);
+                    if (l_wallet) dap_chain_wallet_close(l_wallet);
+                    dap_cli_cmd_reply_set_raw_json(l_wo_hit);
+                    return 0;
+                }
+            }
+
             json_object *json_obj_wall = json_object_new_object();
             json_object_object_add(json_obj_wall, "wallet_addr", json_object_new_string(dap_chain_addr_to_str_static(l_addr)));
             struct json_object *l_json_outs_arr = json_object_new_array();
@@ -2075,6 +2210,8 @@ int l_arg_index = 1, l_rc, cmd_num = CMD_NONE;
                 return DAP_CHAIN_NODE_CLI_COM_TX_WALLET_MEMORY_ERR;
             }
             uint256_t l_value_sum = uint256_0;
+            uint256_t l_available_sum = uint256_0, l_blocked_sum = uint256_0;
+            bool l_cond_outs = dap_cli_server_cmd_check_option(a_argv, l_arg_index, a_argc, "-cond") != -1;
 
             if (l_addr->addr_type == DAP_CHAIN_ADDR_TYPE_SHARED) {
                 dap_hash_fast_t l_hold_hash = l_addr->data.hash_fast;
@@ -2117,7 +2254,6 @@ int l_arg_index = 1, l_rc, cmd_num = CMD_NONE;
                 const char *l_value_str = NULL, *l_cond_type_str = NULL;
                 uint256_t l_value_datoshi = uint256_0;
                 dap_chain_tx_out_cond_subtype_t l_cond_type = DAP_CHAIN_TX_OUT_COND_SUBTYPE_ALL;
-                bool l_cond_outs = dap_cli_server_cmd_check_option(a_argv, l_arg_index, a_argc, "-cond") != -1;
                 if (!l_cond_outs) {
                     dap_cli_server_cmd_find_option_val(a_argv, l_arg_index, a_argc, "-value", &l_value_str);
                     if (l_value_str) {
@@ -2152,20 +2288,50 @@ int l_arg_index = 1, l_rc, cmd_num = CMD_NONE;
                 }
                 dap_list_t *l_outs_list = NULL;
                 bool l_check_mempool = dap_cli_server_cmd_find_option_val(a_argv, l_arg_index, a_argc, "-mempool_check", NULL);
+                int l_cache_rc = 0;
                 if (l_cond_outs)
                     l_outs_list = dap_ledger_get_list_tx_cond_outs(l_net->pub.ledger, l_cond_type, l_token_tiker, l_addr);
-                else if (l_value_str) {
-                    if (dap_chain_wallet_cache_tx_find_outs_with_val_mempool_check(l_net, l_token_tiker, l_addr, &l_outs_list, l_value_datoshi, &l_value_sum, l_check_mempool, false)) {
+                else if (l_value_str)
+                    l_cache_rc = dap_chain_wallet_cache_tx_find_outs_with_val_mempool_check(l_net, l_token_tiker, l_addr, &l_outs_list,
+                                                                                            l_value_datoshi, &l_value_sum, l_check_mempool, true);
+                else
+                    l_cache_rc = dap_chain_wallet_cache_tx_find_outs_mempool_check(l_net, l_token_tiker, l_addr, &l_outs_list,
+                                                                                    &l_value_sum, l_check_mempool, true);
+                // With wallets_cache=all the cache is the UTXO index of this
+                // node. A miss while it is still being built must not turn into
+                // a full ledger scan on a public RPC node: answer "index warming"
+                // with a 503 + Retry-After instead, the client retries later.
+                // -101 also means "address unknown to the cache": that is a real
+                // answer (empty) once the index is warm, not a reason for a 503.
+                if (l_cache_rc == -101 && !l_cond_outs && dap_chain_wallet_cache_cold_reply_unavailable()
+                        && !dap_chain_wallet_cache_is_warm(l_net->pub.id, NULL, 0)) {
+                    char l_reason[128] = "";
+                    dap_chain_wallet_cache_is_warm(l_net->pub.id, l_reason, sizeof(l_reason));
+                    dap_cli_cmd_reply_set_unavailable(5);
+                    dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_TX_WALLET_INDEX_WARMING,
+                                           "UTXO index is warming up for this address, retry later%s%s",
+                                           *l_reason ? ": " : "", l_reason);
+                    json_object_put(json_obj_wall);
+                    json_object_put(l_json_outs_arr);
+                    json_object_put(json_arr_out);
+                    DAP_DELETE(l_addr);
+                    if (l_wallet) dap_chain_wallet_close(l_wallet);
+                    return DAP_CHAIN_NODE_CLI_COM_TX_WALLET_INDEX_WARMING;
+                }
+                if (l_cond_outs) {
+                    // cond outs come straight from the ledger above
+                } else if (l_value_str) {
+                    if (l_cache_rc) {
                         debug_if(s_debug_more, L_DEBUG, "[WALLET_OUTPUTS] Wallet cache failed, using ledger fallback for %s (value needed)",
                                  dap_chain_addr_to_str_static(l_addr));
-                        l_outs_list = dap_ledger_get_list_tx_outs_with_val_mempool_check(l_net->pub.ledger, l_token_tiker, l_addr, l_value_datoshi, &l_value_sum, l_check_mempool);
+                        l_outs_list = dap_ledger_get_list_tx_outs_with_val_skip_blocklist(l_net->pub.ledger, l_token_tiker, l_addr, l_value_datoshi, &l_value_sum);
                         if (l_outs_list) {
                             debug_if(s_debug_more, L_DEBUG, "[WALLET_OUTPUTS] Ledger fallback found %" DAP_UINT64_FORMAT_U " UTXO",
                                      dap_list_length(l_outs_list));
                         }
                     }
                 } else {
-                    if (dap_chain_wallet_cache_tx_find_outs_mempool_check(l_net, l_token_tiker, l_addr, &l_outs_list, &l_value_sum, l_check_mempool, false)) {
+                    if (l_cache_rc) {
                         debug_if(s_debug_more, L_DEBUG, "[WALLET_OUTPUTS] Wallet cache failed, using ledger fallback for %s",
                                  dap_chain_addr_to_str_static(l_addr));
                         l_outs_list = dap_ledger_get_list_tx_outs_mempool_check(l_net->pub.ledger, l_token_tiker, l_addr, &l_value_sum, l_check_mempool);
@@ -2188,23 +2354,45 @@ int l_arg_index = 1, l_rc, cmd_num = CMD_NONE;
                     }
                     dap_chain_tx_used_out_item_t *l_item = l_temp->data;
                     const char *l_out_value_coins_str, *l_out_value_str = dap_uint256_to_char(l_item->value, &l_out_value_coins_str);
+                    // The list is requested with skip_blocklist=true above so that blocked UTXOs
+                    // are shown too; their state is reported per item instead of being hidden.
+                    bool l_is_blocked = !l_cond_outs &&
+                        dap_ledger_utxo_is_blocked_by_ticker(l_net->pub.ledger, l_token_tiker,
+                                                             &l_item->tx_hash_fast, l_item->num_idx_out);
                     json_object_object_add(json_obj_item, "item_type", json_object_new_string(l_cond_outs ? "unspent_cond_out" : "unspent_out"));
+                    json_object_object_add(json_obj_item, "status", json_object_new_string(l_is_blocked ? "blocked" : "available"));
                     json_object_object_add(json_obj_item, "value_coins", json_object_new_string(l_out_value_coins_str));
                     json_object_object_add(json_obj_item, a_version == 1 ? "value_datosi" : "value_datoshi", json_object_new_string(l_out_value_str));
                     json_object_object_add(json_obj_item, "prev_hash", json_object_new_string(dap_hash_fast_to_str_static(&l_item->tx_hash_fast)));
                     json_object_object_add(json_obj_item, "out_prev_idx", json_object_new_int64(l_item->num_idx_out));
                     json_object_array_add(l_json_outs_arr, json_obj_item);
+                    if (l_is_blocked)
+                        SUM_256_256(l_blocked_sum, l_item->value, &l_blocked_sum);
+                    else
+                        SUM_256_256(l_available_sum, l_item->value, &l_available_sum);
                     if (l_cond_outs)
                         SUM_256_256(l_value_sum, l_item->value, &l_value_sum);
                 }
                 dap_list_free_full(l_outs_list, NULL);
+                if (!l_cond_outs)
+                    SUM_256_256(l_available_sum, l_blocked_sum, &l_value_sum);
             }
 
             const char *l_out_total_value_coins_str, *l_out_total_value_str = dap_uint256_to_char(l_value_sum, &l_out_total_value_coins_str);
             json_object_object_add(json_obj_wall, "total_value_coins", json_object_new_string(l_out_total_value_coins_str));
             json_object_object_add(json_obj_wall, "total_value_datoshi", json_object_new_string(l_out_total_value_str));
+            if (!l_cond_outs && !IS_ZERO_256(l_blocked_sum)) {
+                const char *l_avail_coins_str, *l_avail_str = dap_uint256_to_char(l_available_sum, &l_avail_coins_str);
+                const char *l_block_coins_str, *l_block_str = dap_uint256_to_char(l_blocked_sum, &l_block_coins_str);
+                json_object_object_add(json_obj_wall, "available_value_coins", json_object_new_string(l_avail_coins_str));
+                json_object_object_add(json_obj_wall, "available_value_datoshi", json_object_new_string(l_avail_str));
+                json_object_object_add(json_obj_wall, "blocked_value_coins", json_object_new_string(l_block_coins_str));
+                json_object_object_add(json_obj_wall, "blocked_value_datoshi", json_object_new_string(l_block_str));
+            }
             json_object_object_add(json_obj_wall, "outs", l_json_outs_arr);
             json_object_array_add(json_arr_out, json_obj_wall);
+            if (l_wo_cache_key[0])
+                l_wo_cache_store = true;
             DAP_DELETE(l_addr);
             if (l_wallet) dap_chain_wallet_close(l_wallet);
         } break;
@@ -2525,6 +2713,13 @@ int l_arg_index = 1, l_rc, cmd_num = CMD_NONE;
 
     if (json_arr_out) {
             json_object_array_add(*a_json_arr_reply, json_arr_out);
+            // Cache the reply exactly as the executor will serialize it (the enclosing
+            // array with the collected rows), so a later hit can be embedded verbatim.
+            if (l_wo_cache_store && dap_rpc_cache_is_enabled()) {
+                const char *l_wo_ser = json_object_to_json_string_ext(*a_json_arr_reply, JSON_C_TO_STRING_PLAIN);
+                if (l_wo_ser)
+                    dap_rpc_cache_put(dap_rpc_cache_class_get("wallet_outputs"), l_wo_cache_key, l_wo_ser, 0);
+            }
         } else {
             json_object_array_add(*a_json_arr_reply, json_object_new_string("empty"));
         }
@@ -3211,9 +3406,13 @@ void s_com_mempool_list_print_for_chain(json_object* a_json_arr_reply, dap_chain
     // Process each object from mempool
     for (size_t i = l_arr_start; i < l_arr_end; i++) {
         dap_chain_datum_t *l_datum = (dap_chain_datum_t *) l_objs[i].value;
-        if (!l_datum->header.data_size || (l_datum->header.data_size > l_objs[i].value_len)) {
-            log_it(L_ERROR, "Trash datum in GDB %s.%s, key: %s data_size:%u, value_len:%zu",
-                    a_net->pub.name, a_chain->name, l_objs[i].key, l_datum->header.data_size, l_objs[i].value_len);
+        // The janitorial filter no longer runs right before the listing, so a
+        // record that it would have purged (empty or size-mismatched value) can
+        // be here: validate it before touching the header or hashing the body.
+        if (!l_datum || l_objs[i].value_len < sizeof(l_datum->header) || !l_datum->header.data_size
+                || dap_chain_datum_size(l_datum) != l_objs[i].value_len) {
+            log_it(L_ERROR, "Trash datum in GDB %s.%s, key: %s value_len:%zu",
+                    a_net->pub.name, a_chain->name, l_objs[i].key, l_objs[i].value_len);
             continue;
         }
         
@@ -5031,7 +5230,6 @@ static int s_parse_additional_token_decl_arg(int a_argc, char ** a_argv, json_ob
     dap_cli_server_cmd_find_option_val(a_argv, 0, a_argc, "-tx_receiver_allowed", &a_params->ext.tx_receiver_allowed);
     dap_cli_server_cmd_find_option_val(a_argv, 0, a_argc, "-tx_receiver_blocked", &a_params->ext.tx_receiver_blocked);
     dap_cli_server_cmd_find_option_val(a_argv, 0, a_argc, "-tx_sender_allowed", &a_params->ext.tx_sender_allowed);
-    dap_cli_server_cmd_find_option_val(a_argv, 0, a_argc, "-tx_receiver_allowed", &a_params->ext.tx_receiver_allowed);
     dap_cli_server_cmd_find_option_val(a_argv, 0, a_argc, "-tx_sender_blocked", &a_params->ext.tx_sender_blocked);
 
     if (a_params->subtype == DAP_CHAIN_DATUM_TOKEN_SUBTYPE_SIMPLE) {
@@ -5239,125 +5437,133 @@ static int s_parse_additional_token_decl_arg(int a_argc, char ** a_argv, json_ob
         l_tsd_list = s_parse_wallet_addresses(a_params->ext.tx_sender_blocked, l_tsd_list, &l_tsd_total_size, DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TX_SENDER_BLOCKED_ADD);
 
     // Parse UTXO blocking parameters
-    const char *l_utxo_blocked_add = NULL;
-    const char *l_utxo_blocked_remove = NULL;
     bool l_utxo_blocked_clear = false;
-    
-    dap_cli_server_cmd_find_option_val(a_argv, 0, a_argc, "-utxo_blocked_add", &l_utxo_blocked_add);
-    dap_cli_server_cmd_find_option_val(a_argv, 0, a_argc, "-utxo_blocked_remove", &l_utxo_blocked_remove);
+
     l_utxo_blocked_clear = dap_cli_server_cmd_check_option(a_argv, 0, a_argc, "-utxo_blocked_clear") >= 0;
 
-    // Process -utxo_blocked_add
-    if (l_utxo_blocked_add) {
-        // Parse format: tx_hash:out_idx[:timestamp]
-        dap_chain_hash_fast_t l_tx_hash = {};
-        uint32_t l_out_idx = 0;
-        dap_time_t l_timestamp = 0;
-        
-        char *l_utxo_str_copy = dap_strdup(l_utxo_blocked_add);
-        char *l_saveptr = NULL;
-        char *l_hash_str = strtok_r(l_utxo_str_copy, ":", &l_saveptr);
-        char *l_idx_str = l_hash_str ? strtok_r(NULL, ":", &l_saveptr) : NULL;
-        char *l_time_str = l_idx_str ? strtok_r(NULL, ":", &l_saveptr) : NULL;
-        
-        if (!l_hash_str || !l_idx_str) {
-            dap_json_rpc_error_add(a_json_arr_reply, DAP_CHAIN_NODE_CLI_CMD_VALUES_PARSE_NET_CHAIN_ERR_FLAG_UNDEF,
-                                   "Invalid UTXO format for -utxo_blocked_add. Expected: tx_hash:out_idx[:timestamp]");
+    // Process ALL -utxo_blocked_add parameters (iterate to handle multiple occurrences)
+    {
+        int l_arg_idx = 0;
+        const char *l_utxo_val = NULL;
+        while ((l_arg_idx = dap_cli_server_cmd_find_option_val(a_argv, l_arg_idx, a_argc,
+                                                              "-utxo_blocked_add", &l_utxo_val)) > 0) {
+            // Parse format: tx_hash:out_idx[:timestamp]
+            dap_chain_hash_fast_t l_tx_hash = {};
+            uint32_t l_out_idx = 0;
+            dap_time_t l_timestamp = 0;
+
+            char *l_utxo_str_copy = dap_strdup(l_utxo_val);
+            char *l_saveptr = NULL;
+            char *l_hash_str = strtok_r(l_utxo_str_copy, ":", &l_saveptr);
+            char *l_idx_str = l_hash_str ? strtok_r(NULL, ":", &l_saveptr) : NULL;
+            char *l_time_str = l_idx_str ? strtok_r(NULL, ":", &l_saveptr) : NULL;
+
+            if (!l_hash_str || !l_idx_str) {
+                dap_json_rpc_error_add(a_json_arr_reply, DAP_CHAIN_NODE_CLI_CMD_VALUES_PARSE_NET_CHAIN_ERR_FLAG_UNDEF,
+                                       "Invalid UTXO format for -utxo_blocked_add. Expected: tx_hash:out_idx[:timestamp]");
+                DAP_DELETE(l_utxo_str_copy);
+                return -30;
+            }
+
+            if (dap_chain_hash_fast_from_str(l_hash_str, &l_tx_hash) != 0) {
+                dap_json_rpc_error_add(a_json_arr_reply, DAP_CHAIN_NODE_CLI_CMD_VALUES_PARSE_NET_CHAIN_ERR_FLAG_UNDEF,
+                                       "Invalid transaction hash in -utxo_blocked_add: %s", l_hash_str);
+                DAP_DELETE(l_utxo_str_copy);
+                return -31;
+            }
+
+            l_out_idx = (uint32_t)atoi(l_idx_str);
+            if (l_time_str) {
+                l_timestamp = (dap_time_t)atoll(l_time_str);
+            }
+
+            // Create TSD section
+            typedef struct {
+                dap_chain_hash_fast_t tx_hash;
+                uint32_t out_idx;
+                dap_time_t becomes_effective;  // Delayed activation timestamp (0 = immediate)
+            } DAP_ALIGN_PACKED utxo_block_add_t;
+
+            utxo_block_add_t l_utxo_data = {
+                .tx_hash = l_tx_hash,
+                .out_idx = l_out_idx,
+                .becomes_effective = l_timestamp
+            };
+
+            dap_tsd_t *l_utxo_add_tsd = dap_tsd_create(DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_UTXO_BLOCKED_ADD, 
+                                                        &l_utxo_data, sizeof(utxo_block_add_t));
+            l_tsd_list = dap_list_append(l_tsd_list, l_utxo_add_tsd);
+            l_tsd_total_size += dap_tsd_size(l_utxo_add_tsd);
+
+            // Log before freeing l_utxo_str_copy (l_hash_str points into it)
+            log_it(L_INFO, "Added UTXO blocking: %s:%u%s", l_hash_str, l_out_idx, 
+                   l_timestamp ? " (delayed)" : "");
             DAP_DELETE(l_utxo_str_copy);
-            return -30;
+            l_arg_idx++;
         }
-        
-        if (dap_chain_hash_fast_from_str(l_hash_str, &l_tx_hash) != 0) {
-            dap_json_rpc_error_add(a_json_arr_reply, DAP_CHAIN_NODE_CLI_CMD_VALUES_PARSE_NET_CHAIN_ERR_FLAG_UNDEF,
-                                   "Invalid transaction hash in -utxo_blocked_add: %s", l_hash_str);
-            DAP_DELETE(l_utxo_str_copy);
-            return -31;
-        }
-        
-        l_out_idx = (uint32_t)atoi(l_idx_str);
-        if (l_time_str) {
-            l_timestamp = (dap_time_t)atoll(l_time_str);
-        }
-        
-        // Create TSD section
-        typedef struct {
-            dap_chain_hash_fast_t tx_hash;
-            uint32_t out_idx;
-            dap_time_t becomes_effective;  // Delayed activation timestamp (0 = immediate)
-        } DAP_ALIGN_PACKED utxo_block_add_t;
-        
-        utxo_block_add_t l_utxo_data = {
-            .tx_hash = l_tx_hash,
-            .out_idx = l_out_idx,
-            .becomes_effective = l_timestamp
-        };
-        
-        dap_tsd_t *l_utxo_add_tsd = dap_tsd_create(DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_UTXO_BLOCKED_ADD, 
-                                                    &l_utxo_data, sizeof(utxo_block_add_t));
-        l_tsd_list = dap_list_append(l_tsd_list, l_utxo_add_tsd);
-        l_tsd_total_size += dap_tsd_size(l_utxo_add_tsd);
-        
-        // Log before freeing l_utxo_str_copy (l_hash_str points into it)
-        log_it(L_INFO, "Added UTXO blocking: %s:%u%s", l_hash_str, l_out_idx, 
-               l_timestamp ? " (delayed)" : "");
-        DAP_DELETE(l_utxo_str_copy);
     }
     
-    // Process -utxo_blocked_remove
-    if (l_utxo_blocked_remove) {
-        // Parse format: tx_hash:out_idx[:timestamp]
-        dap_chain_hash_fast_t l_tx_hash = {};
-        uint32_t l_out_idx = 0;
-        dap_time_t l_timestamp = 0;
-        
-        char *l_utxo_str_copy = dap_strdup(l_utxo_blocked_remove);
-        char *l_saveptr = NULL;
-        char *l_hash_str = strtok_r(l_utxo_str_copy, ":", &l_saveptr);
-        char *l_idx_str = l_hash_str ? strtok_r(NULL, ":", &l_saveptr) : NULL;
-        char *l_time_str = l_idx_str ? strtok_r(NULL, ":", &l_saveptr) : NULL;
-        
-        if (!l_hash_str || !l_idx_str) {
-            dap_json_rpc_error_add(a_json_arr_reply, DAP_CHAIN_NODE_CLI_CMD_VALUES_PARSE_NET_CHAIN_ERR_FLAG_UNDEF,
-                                   "Invalid UTXO format for -utxo_blocked_remove. Expected: tx_hash:out_idx[:timestamp]");
+    // Process ALL -utxo_blocked_remove parameters (iterate to handle multiple occurrences)
+    {
+        int l_arg_idx = 0;
+        const char *l_utxo_val = NULL;
+        while ((l_arg_idx = dap_cli_server_cmd_find_option_val(a_argv, l_arg_idx, a_argc,
+                                                              "-utxo_blocked_remove", &l_utxo_val)) > 0) {
+            // Parse format: tx_hash:out_idx[:timestamp]
+            dap_chain_hash_fast_t l_tx_hash = {};
+            uint32_t l_out_idx = 0;
+            dap_time_t l_timestamp = 0;
+
+            char *l_utxo_str_copy = dap_strdup(l_utxo_val);
+            char *l_saveptr = NULL;
+            char *l_hash_str = strtok_r(l_utxo_str_copy, ":", &l_saveptr);
+            char *l_idx_str = l_hash_str ? strtok_r(NULL, ":", &l_saveptr) : NULL;
+            char *l_time_str = l_idx_str ? strtok_r(NULL, ":", &l_saveptr) : NULL;
+
+            if (!l_hash_str || !l_idx_str) {
+                dap_json_rpc_error_add(a_json_arr_reply, DAP_CHAIN_NODE_CLI_CMD_VALUES_PARSE_NET_CHAIN_ERR_FLAG_UNDEF,
+                                       "Invalid UTXO format for -utxo_blocked_remove. Expected: tx_hash:out_idx[:timestamp]");
+                DAP_DELETE(l_utxo_str_copy);
+                return -32;
+            }
+
+            if (dap_chain_hash_fast_from_str(l_hash_str, &l_tx_hash) != 0) {
+                dap_json_rpc_error_add(a_json_arr_reply, DAP_CHAIN_NODE_CLI_CMD_VALUES_PARSE_NET_CHAIN_ERR_FLAG_UNDEF,
+                                       "Invalid transaction hash in -utxo_blocked_remove: %s", l_hash_str);
+                DAP_DELETE(l_utxo_str_copy);
+                return -33;
+            }
+
+            l_out_idx = (uint32_t)atoi(l_idx_str);
+            if (l_time_str) {
+                l_timestamp = (dap_time_t)atoll(l_time_str);
+            }
+
+            // Create TSD section
+            typedef struct {
+                dap_chain_hash_fast_t tx_hash;
+                uint32_t out_idx;
+                dap_time_t becomes_unblocked;  // Delayed unblocking timestamp (0 = immediate)
+            } DAP_ALIGN_PACKED utxo_block_remove_t;
+
+            utxo_block_remove_t l_utxo_data = {
+                .tx_hash = l_tx_hash,
+                .out_idx = l_out_idx,
+                .becomes_unblocked = l_timestamp
+            };
+
+            dap_tsd_t *l_utxo_remove_tsd = dap_tsd_create(DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_UTXO_BLOCKED_REMOVE, 
+                                                           &l_utxo_data, sizeof(utxo_block_remove_t));
+            l_tsd_list = dap_list_append(l_tsd_list, l_utxo_remove_tsd);
+            l_tsd_total_size += dap_tsd_size(l_utxo_remove_tsd);
+
+            // Log before freeing l_utxo_str_copy (l_hash_str points into it), as
+            // in the -utxo_blocked_add branch above
+            log_it(L_INFO, "Added UTXO unblocking: %s:%u%s", l_hash_str, l_out_idx,
+                   l_timestamp ? " (delayed)" : "");
             DAP_DELETE(l_utxo_str_copy);
-            return -32;
+            l_arg_idx++;
         }
-        
-        if (dap_chain_hash_fast_from_str(l_hash_str, &l_tx_hash) != 0) {
-            dap_json_rpc_error_add(a_json_arr_reply, DAP_CHAIN_NODE_CLI_CMD_VALUES_PARSE_NET_CHAIN_ERR_FLAG_UNDEF,
-                                   "Invalid transaction hash in -utxo_blocked_remove: %s", l_hash_str);
-            DAP_DELETE(l_utxo_str_copy);
-            return -33;
-        }
-        
-        l_out_idx = (uint32_t)atoi(l_idx_str);
-        if (l_time_str) {
-            l_timestamp = (dap_time_t)atoll(l_time_str);
-        }
-        
-        // Create TSD section
-        typedef struct {
-            dap_chain_hash_fast_t tx_hash;
-            uint32_t out_idx;
-            dap_time_t becomes_unblocked;  // Delayed unblocking timestamp (0 = immediate)
-        } DAP_ALIGN_PACKED utxo_block_remove_t;
-        
-        utxo_block_remove_t l_utxo_data = {
-            .tx_hash = l_tx_hash,
-            .out_idx = l_out_idx,
-            .becomes_unblocked = l_timestamp
-        };
-        
-        dap_tsd_t *l_utxo_remove_tsd = dap_tsd_create(DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_UTXO_BLOCKED_REMOVE, 
-                                                       &l_utxo_data, sizeof(utxo_block_remove_t));
-        l_tsd_list = dap_list_append(l_tsd_list, l_utxo_remove_tsd);
-        l_tsd_total_size += dap_tsd_size(l_utxo_remove_tsd);
-        
-        // Log before freeing l_utxo_str_copy (l_hash_str points into it), as
-        // in the -utxo_blocked_add branch above
-        log_it(L_INFO, "Added UTXO unblocking: %s:%u%s", l_hash_str, l_out_idx,
-               l_timestamp ? " (delayed)" : "");
-        DAP_DELETE(l_utxo_str_copy);
     }
     
     // Process -utxo_blocked_clear
@@ -8207,6 +8413,7 @@ static int _cmd_tx_cond_unspent_find(int a_argc, char **a_argv, void **a_json_ar
             json_object *l_jobj_remain = json_object_new_object();
             json_object_object_add(l_jobj_remain, "coins", json_object_new_string(l_remain_coins_str));
             json_object_object_add(l_jobj_remain, "datoshi", json_object_new_string(l_remain_datoshi_str));
+            DAP_DEL_MULTY(l_remain_coins_str, l_remain_datoshi_str);
             json_object *l_jobj_tx = json_object_new_object();
             json_object_object_add(l_jobj_tx, "hash", json_object_new_string(l_hash_str));
             json_object_object_add(l_jobj_tx, "remain", l_jobj_remain);
@@ -8266,6 +8473,7 @@ static int _cmd_tx_cond_unspent_find(int a_argc, char **a_argv, void **a_json_ar
             json_object *l_jobj_remain = json_object_new_object();
             json_object *l_jobj_remain_coins = json_object_new_string(l_remain_coins_str);
             json_object *l_jobj_remain_datoshi = json_object_new_string(l_remain_datoshi_str);
+            DAP_DEL_MULTY(l_remain_coins_str, l_remain_datoshi_str);
             json_object_object_add(l_jobj_remain, "coins", l_jobj_remain_coins);
             json_object_object_add(l_jobj_remain, "datoshi", l_jobj_remain_datoshi);
             json_object *l_jobj_native_ticker = json_object_new_string(l_native_ticker);
@@ -8284,6 +8492,7 @@ static int _cmd_tx_cond_unspent_find(int a_argc, char **a_argv, void **a_json_ar
     json_object *l_jobj_total = json_object_new_object();
     json_object *l_jobj_total_datoshi = json_object_new_string(l_total_datoshi_str);
     json_object *l_jobj_total_coins = json_object_new_string(l_total_coins_str);
+    DAP_DEL_MULTY(l_total_coins_str, l_total_datoshi_str);
     json_object *l_jobj_native_ticker = json_object_new_string(l_native_ticker);
     json_object_object_add(l_jobj_total, "datoshi", l_jobj_total_datoshi);
     json_object_object_add(l_jobj_total, "coins", l_jobj_total_coins);
@@ -8834,7 +9043,7 @@ int com_tx_create(int a_argc, char **a_argv, void **a_json_arr_reply, UNUSED_ARG
     const char *l_emission_hash_str = NULL;
     const char *l_cert_str = NULL;
     const char *l_time_str = NULL;
-    const char *l_arbitrage_str = NULL;
+    const char *l_from_addr_str = NULL;
     bool l_is_arbitrage = false;
     dap_cert_t *l_cert = NULL;
     dap_enc_key_t *l_priv_key = NULL;
@@ -8864,6 +9073,7 @@ int com_tx_create(int a_argc, char **a_argv, void **a_json_arr_reply, UNUSED_ARG
     size_t l_addr_el_count = 0;
     size_t l_value_el_count = 0;
     dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-from_wallet", &l_from_wallet_name);
+    dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-from_addr", &l_from_addr_str);
     dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-wallet_fee", &l_wallet_fee_name);
     dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-from_emission", &l_emission_hash_str);
     dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-chain_emission", &l_emission_chain_name);
@@ -8875,7 +9085,7 @@ int com_tx_create(int a_argc, char **a_argv, void **a_json_arr_reply, UNUSED_ARG
     dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-lock_before", &l_time_str);
     
     // Check for arbitrage flag
-    l_is_arbitrage = dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-arbitrage", &l_arbitrage_str);
+    l_is_arbitrage = dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-arbitrage", NULL);
 
 
     if(l_tx_num_str)
@@ -8894,8 +9104,73 @@ int com_tx_create(int a_argc, char **a_argv, void **a_json_arr_reply, UNUSED_ARG
         return DAP_CHAIN_NODE_CLI_COM_TX_CREATE_REQUIRE_FEE_IS_UINT256;
     }
 
+    // Cert-only arbitrage: tx_create -arbitrage -from_addr <addr> -token <tok> -value <val> -certs <cert> [-fee <fee>]
+    if (l_is_arbitrage && l_from_addr_str && !l_from_wallet_name && !l_emission_hash_str) {
+        if (!l_certs_str) {
+            dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_TX_CREATE_CAN_NOT_CREATE_TRANSACTION,
+                                   "Arbitrage with -from_addr requires -certs parameter (arbitrator certificates)");
+            return DAP_CHAIN_NODE_CLI_COM_TX_CREATE_CAN_NOT_CREATE_TRANSACTION;
+        }
+        dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-token", &l_token_ticker);
+        dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-value", &l_value_str);
+        if (!l_token_ticker || !l_value_str) {
+            dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_TX_CREATE_CAN_NOT_CREATE_TRANSACTION,
+                                   "Arbitrage requires -token and -value parameters");
+            return DAP_CHAIN_NODE_CLI_COM_TX_CREATE_CAN_NOT_CREATE_TRANSACTION;
+        }
+        if (!dap_ledger_token_ticker_check(l_net->pub.ledger, l_token_ticker)) {
+            dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_TX_CREATE_TOKEN_NOT_DECLARATED_IN_NET,
+                                   "Ticker '%s' is not declared on network '%s'", l_token_ticker, l_net_name);
+            return DAP_CHAIN_NODE_CLI_COM_TX_CREATE_TOKEN_NOT_DECLARATED_IN_NET;
+        }
+        dap_chain_addr_t *l_target_addr = dap_chain_addr_from_str(l_from_addr_str);
+        if (!l_target_addr || dap_chain_addr_check_sum(l_target_addr)) {
+            dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_TX_CREATE_SOURCE_ADDRESS_INVALID,
+                                   "Invalid target address in -from_addr: %s", l_from_addr_str);
+            DAP_DEL_Z(l_target_addr);
+            return DAP_CHAIN_NODE_CLI_COM_TX_CREATE_SOURCE_ADDRESS_INVALID;
+        }
+        uint256_t l_arb_value = dap_chain_balance_scan(l_value_str);
+        if (IS_ZERO_256(l_arb_value)) {
+            dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_TX_CREATE_REQUIRE_PARAMETER_VALUE_OR_INVALID_FORMAT_VALUE,
+                                   "Invalid -value for arbitrage");
+            DAP_DELETE(l_target_addr);
+            return DAP_CHAIN_NODE_CLI_COM_TX_CREATE_REQUIRE_PARAMETER_VALUE_OR_INVALID_FORMAT_VALUE;
+        }
+        dap_chain_t *l_arb_chain = l_chain_name
+            ? dap_chain_net_get_chain_by_name(l_net, l_chain_name)
+            : dap_chain_net_get_default_chain_by_chain_type(l_net, CHAIN_TYPE_TX);
+        if (!l_arb_chain) {
+            dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_TX_CREATE_NOT_FOUND_CHAIN,
+                                   "Chain not found");
+            DAP_DELETE(l_target_addr);
+            return DAP_CHAIN_NODE_CLI_COM_TX_CREATE_NOT_FOUND_CHAIN;
+        }
+        char *l_tx_hash_str = dap_chain_arbitrage_cli_create(
+            l_arb_chain, l_net, l_target_addr, l_token_ticker,
+            l_arb_value, l_value_fee, l_hash_out_type, l_certs_str,
+            (json_object **)a_json_arr_reply);
+        DAP_DELETE(l_target_addr);
+        {
+            json_object *l_jobj_result = json_object_new_object();
+            int l_ret;
+            if (l_tx_hash_str) {
+                json_object_object_add(l_jobj_result, "transfer", json_object_new_string("Ok"));
+                json_object_object_add(l_jobj_result, "hash", json_object_new_string(l_tx_hash_str));
+                DAP_DELETE(l_tx_hash_str);
+                l_ret = DAP_CHAIN_NODE_CLI_COM_TX_CREATE_OK;
+            } else {
+                json_object_object_add(l_jobj_result, "transfer", json_object_new_string("False"));
+                l_ret = DAP_CHAIN_NODE_CLI_COM_TX_CREATE_CAN_NOT_CREATE_TRANSACTION;
+            }
+            json_object_array_add(*a_json_arr_reply, l_jobj_result);
+            return l_ret;
+        }
+    }
+
     if((!l_from_wallet_name && !l_emission_hash_str)||(l_from_wallet_name && l_emission_hash_str)) {
-        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_TX_CREATE_REQUIRE_PARAMETER_FROM_WALLET_OR_FROM_EMISSION, "tx_create requires one of parameters '-from_wallet' or '-from_emission'");
+        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_TX_CREATE_REQUIRE_PARAMETER_FROM_WALLET_OR_FROM_EMISSION,
+                               "tx_create requires one of parameters '-from_wallet', '-from_emission', or '-arbitrage -from_addr'");
         return DAP_CHAIN_NODE_CLI_COM_TX_CREATE_REQUIRE_PARAMETER_FROM_WALLET_OR_FROM_EMISSION;
     }
 
@@ -9503,6 +9778,36 @@ int com_tx_history(int a_argc, char ** a_argv, void **a_str_reply, int a_version
                                 " You can set default datum type in chain configuration file", l_net_str);
         return DAP_CHAIN_NODE_CLI_COM_TX_HISTORY_CHAIN_PARAM_ERR;
     }
+    // Serialized-reply cache: address and '-all' histories are served from it between
+    // blocks; the atom callback invalidates the class on every accepted block.
+    char l_th_cache_key[768] = {0};
+    if (l_addr && l_addr->addr_type != DAP_CHAIN_ADDR_TYPE_SHARED) {
+        snprintf(l_th_cache_key, sizeof(l_th_cache_key), "%s|%s|%s|addr|%zu|%zu|%d|%d|%s|%s|%s|%d",
+                 dap_chain_addr_to_str_static(l_addr), l_net->pub.name, l_chain->name,
+                 l_limit, l_offset, l_head ? 1 : 0, l_brief ? 1 : 0,
+                 l_tx_srv_str ? l_tx_srv_str : "-", l_tx_act_str ? l_tx_act_str : "-",
+                 l_hash_out_type, a_version);
+    } else if (!l_addr && l_is_tx_all) {
+        // Pages wholly inside the already-indexed history are stable: new blocks
+        // append after them and their tx_num does not move. Only the tail page
+        // (or an unlimited listing) depends on the tip and is invalidated per block.
+        size_t l_total = l_chain->callback_count_tx(l_chain);
+        bool l_covers_tip = (l_limit == 0 || l_offset + l_limit >= l_total);
+        snprintf(l_th_cache_key, sizeof(l_th_cache_key), "%s|%s|%s|%zu|%zu|%d|%d|%s|%s|%s|%d",
+                 l_covers_tip ? "all-tip" : "all-hist",
+                 l_net->pub.name, l_chain->name, l_limit, l_offset, l_head ? 1 : 0, l_brief ? 1 : 0,
+                 l_tx_srv_str ? l_tx_srv_str : "-", l_tx_act_str ? l_tx_act_str : "-",
+                 l_hash_out_type, a_version);
+    }
+    if (l_th_cache_key[0]) {
+        char *l_th_hit = dap_rpc_cache_get(dap_rpc_cache_class_get("tx_history"), l_th_cache_key, NULL);
+        if (l_th_hit) {
+            if (l_addr)
+                DAP_DELETE(l_addr);
+            dap_cli_cmd_reply_set_raw_json(l_th_hit);
+            return DAP_CHAIN_NODE_CLI_COM_TX_HISTORY_OK;
+        }
+    }
     // response
     json_object * json_obj_out = NULL;
     if (l_tx_hash_str) {
@@ -9538,6 +9843,20 @@ int com_tx_history(int a_argc, char ** a_argv, void **a_str_reply, int a_version
         return DAP_CHAIN_NODE_CLI_COM_TX_HISTORY_OK;
     } else if (l_addr) {
         // history addr and wallet
+        // In wallets_cache=all mode the per-address history is served from
+        // the cache; without it dap_db_history_addr() walks the whole chain.
+        // While the cache is still being built that walk would run for every
+        // such request, so refuse with "index warming" (503 + Retry-After).
+        if (dap_chain_wallet_cache_cold_reply_unavailable()) {
+            char l_reason[128] = "";
+            if (!dap_chain_wallet_cache_is_warm(l_net->pub.id, l_reason, sizeof(l_reason))) {
+                dap_cli_cmd_reply_set_unavailable(5);
+                dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_TX_HISTORY_INDEX_WARMING,
+                                       "Address history index is warming up, retry later: %s", l_reason);
+                DAP_DELETE(l_addr);
+                return DAP_CHAIN_NODE_CLI_COM_TX_HISTORY_INDEX_WARMING;
+            }
+        }
         json_object * json_obj_summary = json_object_new_object();
         if (!json_obj_summary) {
             return DAP_CHAIN_NODE_CLI_COM_TX_HISTORY_MEMORY_ERR;
@@ -9552,6 +9871,11 @@ int com_tx_history(int a_argc, char ** a_argv, void **a_str_reply, int a_version
         }        
         json_object_array_add(*a_json_arr_reply, json_obj_out);        
         json_object_array_add(*a_json_arr_reply, json_obj_summary);
+        if (l_th_cache_key[0] && dap_rpc_cache_is_enabled()) {
+            const char *l_th_ser = json_object_to_json_string_ext(*a_json_arr_reply, JSON_C_TO_STRING_PLAIN);
+            if (l_th_ser)
+                dap_rpc_cache_put(dap_rpc_cache_class_get("tx_history"), l_th_cache_key, l_th_ser, 0);
+        }
         DAP_DELETE(l_addr);
         return DAP_CHAIN_NODE_CLI_COM_TX_HISTORY_OK;        
     } else if (l_is_tx_all) {
@@ -9570,6 +9894,11 @@ int com_tx_history(int a_argc, char ** a_argv, void **a_str_reply, int a_version
 
         json_object_array_add(*a_json_arr_reply, json_arr_history_all);
         json_object_array_add(*a_json_arr_reply, json_obj_summary);
+        if (l_th_cache_key[0] && dap_rpc_cache_is_enabled()) {
+            const char *l_th_ser = json_object_to_json_string_ext(*a_json_arr_reply, JSON_C_TO_STRING_PLAIN);
+            if (l_th_ser)
+                dap_rpc_cache_put(dap_rpc_cache_class_get("tx_history"), l_th_cache_key, l_th_ser, 0);
+        }
         return DAP_CHAIN_NODE_CLI_COM_TX_HISTORY_OK;
     } else if (l_is_tx_count) {
         json_object * json_count_obj= json_object_new_object();
@@ -9595,20 +9924,34 @@ int com_stats(int argc, char **a_argv, void **a_str_reply, int a_version)
 {
     json_object **a_json_arr_reply = (json_object **)a_str_reply;
     enum {
-        CMD_NONE, CMD_STATS_CPU
+        CMD_NONE, CMD_STATS_CPU, CMD_STATS_CACHE
     };
     int arg_index = 1;
     int cmd_num = CMD_NONE;
     // find  add parameter ('cpu')
     if (dap_cli_server_cmd_find_option_val(a_argv, arg_index, dap_min(argc, arg_index + 1), "cpu", NULL)) {
         cmd_num = CMD_STATS_CPU;
+    } else if (dap_cli_server_cmd_find_option_val(a_argv, arg_index, dap_min(argc, arg_index + 1), "cache", NULL)) {
+        cmd_num = CMD_STATS_CACHE;
     }
     switch (cmd_num) {
     case CMD_NONE:
     default:
         dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR,
-                        "format of command: stats cpu");
+                        "format of command: stats cpu | stats cache");
         return -DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR;
+    case CMD_STATS_CACHE: {
+        char l_buf[4096] = {0};
+        dap_rpc_cache_stats(l_buf, sizeof(l_buf));
+        // JSON replies are collected through a_json_arr_reply (the executor serializes
+        // that tree); dap_cli_server_cmd_set_reply_text() would replace it with a plain
+        // string and the serializer would dereference it as an object.
+        json_object *l_obj_cache = json_object_new_object();
+        json_object_object_add(l_obj_cache, a_version == 1 ? "RPC cache" : "rpc_cache",
+                               json_object_new_string(l_buf));
+        json_object_array_add(*a_json_arr_reply, l_obj_cache);
+        break;
+    }
     case CMD_STATS_CPU:
 #if (defined DAP_OS_UNIX) || (defined __WIN32)
     {
@@ -9641,6 +9984,129 @@ int com_stats(int argc, char **a_argv, void **a_str_reply, int a_version)
 #endif // DAP_OS_UNIX
     }
     return DAP_CHAIN_NODE_CLI_COM_STATS_OK;
+}
+
+/**
+ * @brief com_chain_cache
+ * chain cache show | verify | save | drop state|rpc [-net N] [-chain C] [-class name|all]
+ * Manages the chain-state layer (block cache/sidecar/datum index) as opposed to
+ * 'stats cache', which reports the serialized RPC reply cache.
+ */
+int com_chain_cache(int a_argc, char **a_argv, void **a_str_reply, int a_version)
+{
+    json_object **a_json_arr_reply = (json_object **)a_str_reply;
+    // The CLI passes a text buffer for commands missing from the JSON command
+    // list: dereferencing the NULL array there was a live SEGV.
+    if (!a_json_arr_reply || !*a_json_arr_reply) {
+        log_it(L_WARNING, "chain cache: the command is not in the CLI JSON command list, "
+                          "add it to s_json_cmds_build()");
+        return -1;
+    }
+    int arg_index = 1;
+    if (a_argc < 3 || dap_strcmp(a_argv[1], "cache")) {
+        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR,
+                "format of command: chain cache { show | verify | save | drop state|rpc } "
+                "-net <net> [-chain <chain>] [-class <name|all>]");
+        return -DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR;
+    }
+    const char *l_sub = a_argv[2];
+    const char *l_drop_what = NULL;
+    if (!dap_strcmp(l_sub, "drop")) {
+        if (a_argc < 4) {
+            dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR,
+                    "chain cache drop requires 'state' or 'rpc'");
+            return -DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR;
+        }
+        l_drop_what = a_argv[3];
+        arg_index = 3;
+    } else if (dap_strcmp(l_sub, "show") && dap_strcmp(l_sub, "verify")
+            && dap_strcmp(l_sub, "save") && dap_strcmp(l_sub, "rebuild")) {
+        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR,
+                "unknown chain cache subcommand '%s'", l_sub);
+        return -DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR;
+    }
+    const char *l_net_name = NULL, *l_chain_name = NULL, *l_class = NULL;
+    dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-net", &l_net_name);
+    dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-chain", &l_chain_name);
+    dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-class", &l_class);
+
+    // Destructive subcommands are administrative: they change live state and are
+    // not published to non-loopback callers (they are not in allowed_cmd).
+    bool l_manage = !dap_strcmp(l_sub, "rebuild")
+            || (l_drop_what && (!dap_strcmp(l_drop_what, "state") || !dap_strcmp(l_drop_what, "datums")));
+    if (l_manage && !dap_config_get_item_bool_default(g_config, "chain_cache", "allow_management", false)) {
+        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR,
+                "chain cache %s is disabled: set [chain_cache] allow_management=true", l_sub);
+        return -DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR;
+    }
+    if (!dap_strcmp(l_sub, "rebuild")
+            && dap_cli_server_cmd_check_option(a_argv, arg_index, a_argc, "-yes") == -1) {
+        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR,
+                "chain cache rebuild re-applies every block; confirm with '-yes'");
+        return -DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR;
+    }
+    // RPC-class drop does not need a network/chain.
+    if (l_drop_what && !dap_strcmp(l_drop_what, "rpc")) {
+        if (l_class && dap_strcmp(l_class, "all"))
+            dap_rpc_cache_invalidate_name(l_class);
+        else
+            dap_rpc_cache_invalidate_all();
+        char l_buf[128];
+        snprintf(l_buf, sizeof(l_buf), "rpc reply cache dropped: %s",
+                 l_class ? l_class : "all");
+        json_object *l_obj = json_object_new_object();
+        json_object_object_add(l_obj, a_version == 1 ? "RPC cache" : "rpc_cache",
+                               json_object_new_string(l_buf));
+        json_object_array_add(*a_json_arr_reply, l_obj);
+        return 0;
+    }
+    if (!l_net_name) {
+        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR,
+                "chain cache %s requires '-net <net>'", l_sub);
+        return -DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR;
+    }
+    dap_chain_net_t *l_net = dap_chain_net_by_name(l_net_name);
+    if (!l_net) {
+        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR,
+                "network '%s' not found", l_net_name);
+        return -DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR;
+    }
+    dap_chain_t *l_chain = l_chain_name
+            ? dap_chain_net_get_chain_by_name(l_net, l_chain_name)
+            : dap_chain_net_get_default_chain_by_chain_type(l_net, CHAIN_TYPE_TX);
+    if (!l_chain) {
+        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR,
+                "chain not found (net %s, chain %s)", l_net_name, l_chain_name ? l_chain_name : "default");
+        return -DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR;
+    }
+    char l_buf[4096] = {0};
+    int l_rc;
+    if (!dap_strcmp(l_sub, "show"))
+        l_rc = dap_chain_cs_blocks_state_info(l_chain, l_buf, sizeof(l_buf));
+    else if (!dap_strcmp(l_sub, "verify"))
+        l_rc = dap_chain_cs_blocks_state_verify(l_chain, l_buf, sizeof(l_buf));
+    else if (!dap_strcmp(l_sub, "save"))
+        l_rc = dap_chain_cs_blocks_state_flush(l_chain);
+    else if (!dap_strcmp(l_drop_what, "state"))
+        l_rc = dap_chain_cs_blocks_state_drop(l_chain);
+    else if (!dap_strcmp(l_drop_what, "datums"))
+        l_rc = dap_chain_cs_blocks_state_drop_datums(l_chain);
+    else if (!dap_strcmp(l_sub, "rebuild"))
+        l_rc = dap_chain_cs_blocks_state_rebuild(l_chain);
+    else {
+        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR,
+                "chain cache drop supports 'state' or 'rpc'");
+        return -DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR;
+    }
+    if (!l_buf[0])
+        snprintf(l_buf, sizeof(l_buf), "%s %s/%s: %s", l_sub, l_net->pub.name, l_chain->name,
+                 l_rc == -2 && !dap_strcmp(l_sub, "save")
+                    ? "no index open yet (chain scan has not started)" : l_rc ? "failed" : "ok");
+    json_object *l_obj = json_object_new_object();
+    json_object_object_add(l_obj, a_version == 1 ? "Chain cache" : "chain_cache",
+                           json_object_new_string(l_buf));
+    json_object_array_add(*a_json_arr_reply, l_obj);
+    return l_rc ? -DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR : 0;
 }
 
 /**
@@ -10935,7 +11401,12 @@ int com_policy(int argc, char **argv, void **reply, int a_version) {
             return -17;
         }
     } else {
-        l_policy_num = strtoull(l_num_str, NULL, 10);
+        // Accept "0x..." as well as decimal: the registry documents its numbers in
+        // hex (DAP_CHAIN_POLICY_* = 0xN) and policy list/find print them that way, so
+        // an operator copying "0xB" from the docs must not silently get 0 (which the
+        // next check would reject as "should be not equal 0") or, worse, an unrelated
+        // number.
+        l_policy_num = strtoull(l_num_str, NULL, 0);
         if (!l_policy_num) {
             dap_json_rpc_error_add(*a_json_arr_reply, -16, "Policy num sould be not equal 0");
             return -16;
@@ -10945,7 +11416,19 @@ int com_policy(int argc, char **argv, void **reply, int a_version) {
     if (l_cmd == CMD_FIND) {
         json_object *l_answer = dap_chain_policy_activate_json_collect(l_net->pub.id, l_policy_num);
         if (l_answer) {
+            // "active" is retained for compatibility but compares the node's WALL
+            // clock, which is what dap_chain_policy_is_activated() uses - it can
+            // disagree with what the validators actually enforce. The rule itself
+            // compares against the ledger's blockchain time, so report that verdict
+            // as well and let callers use it to decide whether the rule is in force
+            // on the chain (and not just on this node's clock).
             json_object_object_add(l_answer, "active", json_object_new_string(dap_chain_policy_is_activated(l_net->pub.id, l_policy_num) ? "true" : "false"));
+            dap_time_t l_ts_start = 0;
+            bool l_has_policy = dap_chain_policy_get_ts_start(l_net->pub.id, l_policy_num, &l_ts_start);
+            dap_time_t l_chain_ts = l_net->pub.ledger ? dap_ledger_get_blockchain_time(l_net->pub.ledger) : 0;
+            json_object_object_add(l_answer, "active_by_chain_time",
+                                   json_object_new_string(l_has_policy && l_ts_start && l_ts_start <= l_chain_ts ? "true" : "false"));
+            json_object_object_add(l_answer, "chain_time", json_object_new_int64(l_chain_ts));
             json_object_array_add(*a_json_arr_reply, l_answer);
         } else {
             json_object_array_add(*a_json_arr_reply, json_object_new_string("Detailed information not exist"));

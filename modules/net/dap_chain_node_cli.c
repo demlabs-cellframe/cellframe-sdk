@@ -61,6 +61,65 @@ static int s_print_for_global_db(dap_json_rpc_response_t* response, char ** cmd_
 static int s_print_for_ledger_list(dap_json_rpc_response_t* response, char ** cmd_param, int cmd_cnt);
 
 
+// Per-subcommand cost classes for the CLI dispatcher's two inflight caps
+// (see dap_cli_server_cmd_heavy_check_t). HEAVY = may walk a whole chain,
+// ledger or address history; everything else stays in the regular class so
+// cheap queries are never queued behind a crawler.
+static bool s_cli_argv_has(int a_argc, char **a_argv, const char *a_opt)
+{
+    return dap_cli_server_cmd_check_option(a_argv, 1, a_argc, a_opt) >= 0;
+}
+
+static bool s_cli_subcmd_is(int a_argc, char **a_argv, const char *a_subcmd)
+{
+    return a_argc > 1 && a_argv[1] && !strcmp(a_argv[1], a_subcmd);
+}
+
+// wallet outputs: UTXO lookup by address - the ledger fallback on a cold
+// wallet cache is a full ledger scan. wallet info: balances only.
+static bool s_heavy_wallet(int a_argc, char **a_argv)
+{
+    return s_cli_subcmd_is(a_argc, a_argv, "outputs");
+}
+
+// Every tx_history form except a single "-tx <hash>" lookup and "-count"
+// walks a chain or an address history.
+static bool s_heavy_tx_history(int a_argc, char **a_argv)
+{
+    return !s_cli_argv_has(a_argc, a_argv, "-tx") && !s_cli_argv_has(a_argc, a_argv, "-count");
+}
+
+// mempool list re-verifies every datum it prints; dump/count/check are point reads.
+static bool s_heavy_mempool(int a_argc, char **a_argv)
+{
+    return s_cli_subcmd_is(a_argc, a_argv, "list");
+}
+
+// ledger list/event list iterate the whole ledger structures.
+static bool s_heavy_ledger(int a_argc, char **a_argv)
+{
+    return s_cli_argv_has(a_argc, a_argv, "list");
+}
+
+// tx_cond list/unspent_find/history scan conditional outputs.
+static bool s_heavy_tx_cond(int a_argc, char **a_argv)
+{
+    return s_cli_subcmd_is(a_argc, a_argv, "list") || s_cli_subcmd_is(a_argc, a_argv, "unspent_find")
+            || s_cli_subcmd_is(a_argc, a_argv, "history");
+}
+
+// token list walks every token with its history.
+static bool s_heavy_token(int a_argc, char **a_argv)
+{
+    return s_cli_subcmd_is(a_argc, a_argv, "list");
+}
+
+static bool s_heavy_always(int a_argc, char **a_argv)
+{
+    (void)a_argc; (void)a_argv;
+    return true;
+}
+
 /**
  * @brief dap_chain_node_cli_init
  * Initialization of the server side of the interaction
@@ -368,13 +427,14 @@ int dap_chain_node_cli_init(dap_config_t * g_config)
 
     // Transaction commands
     dap_cli_server_cmd_add ("tx_create", com_tx_create, NULL, "Make transaction",
-            "tx_create -net <net_name> [-chain <chain_name>] -value <value> -token <token_ticker> [-to_addr <addr>] [-arbitrage] [-lock_before <unlock_time>] "
-            "{-from_wallet <wallet_name> | -from_emission <emission_hash> {-cert <cert_name> | -wallet_fee <wallet_name>}} -fee <value> [-certs <certs>]\n"
+            "tx_create -net <net_name> [-chain <chain_name>] -value <value> -token <token_ticker> [-to_addr <addr>] [-lock_before <unlock_time>] "
+            "{-from_wallet <wallet_name> | -from_emission <emission_hash> {-cert <cert_name> | -wallet_fee <wallet_name>}} -fee <value>\n"
+            "tx_create -net <net_name> [-chain <chain_name>] -arbitrage -from_addr <addr> -token <token_ticker> -value <value> -certs <cert_names> -fee <fee>\n"
             "OPTIONS:\n"
-            "  -arbitrage: Create arbitrage transaction (requires token owner signature, bypasses UTXO blocking)\n"
-            "              For arbitrage: -to_addr is optional and ignored, all outputs go to network fee address\n"
-            "  -certs: Comma-separated certificate names for arbitrage transactions\n"
-            "  -wallet_fee: Wallet for fee payment\n");
+            "  -arbitrage: Create arbitrage transaction (token owner operation, bypasses UTXO blocking)\n"
+            "              Requires -from_addr (target address to claim UTXOs from) and -certs (owner certificates).\n"
+            "              All outputs go to network fee address. Cannot be used with -from_wallet or -from_emission.\n"
+            "  -wallet_fee: Wallet for fee payment when using -from_emission (not used with -from_wallet)\n");
     dap_cli_server_cmd_add ("tx_create_json", com_tx_create_json, NULL, "Make transaction",
                 "tx_create_json -net <net_name> [-chain <chain_name>] -json <json_file_path>\n" );
     dap_cli_server_cmd_add ("mempool_add", com_mempool_add, NULL, "Make transaction and put that to mempool",
@@ -422,7 +482,11 @@ int dap_chain_node_cli_init(dap_config_t * g_config)
             "-group <group_name> -event_type <event_type> [-event_data <event_data>] [-fee <fee_value>] [-H <hex|base58>]\n"
             "ledger event key add -net <net_name> -hash <pkey_hash> -certs <certs_list>\n"
             "ledger event key remove -net <net_name> -hash <pkey_hash> -certs <certs_list>\n"
-            "ledger event key list -net <net_name> [-H <hex|base58>]\n");
+            "ledger event key list -net <net_name> [-H <hex|base58>]\n"
+            "ledger cache reset -net <net_name> [-reload]\n"
+            "\tClears the ledger cache of the network. The ledger is rebuilt on the next chain\n"
+            "\tload; -reload restarts the network right away. A snapshot-less local rescan\n"
+            "\tcannot complete - to heal a damaged ledger, resync the network from peers.\n");
 
     // Token info
     dap_cli_server_cmd_add("token", com_token, NULL, "Token info",
@@ -453,6 +517,8 @@ int dap_chain_node_cli_init(dap_config_t * g_config)
                 "print_log [ts_after <timestamp>] [limit <line_numbers>]\n" );
 
     // Statisticss
+    dap_cli_server_cmd_add("chain", com_chain_cache, NULL, "Chain state cache management",
+            "chain cache { show | verify | save | drop state|datums|rpc | rebuild -yes } -net <net> [-chain <chain>] [-class <name|all>] (drop state/datums and rebuild require [chain_cache] allow_management=true)");
     dap_cli_server_cmd_add("stats", com_stats, NULL, "Print statistics",
                 "stats cpu");
 
@@ -508,7 +574,7 @@ int dap_chain_node_cli_init(dap_config_t * g_config)
                 "policy activate - prepare policy activate decree\n"
                 "\t[execute] - used to create policy decree, otherwise show policy decree draft\n"
                 "\t-net <net_name>\n"
-                "\t-num <policy_num>\n"
+                "\t-num <policy_num> - decimal or 0x-prefixed hex (so rule 0xB may be given as 11 or 0xB)\n"
                 "\t[-ts_start <dd/mm/yy-H:M:S>] - date to start policy\n"
                 "\t[{\n\t\t-block_start <block_num> - block num to start policy\n"
                 "\t\t-chain <chain_name> - chain name to check blocks num\n\t}]\n"
@@ -516,17 +582,29 @@ int dap_chain_node_cli_init(dap_config_t * g_config)
                 "policy deactivate - prepare policy deactivate decree\n"
                 "\t[execute] - used to create policy decree, otherwise show policy decree draft\n"
                 "\t-net <net_name>\n"
-                "\t-num <num1[,num2,...,numN]> - deactivated policy list\n"
+                "\t-num <num1[,num2,...,numN]> - deactivated policy list (decimal or 0x-hex each)\n"
                 "\t-certs <cert1[,cert2,...,certN]> - list signing certs\n"
                 "policy find - find info about policy in net\n"
                 "\t-net <net_name>\n"
-                "\t-num <policy_num>\n"
+                "\t-num <policy_num> - decimal or 0x-prefixed hex\n"
+                "\t('active' here compares the node wall clock, while consensus compares\n"
+                "\t the ledger blockchain time - the two can disagree)\n"
                 "policy list - show all policies from table in net\n"
                 "\t-net <net_name>\n");
 
     // Exit - always last!
     dap_cli_server_cmd_add ("exit", com_exit, NULL, "Stop application and exit",
                 "exit\n" );
+
+    dap_cli_server_cmd_heavy_check_set("wallet", s_heavy_wallet);
+    dap_cli_server_cmd_heavy_check_set("tx_history", s_heavy_tx_history);
+    dap_cli_server_cmd_heavy_check_set("mempool", s_heavy_mempool);
+    dap_cli_server_cmd_heavy_check_set("ledger", s_heavy_ledger);
+    dap_cli_server_cmd_heavy_check_set("tx_cond", s_heavy_tx_cond);
+    dap_cli_server_cmd_heavy_check_set("token", s_heavy_token);
+    dap_cli_server_cmd_heavy_check_set("find", s_heavy_always);
+    dap_cli_server_cmd_heavy_check_set("gdb_export", s_heavy_always);
+
     dap_notify_srv_set_callback_new(dap_notify_new_client_send_info);
     return 0;
 }

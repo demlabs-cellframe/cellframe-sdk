@@ -38,6 +38,8 @@
 #include "dap_chain_datum_tx_items.h"
 #include "dap_chain_wallet_cache.h"
 #include "dap_chain_ledger.h"
+#include "dap_chain_ledger_snapshot.h"
+#include "dap_chain_state_cache.h"
 #include "dap_common.h"
 #include <stddef.h>
 #include <string.h>
@@ -154,9 +156,40 @@ typedef struct dex_pair_index {
                             *bids; // hh_pair_bucket: asks sorted rate ASC (best ask = head), bids rate DESC (best bid = head)
     uint256_t best_ask_snap,
               best_bid_snap; // snapshots of best prices before current block
+    uint64_t orders_ver;     // bumped on every order place/cancel/fill in this pair
     UT_hash_handle hh;
 } dex_pair_index_t;
 static dex_pair_index_t *s_dex_pair_index = NULL;
+
+// Tier-3 accelerator: the origin tx of an order is immutable once in the ledger, so its
+// (value, min_fill) pair is cached positive-only and bounded - a miss (unknown origin) is
+// retried on every request exactly as before, a hit saves the ledger rdlock + hash find.
+typedef struct dex_minfill_cache_entry {
+    dap_hash_fast_t root;
+    uint256_t value;
+    uint8_t pct;
+    UT_hash_handle hh;
+} dex_minfill_cache_entry_t;
+static dex_minfill_cache_entry_t *s_dex_minfill_cache;
+static pthread_mutex_t s_dex_minfill_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+#define DEX_MINFILL_CACHE_MAX 4096
+
+// Net-wide book mutation counter: bumped on every order place/cancel/fill of any pair. Serves
+// the validity check of the unfiltered `srv_dex orders` reply cache.
+static _Atomic(uint64_t) s_dex_orders_ver_global;
+
+// Current orders-book version of a pair (bumped on every order place/cancel/fill), for the
+// orders/orderbook reply caches. False when the pair is not whitelisted.
+static bool s_dex_orders_pair_version(const dex_pair_key_t *a_key, uint64_t *a_ver_out) {
+    pthread_rwlock_rdlock(&s_dex_cache_rwlock);
+    dex_pair_index_t *l_pb = NULL;
+    HASH_FIND(hh, s_dex_pair_index, a_key, DEX_PAIR_KEY_CMP_SIZE, l_pb);
+    if (a_ver_out)
+        *a_ver_out = l_pb ? l_pb->orders_ver : 0;
+    pthread_rwlock_unlock(&s_dex_cache_rwlock);
+    return l_pb != NULL;
+}
+
 
 typedef struct dex_net_fee_cache {
     dap_chain_net_id_t net_id;
@@ -173,6 +206,9 @@ static dex_net_fee_cache_t *s_dex_net_fee_tbl = NULL;
 // does not pass -limit. 0 still means "unlimited" inside the fetch helpers, so we
 // substitute a finite default here to avoid dumping the whole dataset.
 #define DEX_CLI_DEFAULT_LIMIT 1000
+// Upper bound for an explicitly requested -limit: a crawler can pass a huge
+// value and make the listing allocate/serialize the whole range.
+#define DEX_CLI_MAX_LIMIT 5000
 
 /** @brief FEE_SET / pct_divisor state for one network. Caller must hold s_dex_cache_rwlock. */
 static inline dex_net_fee_cache_t *s_dex_get_srv_fee(dap_chain_net_id_t a_net_id)
@@ -599,7 +635,16 @@ static uint64_t s_dex_history_bucket_sec = DAP_SEC_PER_DAY; // default bucket si
 // the node to materialize ~525k JSON objects (and re-scan the same daily storage bucket
 // once per candle), which is the dominant cause of transient heap blow-up -> swap -> RPC
 // stalls under crawler load (see cellframe_node_rpc_overload_research_2026_09, sec. 12).
+static DAP_INLINE int s_dex_clamp_user_limit(const char *a_limit_str, int a_limit) {
+    if (a_limit_str && a_limit > DEX_CLI_MAX_LIMIT)
+        return DEX_CLI_MAX_LIMIT;
+    return a_limit;
+}
+
 static uint32_t s_dex_history_max_candles = 5000;
+static bool s_dex_history_persist = true;       // [srv_dex] history_persist: journal events to GlobalDB
+static bool s_dex_journal_suppress = false;     // replaying the journal at load must not re-write it
+
 
 /** @brief Calculate percentage: result = a * b / (100 * 10^precision) */
 static inline uint256_t s_calc_pct(const uint256_t a, const uint64_t b, const uint8_t a_precision)
@@ -954,12 +999,14 @@ static inline int s_dex_pair_index_add(const dex_pair_key_t *a_key)
 /** @brief Remove order from all secondary indices (pair, seller, tail). */
 static void s_dex_indexes_remove(dex_order_cache_entry_t *a_entry)
 {
+    atomic_fetch_add_explicit(&s_dex_orders_ver_global, 1, memory_order_relaxed);
     // tail index
     if (a_entry->level.hh_tail.tbl)
         HASH_DELETE(level.hh_tail, s_dex_index_by_tail, a_entry);
     // pair index
     if (a_entry->pair_key_ptr) {
         dex_pair_index_t *pb = (dex_pair_index_t *)a_entry->pair_key_ptr;
+        ++pb->orders_ver;
         if ((a_entry->side_version & 0x1) == DEX_SIDE_ASK)
             HASH_DELETE(hh_pair_bucket, pb->asks, a_entry);
         else
@@ -1029,6 +1076,8 @@ static void s_dex_indexes_upsert(dex_pair_index_t *a_pair_idx, unsigned a_entry_
         s_dex_indexes_remove(l_replaced);
         DAP_DELETE(l_replaced);
     }
+    atomic_fetch_add_explicit(&s_dex_orders_ver_global, 1, memory_order_relaxed);
+    ++a_pair_idx->orders_ver;
     a_entry->seller_addr_ptr = &l_sb->seller_addr;
     if ((a_entry->side_version & 0x1) == DEX_SIDE_ASK)
         HASH_ADD_BYHASHVALUE_INORDER(hh_pair_bucket, a_pair_idx->asks, level.match.root, sizeof(a_entry->level.match.root),
@@ -3084,6 +3133,15 @@ typedef struct dex_event_rec {
     UT_hash_handle hh;                 // uthash in bucket
 } dex_event_rec_t;
 
+struct dap_chain_net;
+static void s_hist_journal_delete(struct dap_chain_net *a_net, const dex_pair_key_t *a_pair,
+                                  const dex_event_key_t *a_key, uint8_t a_flags);
+static void s_hist_journal_load(struct dap_chain_net *a_net);
+static void s_dex_history_append(dap_ledger_t *a_ledger, const dex_pair_key_t *a_pair, uint64_t a_ts, uint256_t a_rate,
+                                 uint256_t a_base, uint256_t a_quote, dap_hash_fast_t *a_tx_hash, dap_hash_fast_t *a_prev_hash,
+                                 const dap_hash_fast_t *a_order_root, const dap_chain_addr_t *a_seller_addr,
+                                 const dap_chain_addr_t *a_buyer_addr, uint8_t a_flags, uint8_t a_side);
+
 /*
  * Lite bucket: stores only timestamp and trade index.
  * OHLCV is computed on-the-fly from trade records during queries.
@@ -3125,6 +3183,10 @@ typedef struct dex_hist_order_idx {
  */
 typedef struct dex_hist_pair {
     dex_pair_key_t key;                // canonical BASE/QUOTE
+    struct dap_chain_net *pvt_journal_net; // net of the journal group (set on first append)
+    uint64_t orders_ver;               // bumped on every book mutation (order place/cancel/fill)
+    uint64_t events_ver;               // bumped on every history event add/remove (wrlock held);
+                                       // keyed validity for the serialized-reply cache
     dex_hist_bucket_t *buckets;        // uthash ts -> bucket
     dex_hist_trader_idx_t *seller_idx; // uthash by hh_seller -> seller trades
     dex_hist_trader_idx_t *buyer_idx;  // uthash by hh_buyer -> buyer trades
@@ -3404,6 +3466,7 @@ static dex_hist_order_idx_t *s_hist_indexes_append(dex_hist_bucket_t *a_bucket, 
 static void s_hist_indexes_remove(dex_hist_pair_t *a_pair, dex_hist_bucket_t *a_bucket, const dap_hash_fast_t *a_tx_hash,
                                   const dap_hash_fast_t *a_prev_tail)
 {
+    ++a_pair->events_ver;
     if (!a_pair || !a_bucket || !a_tx_hash)
         return;
     dex_event_key_t l_key = {.tx_hash = *a_tx_hash, .prev_tail = a_prev_tail ? *a_prev_tail : (dap_hash_fast_t){}};
@@ -3466,6 +3529,8 @@ static void s_hist_indexes_remove(dex_hist_pair_t *a_pair, dex_hist_bucket_t *a_
     }
     // Remove from bucket hash
     HASH_DELETE(hh, a_bucket->events_idx, l_rec);
+    if (s_dex_history_persist && !s_dex_journal_suppress && a_pair->pvt_journal_net)
+        s_hist_journal_delete(a_pair->pvt_journal_net, &a_pair->key, &l_key, l_rec->flags);
     DAP_DELETE(l_rec);
     // If bucket empty, remove it
     if (!HASH_COUNT(a_bucket->events_idx)) {
@@ -3635,9 +3700,18 @@ static inline bool s_history_check_flags(uint8_t a_rec_flags, uint8_t a_filter);
 static inline bool s_history_check_trade_flags(uint8_t a_rec_flags, uint8_t a_filter);
 
 /** @brief Compute OHLCV aggregation from single bucket's events. */
+typedef struct s_hist_totals_ctx {
+    uint256_t sum_base,
+              sum_quote,
+              last_price;
+    uint64_t last_ts;
+    uint64_t trades;      // matching events count (the foreach()'s return value)
+} s_hist_totals_ctx_t;
+
 static void s_calc_ohlcv_from_bucket(dex_hist_bucket_t *a_bucket, uint64_t a_ts_from, uint64_t a_ts_to,
                                      const dap_chain_addr_t *a_seller_filter, const dap_chain_addr_t *a_buyer_filter,
-                                     const dap_hash_fast_t *a_order_root, uint8_t a_filter_flags, dex_ohlcv_t *a_out)
+                                     const dap_hash_fast_t *a_order_root, uint8_t a_filter_flags, dex_ohlcv_t *a_out,
+                                     s_hist_totals_ctx_t *a_totals)
 {
     if (!a_bucket || !a_out)
         return;
@@ -3663,6 +3737,18 @@ static void s_calc_ohlcv_from_bucket(dex_hist_bucket_t *a_bucket, uint64_t a_ts_
         SUM_256_256(a_out->volume_base, l_rec->val_b_trade, &a_out->volume_base);
         SUM_256_256(a_out->volume_quote, l_quote, &a_out->volume_quote);
         ++a_out->trades;
+        // Single-pass support: the series walk covers every event of the window
+        // exactly once with these same filters, so the command totals ride
+        // along here instead of a second full scan per request.
+        if (a_totals) {
+            SUM_256_256(a_totals->sum_base, l_rec->val_b_trade, &a_totals->sum_base);
+            SUM_256_256(a_totals->sum_quote, l_quote, &a_totals->sum_quote);
+            ++a_totals->trades;
+            if ((l_rec->flags & DEX_OP_MARKET) && l_rec->ts > a_totals->last_ts) {
+                a_totals->last_ts = l_rec->ts;
+                a_totals->last_price = l_price;
+            }
+        }
         // OHLC: market trades only
         if (!(l_rec->flags & DEX_OP_MARKET))
             continue;
@@ -4015,6 +4101,136 @@ static inline int s_hist_cmp_ts_key(uint64_t a_ts_a, const dex_event_key_t *a_ka
 
 typedef bool (*s_hist_trade_visit_fn)(const dex_event_rec_t *a_rec, void *a_arg);
 
+/*
+ * Serialized-reply cache for the heaviest history views (ohlc/volume).
+ * Key: full request descriptor; validity: per-pair events_ver (bumped on every
+ * history event add/remove by the ledger notifier, so a new or rolled-back
+ * trade invalidates every cached window of that pair) + a TTL as a belt to the
+ * braces. Bounded by entries and bytes (LRU by last use). The crawler repeats
+ * identical windows/buckets around the clock, so a hit turns a full
+ * multi-bucket scan + 256-bit aggregation into a single json parse.
+ */
+typedef struct dex_reply_cache_entry {
+    char *key;
+    char *json;             // serialized full reply (owned)
+    uint64_t ver;           // pair events_ver at fill time
+    bool pair_exists;
+    uint64_t ts;            // last use (LRU) / insert time (TTL), nanotime sec
+    size_t json_len;
+    UT_hash_handle hh;
+} dex_reply_cache_entry_t;
+static dex_reply_cache_entry_t *s_dex_reply_cache;
+static pthread_mutex_t s_dex_reply_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static size_t s_dex_reply_cache_bytes = 0;
+static uint32_t s_dex_reply_cache_max_entries = 256;
+static uint64_t s_dex_reply_cache_max_bytes = 64ull << 20;
+static uint32_t s_dex_reply_cache_ttl_sec = 10;
+
+static bool s_dex_history_pair_version(const dex_pair_key_t *a_key, uint64_t *a_ver)
+{
+    pthread_rwlock_rdlock(&s_dex_cache_rwlock);
+    dex_hist_pair_t *l_pair = NULL;
+    HASH_FIND(hh, s_dex_history, a_key, DEX_PAIR_KEY_CMP_SIZE, l_pair);
+    uint64_t l_ver = l_pair ? l_pair->events_ver : 0;
+    pthread_rwlock_unlock(&s_dex_cache_rwlock);
+    if (a_ver)
+        *a_ver = l_ver;
+    return l_pair != NULL;
+}
+
+// Returns an OWNED copy of the cached JSON plus the validity scalars (caller
+// frees the string with DAP_DELETE): the old borrowed pointer was a
+// use-after-free — a concurrent put/evict could free the entry mid-parse
+static char *s_dex_reply_cache_get(const char *a_key, uint64_t *a_ver, bool *a_pair_exists)
+{
+    char *l_json = NULL;
+    pthread_mutex_lock(&s_dex_reply_cache_lock);
+    dex_reply_cache_entry_t *l_e = NULL;
+    HASH_FIND(hh, s_dex_reply_cache, a_key, strlen(a_key), l_e);
+    if (l_e) {
+        if ((uint64_t)dap_nanotime_now()/1000000000ull - l_e->ts > s_dex_reply_cache_ttl_sec) {
+            // expired: drop it, report a miss
+            HASH_DEL(s_dex_reply_cache, l_e);
+            s_dex_reply_cache_bytes -= l_e->json_len + strlen(l_e->key) + sizeof(*l_e);
+            DAP_DEL_MULTY(l_e->key, l_e->json, l_e);
+        } else {
+            l_e->ts = (uint64_t)dap_nanotime_now()/1000000000ull;   // LRU touch
+            if (a_ver)
+                *a_ver = l_e->ver;
+            if (a_pair_exists)
+                *a_pair_exists = l_e->pair_exists;
+            l_json = dap_strdup(l_e->json);
+        }
+    }
+    pthread_mutex_unlock(&s_dex_reply_cache_lock);
+    return l_json;
+}
+
+static void s_dex_reply_cache_evict_locked(void)
+{
+    while (HASH_CNT(hh, s_dex_reply_cache) > s_dex_reply_cache_max_entries
+           || s_dex_reply_cache_bytes > s_dex_reply_cache_max_bytes) {
+        dex_reply_cache_entry_t *l_oldest = NULL, *l_it, *l_tmp;
+        HASH_ITER(hh, s_dex_reply_cache, l_it, l_tmp) {
+            if (!l_oldest || l_it->ts < l_oldest->ts)
+                l_oldest = l_it;
+        }
+        if (!l_oldest)
+            break;
+        HASH_DEL(s_dex_reply_cache, l_oldest);
+        s_dex_reply_cache_bytes -= l_oldest->json_len + strlen(l_oldest->key) + sizeof(*l_oldest);
+        DAP_DEL_MULTY(l_oldest->key, l_oldest->json, l_oldest);
+    }
+}
+
+static void s_dex_reply_cache_put(const char *a_key, const char *a_json, uint64_t a_ver, bool a_pair_exists)
+{
+    if (!a_key || !a_json)
+        return;
+    size_t l_json_len = strlen(a_json);
+    if (l_json_len > s_dex_reply_cache_max_bytes / 2)   // a single entry that big is not worth caching
+        return;
+    uint64_t l_now = (uint64_t)dap_nanotime_now()/1000000000ull;
+    pthread_mutex_lock(&s_dex_reply_cache_lock);
+    dex_reply_cache_entry_t *l_e = NULL;
+    HASH_FIND(hh, s_dex_reply_cache, a_key, strlen(a_key), l_e);
+    if (l_e) {  // refresh in place
+        s_dex_reply_cache_bytes -= l_e->json_len;
+        char *l_new = dap_strdup(a_json);
+        if (l_new) {
+            DAP_DELETE(l_e->json);
+            l_e->json = l_new;
+            l_e->json_len = l_json_len;
+            l_e->ver = a_ver;
+            l_e->pair_exists = a_pair_exists;
+            l_e->ts = l_now;
+            s_dex_reply_cache_bytes += l_json_len;
+        }
+        pthread_mutex_unlock(&s_dex_reply_cache_lock);
+        return;
+    }
+    char *l_key_copy = dap_strdup(a_key), *l_json_copy = dap_strdup(a_json);
+    if (l_key_copy && l_json_copy) {
+        l_e = DAP_NEW_Z(dex_reply_cache_entry_t);
+        if (l_e) {
+            l_e->key = l_key_copy;
+            l_e->json = l_json_copy;
+            l_e->json_len = l_json_len;
+            l_e->ver = a_ver;
+            l_e->pair_exists = a_pair_exists;
+            l_e->ts = l_now;
+            HASH_ADD_KEYPTR(hh, s_dex_reply_cache, l_e->key, strlen(l_e->key), l_e);
+            s_dex_reply_cache_bytes += l_json_len + strlen(l_e->key) + sizeof(*l_e);
+            s_dex_reply_cache_evict_locked();
+        } else {
+            DAP_DEL_MULTY(l_key_copy, l_json_copy);
+        }
+    } else {
+        DAP_DEL_MULTY(l_key_copy, l_json_copy);
+    }
+    pthread_mutex_unlock(&s_dex_reply_cache_lock);
+}
+
 static int s_history_foreach_trade_cache(const dex_pair_key_t *a_key, uint64_t a_ts_from, uint64_t a_ts_to,
                                          const dap_chain_addr_t *a_seller_filter, const dap_chain_addr_t *a_buyer_filter,
                                          const dap_hash_fast_t *a_order_root, uint8_t a_filter_flags, s_hist_trade_visit_fn a_cb, void *a_arg)
@@ -4122,13 +4338,6 @@ static bool s_history_stats_accum_event(const dex_event_rec_t *a_rec, void *a_ar
     return true;
 }
 
-typedef struct s_hist_totals_ctx {
-    uint256_t sum_base,
-              sum_quote,
-              last_price;
-    uint64_t last_ts;
-} s_hist_totals_ctx_t;
-
 static bool s_history_totals_visit(const dex_event_rec_t *a_rec, void *a_arg)
 {
     if (!a_rec)
@@ -4149,7 +4358,7 @@ static bool s_history_totals_visit(const dex_event_rec_t *a_rec, void *a_arg)
 static int s_history_build_ohlcv_series(const dex_pair_key_t *a_key, uint64_t a_ts_from, uint64_t a_ts_to, uint64_t a_bucket_sec,
                                         bool a_with_ohlc, bool a_fill_missing, const dap_chain_addr_t *a_seller_filter,
                                         const dap_chain_addr_t *a_buyer_filter, const dap_hash_fast_t *a_order_root, uint8_t a_filter_flags,
-                                        json_object *a_arr)
+                                        json_object *a_arr, s_hist_totals_ctx_t *a_totals)
 {
     dap_ret_val_if_any(-1, !a_bucket_sec, !a_arr);
     uint64_t l_to_req = (!a_ts_to || a_ts_to == UINT64_MAX) ? (uint64_t)dap_time_now() : a_ts_to;
@@ -4246,7 +4455,7 @@ static int s_history_build_ohlcv_series(const dex_pair_key_t *a_key, uint64_t a_
                         continue;
                     dex_ohlcv_t l_part = {};
                     s_calc_ohlcv_from_bucket(l_buckets[i], l_from, l_to, a_seller_filter, a_buyer_filter, a_order_root, a_filter_flags,
-                                             &l_part);
+                                             &l_part, a_totals);
                     // Merge partial into candle
                     SUM_256_256(l_ohlcv.volume_base, l_part.volume_base, &l_ohlcv.volume_base);
                     SUM_256_256(l_ohlcv.volume_quote, l_part.volume_quote, &l_ohlcv.volume_quote);
@@ -4521,21 +4730,22 @@ static int s_history_get_raw_events(dap_chain_net_t *a_net, const dex_pair_key_t
             // only part that must touch live dex_event_rec_t/order_idx
             // pointers. JSON object construction (the actual allocation-heavy
             // work) happens below, entirely after the lock is released.
-            size_t l_page = a_limit > 0 ? (size_t)a_limit : dap_list_length(l_evlist);
+            // a_limit comes straight from the client: anything but a positive
+            // value means "no limit", and the page can't exceed the list.
+            size_t l_list_len = dap_list_length(l_evlist);
+            size_t l_page = a_limit > 0 && (size_t)a_limit < l_list_len ? (size_t)a_limit : l_list_len;
             l_snapshot = DAP_NEW_Z_COUNT(dex_hist_event_snapshot_t, l_page);
             if (!l_snapshot) {
                 dap_list_free(l_evlist);
                 pthread_rwlock_unlock(&s_dex_cache_rwlock);
                 return -2;
             }
-            int l_offset = a_offset, l_limit = a_limit;
-            for (dap_list_t *it = l_evlist; it; it = it->next) {
+            int l_offset = a_offset;
+            for (dap_list_t *it = l_evlist; it && l_snapshot_count < l_page; it = it->next) {
                 if (l_offset > 0) {
                     --l_offset;
                     continue;
                 }
-                if (a_limit && !l_limit--)
-                    break;
                 s_hist_event_snapshot_fill((dex_event_rec_t *)it->data, &l_snapshot[l_snapshot_count++]);
             }
             dap_list_free(l_evlist);
@@ -6356,6 +6566,7 @@ int dap_chain_net_srv_dex_decree_callback(dap_ledger_t *a_ledger, bool a_apply, 
  * ============================================================================ */
 
 static int s_cli_srv_dex(int a_argc, char **a_argv, void **a_str_reply, int a_version);
+static bool s_cli_srv_dex_is_heavy(int a_argc, char **a_argv);
 
 // Tag check callback for mempool list / tx history display
 static bool s_tag_check_dex(dap_ledger_t *a_ledger, dap_chain_datum_tx_t *a_tx, dap_chain_datum_tx_item_groups_t *a_items_grp,
@@ -6386,11 +6597,183 @@ static bool s_tag_check_dex(dap_ledger_t *a_ledger, dap_chain_datum_tx_t *a_tx, 
     return true;
 }
 
+static char *s_dex_snapshot_group_hist(dap_chain_net_t *a_net, void *a_ctx)
+{
+    (void)a_ctx;
+    return a_net ? dap_strdup_printf("local.dex-cache.%s.hist", a_net->pub.name) : NULL;
+}
+
+/* *** DEX governance state section ("dex_state") ***
+ * Service decrees (fee_set / pair_add / pair_remove / pair_fee_set /
+ * pair_fee_set_all / pct_divisor_set) mutate exactly two in-memory tables -
+ * the pair whitelist and the per-net fee rows - and nothing else. A snapshot
+ * start applies none of those decrees, so the snapshot carries the RESULT:
+ * the whitelist as a list of pair keys, the fee rows as fixed records. The
+ * decrees themselves stay on chain; their replay above the anchor keeps
+ * mutating the restored tables through the ordinary path. */
+#define DEX_STATE_SECTION "dex_state"
+#define DEX_STATE_VERSION 1
+
+typedef struct DAP_ALIGN_PACKED s_dex_state_hdr {
+    uint32_t version;
+    uint32_t n_pairs;
+    uint32_t n_fee_rows;
+    uint32_t reserved;
+} s_dex_state_hdr_t;
+
+// Wire image of dex_pair_key_t without the trailing alignment padding.
+typedef struct DAP_ALIGN_PACKED s_dex_state_pair_rec {
+    uint64_t net_id_base, net_id_quote;
+    char token_base[DAP_CHAIN_TICKER_SIZE_MAX],
+         token_quote[DAP_CHAIN_TICKER_SIZE_MAX];
+    uint8_t fee_config;
+} s_dex_state_pair_rec_t;
+
+typedef struct DAP_ALIGN_PACKED s_dex_state_fee_rec {
+    uint64_t net_id;
+    uint8_t native_fee_amount[32];
+    uint8_t service_fee_addr[sizeof(dap_chain_addr_t)];
+    uint16_t pct_divisor; // 0 = default (1000)
+    uint16_t reserved;
+} s_dex_state_fee_rec_t;
+
+static int s_dex_state_dump(void *a_ctx, uint64_t a_net_id, dap_string_t *a_out)
+{
+    (void)a_ctx;
+    (void)a_net_id; // the tables are process-wide; the snapshot carries them all
+    s_dex_state_hdr_t l_hdr = { .version = DEX_STATE_VERSION };
+    dap_string_t *l_body = dap_string_new("");
+    if (!l_body)
+        return -2;
+    bool l_ok = true;
+    pthread_rwlock_rdlock(&s_dex_cache_rwlock);
+    dex_pair_index_t *l_pair, *l_pair_tmp;
+    HASH_ITER(hh, s_dex_pair_index, l_pair, l_pair_tmp) {
+        s_dex_state_pair_rec_t l_rec = {
+            .net_id_base = l_pair->key.net_id_base.uint64,
+            .net_id_quote = l_pair->key.net_id_quote.uint64,
+            .fee_config = l_pair->key.fee_config
+        };
+        memcpy(l_rec.token_base, l_pair->key.token_base, DAP_CHAIN_TICKER_SIZE_MAX);
+        memcpy(l_rec.token_quote, l_pair->key.token_quote, DAP_CHAIN_TICKER_SIZE_MAX);
+        if (!dap_string_append_len(l_body, (const char *)&l_rec, sizeof(l_rec))) {
+            l_ok = false;
+            break;
+        }
+        l_hdr.n_pairs++;
+    }
+    if (l_ok) {
+        dex_net_fee_cache_t *l_fee, *l_fee_tmp;
+        HASH_ITER(hh, s_dex_net_fee_tbl, l_fee, l_fee_tmp) {
+            s_dex_state_fee_rec_t l_rec = {
+                .net_id = l_fee->net_id.uint64,
+                .pct_divisor = l_fee->pct_divisor
+            };
+            memcpy(l_rec.native_fee_amount, &l_fee->native_fee_amount, sizeof(l_rec.native_fee_amount));
+            memcpy(l_rec.service_fee_addr, &l_fee->service_fee_addr, sizeof(l_rec.service_fee_addr));
+            if (!dap_string_append_len(l_body, (const char *)&l_rec, sizeof(l_rec))) {
+                l_ok = false;
+                break;
+            }
+            l_hdr.n_fee_rows++;
+        }
+    }
+    pthread_rwlock_unlock(&s_dex_cache_rwlock);
+    if (l_ok)
+        l_ok = dap_string_append_len(a_out, (const char *)&l_hdr, sizeof(l_hdr))
+                && dap_string_append_len(a_out, l_body->str, l_body->len);
+    dap_string_free(l_body, true);
+    if (!l_ok)
+        return -2;
+    if (l_hdr.n_pairs || l_hdr.n_fee_rows)
+        log_it(L_INFO, "DEX state: dumped %u pair(s), %u fee row(s)", l_hdr.n_pairs, l_hdr.n_fee_rows);
+    return 0;
+}
+
+static int s_dex_state_load(void *a_ctx, const uint8_t *a_data, size_t a_size)
+{
+    (void)a_ctx;
+    if (!a_data || a_size < sizeof(s_dex_state_hdr_t))
+        return -1;
+    s_dex_state_hdr_t l_hdr;
+    memcpy(&l_hdr, a_data, sizeof(l_hdr));
+    if (l_hdr.version != DEX_STATE_VERSION) {
+        log_it(L_WARNING, "DEX state: unsupported format version %u (this build understands %u)",
+               l_hdr.version, DEX_STATE_VERSION);
+        return -2;
+    }
+    const uint8_t *l_ptr = a_data + sizeof(l_hdr), *l_end = a_data + a_size;
+    size_t l_pairs = 0, l_fees = 0;
+    pthread_rwlock_wrlock(&s_dex_cache_rwlock);
+    for (uint32_t i = 0; i < l_hdr.n_pairs; ++i) {
+        if ((size_t)(l_end - l_ptr) < sizeof(s_dex_state_pair_rec_t))
+            goto l_bad;
+        s_dex_state_pair_rec_t l_rec;
+        memcpy(&l_rec, l_ptr, sizeof(l_rec));
+        l_ptr += sizeof(l_rec);
+        dex_pair_key_t l_key = {};
+        l_key.net_id_base.uint64 = l_rec.net_id_base;
+        l_key.net_id_quote.uint64 = l_rec.net_id_quote;
+        memcpy(l_key.token_base, l_rec.token_base, DAP_CHAIN_TICKER_SIZE_MAX);
+        memcpy(l_key.token_quote, l_rec.token_quote, DAP_CHAIN_TICKER_SIZE_MAX);
+        l_key.token_base[DAP_CHAIN_TICKER_SIZE_MAX - 1] = '\0';
+        l_key.token_quote[DAP_CHAIN_TICKER_SIZE_MAX - 1] = '\0';
+        l_key.fee_config = l_rec.fee_config;
+        int l_rc = s_dex_pair_index_add(&l_key);
+        if (l_rc != 0 && l_rc != -1) { // -1 = already whitelisted: fine
+            log_it(L_WARNING, "DEX state: can't add pair %s/%s (error %d)", l_key.token_base, l_key.token_quote, l_rc);
+            continue;
+        }
+        l_pairs++;
+    }
+    for (uint32_t i = 0; i < l_hdr.n_fee_rows; ++i) {
+        if ((size_t)(l_end - l_ptr) < sizeof(s_dex_state_fee_rec_t))
+            goto l_bad;
+        s_dex_state_fee_rec_t l_rec;
+        memcpy(&l_rec, l_ptr, sizeof(l_rec));
+        l_ptr += sizeof(l_rec);
+        dex_net_fee_cache_t *l_nf = s_dex_get_srv_fee((dap_chain_net_id_t){ .uint64 = l_rec.net_id });
+        if (!l_nf) {
+            l_nf = DAP_NEW_Z(dex_net_fee_cache_t);
+            if (!l_nf)
+                continue;
+            l_nf->net_id.uint64 = l_rec.net_id;
+            HASH_ADD(hh, s_dex_net_fee_tbl, net_id, sizeof(dap_chain_net_id_t), l_nf);
+        }
+        memcpy(&l_nf->native_fee_amount, l_rec.native_fee_amount, sizeof(l_nf->native_fee_amount));
+        memcpy(&l_nf->service_fee_addr, l_rec.service_fee_addr, sizeof(l_nf->service_fee_addr));
+        l_nf->pct_divisor = l_rec.pct_divisor;
+        l_fees++;
+    }
+    pthread_rwlock_unlock(&s_dex_cache_rwlock);
+    if (l_pairs || l_fees)
+        log_it(L_NOTICE, "DEX state: restored %zu pair(s), %zu fee row(s)", l_pairs, l_fees);
+    return 0;
+l_bad:
+    pthread_rwlock_unlock(&s_dex_cache_rwlock);
+    log_it(L_WARNING, "DEX state: payload ends inside a record - section rejected");
+    return -3;
+}
+
 int dap_chain_net_srv_dex_init()
 {
-    s_debug_more = dap_config_get_item_bool_default(g_config, "srv_dex", "debug_more", true);
+    s_debug_more = dap_config_get_item_bool_default(g_config, "srv_dex", "debug_more", false);
+    s_dex_reply_cache_max_entries = (uint32_t)dap_config_get_item_uint64_default(g_config, "srv_dex", "history_cache_max_entries", 256);
+    s_dex_reply_cache_max_bytes = dap_config_get_item_uint64_default(g_config, "srv_dex", "history_cache_max_mbytes", 64) << 20;
+    s_dex_reply_cache_ttl_sec = (uint32_t)dap_config_get_item_uint64_default(g_config, "srv_dex", "history_cache_ttl_sec", 10);
+    if (!s_dex_reply_cache_max_entries || !s_dex_reply_cache_max_bytes)
+        s_dex_reply_cache_max_entries = 0, s_dex_reply_cache_max_bytes = 0; // cache off
     // Register verificator for SRV_DEX
     dap_ledger_verificator_add(DAP_CHAIN_TX_OUT_COND_SUBTYPE_SRV_DEX, s_dex_verificator_callback, NULL, NULL);
+    // DEX governance state: the pair whitelist and the per-net fee rows are
+    // mutated only by service decrees, and a snapshot start replays none of
+    // them - without this section every pair was unwhitelisted and every new
+    // order rejected after a no-scan restart.
+    dap_ledger_add_snapshot_section(DEX_STATE_SECTION, 0,
+            s_dex_state_dump, s_dex_state_load, NULL);
+    // Trading-history journal: keep it in the snapshot so a no-scan start does
+    // not depend on the GDB contents.
+    dap_ledger_add_snapshot_gdb_group("dex_history", s_dex_snapshot_group_hist, NULL);
     // Register service for tagging (mempool list, tx history)
     dap_ledger_service_add((dap_chain_net_srv_uid_t){.uint64 = DAP_CHAIN_NET_SRV_DEX_ID}, "dex", s_tag_check_dex);
     dap_ledger_service_tx_to_json_set((dap_chain_net_srv_uid_t){.uint64 = DAP_CHAIN_NET_SRV_DEX_ID}, s_dex_tx_to_json);
@@ -6407,6 +6790,7 @@ int dap_chain_net_srv_dex_init()
     log_it(L_INFO, "Memory cache: %s", s_dex_cache_enabled ? "on" : "off");
     // Read history cache switch and bucket size (default: daily buckets for storage efficiency)
     s_dex_history_enabled = dap_config_get_item_bool_default(g_config, "srv_dex", "history_cache", true);
+    s_dex_history_persist = dap_config_get_item_bool_default(g_config, "srv_dex", "history_persist", true);
     s_dex_history_bucket_sec = (uint64_t)dap_config_get_item_uint32_default(g_config, "srv_dex", "history_bucket_sec", DAP_SEC_PER_DAY);
     s_dex_history_max_candles = dap_config_get_item_uint32_default(g_config, "srv_dex", "history_max_candles", s_dex_history_max_candles);
     if (!s_dex_history_bucket_sec)
@@ -6420,6 +6804,9 @@ int dap_chain_net_srv_dex_init()
         if (s_dex_cache_enabled || s_dex_history_enabled) {
             dap_ledger_tx_add_notify(net->pub.ledger, s_ledger_tx_add_notify_dex, NULL);
         }
+        // Replay the persisted history journal (write-through from previous runs)
+        if (s_dex_history_enabled && s_dex_history_persist)
+            s_hist_journal_load(net);
     }
 
     // CLI: register handler
@@ -6484,12 +6871,13 @@ int dap_chain_net_srv_dex_init()
         "                       [-net_base <net>] [-net_quote <net>]\n"
         "    <fee_opt>: -fee_pct <pct> | -fee_native <amount> | -fee_config <byte>\n"
         "               -fee_pct 2.0 = 2%% of INPUT, -fee_native 0.05 = 0.05 native\n");
-    // `history`/`orderbook`/`orders` are the most expensive and most heavily
-    // crawled read queries this service exposes (full history scans, depth-N
-    // order book snapshots); classify the whole command as HEAVY so the CLI
-    // dispatcher caps its concurrency separately from the rest of the RPC
-    // surface instead of letting a crawler burst exhaust the shared pool.
+    // `history`/`orderbook`/`orders` (and the other aggregate queries) are the
+    // expensive, heavily crawled reads; order create/purchase/status/pairs are
+    // cheap and must not queue behind a crawler, so only the scanning
+    // subcommands go to the dispatcher's heavy class. The static flag stays as
+    // the fallback for requests the classifier can't parse.
     dap_cli_server_cmd_flags_set("srv_dex", DAP_CLI_CMD_FLAG_HEAVY);
+    dap_cli_server_cmd_heavy_check_set("srv_dex", s_cli_srv_dex_is_heavy);
     return 0;
 }
 
@@ -6507,6 +6895,14 @@ void dap_chain_net_srv_dex_deinit()
 
     // Free orders cache (also cleans up pair/seller indices via back-pointers)
     s_dex_pair_index_remove(NULL);
+
+    // Free the min_fill accelerator (a pure cache - no persistent state behind it)
+    dex_minfill_cache_entry_t *l_mf, *l_mf_tmp;
+    HASH_ITER(hh, s_dex_minfill_cache, l_mf, l_mf_tmp)
+    {
+        HASH_DELETE(hh, s_dex_minfill_cache, l_mf);
+        DAP_DEL_Z(l_mf);
+    }
 
     // Free history cache (buckets, trades, seller index, pairs)
     dex_hist_pair_t *hp_it, *hp_tmp;
@@ -6650,6 +7046,173 @@ static inline uint256_t s_calc_executed_amount(uint256_t a_order_value, bool a_i
 }
 
 /** @brief Append trade/order event to history cache. */
+/*
+ * History persistence: an append-parameter journal in GlobalDB.
+ *
+ * Every s_dex_history_append() is written through to the group
+ *   local.dex-cache.<net>.hist
+ * as a flat record of its arguments (key = hash of pair + event key + flags,
+ * value = the parameters themselves). At module init the journal is replayed
+ * through s_dex_history_append() with the write suppressed, rebuilding
+ * buckets and all indexes exactly as the live path does, so a restart no
+ * longer starts with an empty DEX history. Rollbacks delete the journal
+ * records they remove from RAM; net purge erases the whole group. The chain
+ * remains the ultimate source of truth - the journal only spares the rewalk.
+ */
+#define DEX_HIST_JOURNAL_REC_VER 1
+#pragma pack(push,1)
+typedef struct dex_hist_journal_rec {
+    uint8_t version;
+    uint8_t flags, side;
+    uint64_t ts;                        // event timestamp (seconds, as passed to append)
+    dap_hash_fast_t tx_hash, prev_tail; // prev_tail may be zero
+    uint256_t rate, val_b, quote;       // val_b = val_b_trade or val_b_remain by flags
+    dap_hash_fast_t order_root;         // zero = none
+    dap_chain_addr_t seller, buyer;     // zeroed = none
+    dex_pair_key_t pair;
+} dex_hist_journal_rec_t;
+#pragma pack(pop)
+
+static void s_hist_journal_group(const char *a_net_name, char *a_out, size_t a_out_size)
+{
+    snprintf(a_out, a_out_size, "local.dex-cache.%s.hist", a_net_name);
+}
+
+static void s_hist_journal_key_str(const dex_pair_key_t *a_pair, const dex_event_key_t *a_key, uint8_t a_flags,
+                                   char *a_out, size_t a_out_size)
+{
+    uint8_t l_buf[sizeof(dex_pair_key_t) + sizeof(dex_event_key_t) + 1];
+    memcpy(l_buf, a_pair, sizeof(dex_pair_key_t));
+    memcpy(l_buf + sizeof(dex_pair_key_t), a_key, sizeof(dex_event_key_t));
+    l_buf[sizeof(dex_pair_key_t) + sizeof(dex_event_key_t)] = a_flags;
+    dap_hash_fast_t l_h;
+    dap_hash_fast(l_buf, sizeof(l_buf), &l_h);
+    dap_hash_fast_to_str(&l_h, a_out, a_out_size);
+}
+
+static void s_hist_journal_write(dap_ledger_t *a_ledger, const dex_pair_key_t *a_pair, uint64_t a_ts, uint256_t a_rate,
+                                 uint256_t a_base, uint256_t a_quote, const dex_event_key_t *a_key,
+                                 const dap_hash_fast_t *a_order_root, const dap_chain_addr_t *a_seller,
+                                 const dap_chain_addr_t *a_buyer, uint8_t a_flags, uint8_t a_side)
+{
+    dex_hist_journal_rec_t l_rec = { .version = DEX_HIST_JOURNAL_REC_VER,
+                                     .flags = a_flags, .side = a_side, .ts = a_ts,
+                                     .tx_hash = a_key->tx_hash, .prev_tail = a_key->prev_tail,
+                                     .rate = a_rate, .val_b = a_base, .quote = a_quote, .pair = *a_pair };
+    l_rec.order_root = a_order_root ? *a_order_root : (dap_hash_fast_t){};
+    l_rec.seller = a_seller ? *a_seller : (dap_chain_addr_t){};
+    l_rec.buyer = a_buyer ? *a_buyer : (dap_chain_addr_t){};
+    char l_group[128], l_key_str[DAP_HASH_FAST_STR_SIZE];
+    s_hist_journal_group(a_ledger->net->pub.name, l_group, sizeof(l_group));
+    s_hist_journal_key_str(a_pair, a_key, a_flags, l_key_str, sizeof(l_key_str));
+    // Asynchronous write: the event is queued to the GlobalDB I/O pool, which
+    // dap_global_db_deinit() drains before the driver closes, so a normal
+    // shutdown never loses the journal tail (mdbx applies it off-lock on the
+    // proc thread; a hard kill can still lose the last moments, like every
+    // other queued write in the node).
+    int l_rc = dap_chain_state_cache_set(l_group, l_key_str, &l_rec, sizeof(l_rec));
+    debug_if_f(s_debug_more, L_DEBUG, "DEX hist journal: queued %s (%zu bytes), rc %d", l_key_str, sizeof(l_rec), l_rc);
+}
+
+static void s_hist_journal_delete(struct dap_chain_net *a_net, const dex_pair_key_t *a_pair, const dex_event_key_t *a_key,
+                                  uint8_t a_flags)
+{
+    char l_group[128], l_key_str[DAP_HASH_FAST_STR_SIZE];
+    s_hist_journal_group(a_net->pub.name, l_group, sizeof(l_group));
+    s_hist_journal_key_str(a_pair, a_key, a_flags, l_key_str, sizeof(l_key_str));
+    dap_chain_state_cache_del(l_group, l_key_str);
+}
+
+static void s_hist_journal_load(dap_chain_net_t *a_net)
+{
+    char l_group[128];
+    s_hist_journal_group(a_net->pub.name, l_group, sizeof(l_group));
+    size_t l_count = 0;
+    dap_global_db_obj_t *l_objs = dap_chain_state_cache_get_all(l_group, &l_count);
+    log_it_f(L_INFO, "DEX history journal load for net %s: group \"%s\", %zu record(s)", a_net->pub.name, l_group, l_count);
+    if (!l_objs || !l_count) {
+        debug_if_f(s_debug_more, L_DEBUG, "No DEX history journal for net %s", a_net->pub.name);
+        if (l_objs)
+            dap_global_db_objs_delete(l_objs, l_count);
+        return;
+    }
+    s_dex_journal_suppress = true;
+    size_t l_applied = 0, l_skipped = 0;
+    for (size_t i = 0; i < l_count; i++) {
+        if (l_objs[i].value_len < sizeof(dex_hist_journal_rec_t)) {
+            l_skipped++;
+            continue;
+        }
+        dex_hist_journal_rec_t l_rec;
+        memcpy(&l_rec, l_objs[i].value, sizeof(l_rec));
+        if (l_rec.version != DEX_HIST_JOURNAL_REC_VER) {
+            l_skipped++;
+            continue;
+        }
+        static const dap_chain_addr_t c_addr_blank;
+        s_dex_history_append(a_net->pub.ledger, &l_rec.pair, l_rec.ts, l_rec.rate, l_rec.val_b, l_rec.quote,
+                             &l_rec.tx_hash, dap_hash_fast_is_blank(&l_rec.prev_tail) ? NULL : &l_rec.prev_tail,
+                             dap_hash_fast_is_blank(&l_rec.order_root) ? NULL : &l_rec.order_root,
+                             memcmp(&l_rec.seller, &c_addr_blank, sizeof(c_addr_blank)) ? &l_rec.seller : NULL,
+                             memcmp(&l_rec.buyer, &c_addr_blank, sizeof(c_addr_blank)) ? &l_rec.buyer : NULL,
+                             l_rec.flags, l_rec.side);
+        l_applied++;
+    }
+    s_dex_journal_suppress = false;
+    dap_global_db_objs_delete(l_objs, l_count);
+    log_it(L_INFO, "DEX history journal replayed for net %s: %zu event(s) applied, %zu skipped",
+           a_net->pub.name, l_applied, l_skipped);
+}
+
+// Net purge hook: drop the journal group and the in-RAM history of this net.
+void dap_chain_net_srv_dex_purge_net(dap_chain_net_t *a_net)
+{
+    if (!a_net)
+        return;
+    char l_group[128];
+    s_hist_journal_group(a_net->pub.name, l_group, sizeof(l_group));
+    pthread_rwlock_wrlock(&s_dex_cache_rwlock);
+    dex_hist_pair_t *hp_it, *hp_tmp;
+    HASH_ITER(hh, s_dex_history, hp_it, hp_tmp) {
+        if (hp_it->key.net_id_base.uint64 != a_net->pub.id.uint64
+                && hp_it->key.net_id_quote.uint64 != a_net->pub.id.uint64)
+            continue;
+        dex_hist_bucket_t *b_it, *b_tmp;
+        HASH_ITER(hh, hp_it->buckets, b_it, b_tmp) {
+            dex_event_rec_t *tr_it, *tr_tmp;
+            HASH_ITER(hh, b_it->events_idx, tr_it, tr_tmp) {
+                HASH_DELETE(hh, b_it->events_idx, tr_it);
+                DAP_DELETE(tr_it);
+            }
+            HASH_DELETE(hh, hp_it->buckets, b_it);
+            DAP_DELETE(b_it);
+        }
+        dex_hist_trader_idx_t *ti_it, *ti_tmp;
+        HASH_ITER(hh_seller, hp_it->seller_idx, ti_it, ti_tmp) {
+            HASH_DELETE(hh_seller, hp_it->seller_idx, ti_it);
+            dex_hist_trader_idx_t *l_buyer_it = NULL;
+            HASH_FIND(hh_buyer, hp_it->buyer_idx, &ti_it->addr, sizeof(dap_chain_addr_t), l_buyer_it);
+            if (l_buyer_it)
+                HASH_DELETE(hh_buyer, hp_it->buyer_idx, l_buyer_it);
+            DAP_DELETE(ti_it);
+        }
+        HASH_ITER(hh_buyer, hp_it->buyer_idx, ti_it, ti_tmp) {
+            HASH_DELETE(hh_buyer, hp_it->buyer_idx, ti_it);
+            DAP_DELETE(ti_it);
+        }
+        dex_hist_order_idx_t *oi_it, *oi_tmp;
+        HASH_ITER(hh, hp_it->order_idx, oi_it, oi_tmp) {
+            HASH_DELETE(hh, hp_it->order_idx, oi_it);
+            DAP_DELETE(oi_it);
+        }
+        HASH_DELETE(hh, s_dex_history, hp_it);
+        DAP_DELETE(hp_it);
+    }
+    pthread_rwlock_unlock(&s_dex_cache_rwlock);
+    dap_chain_state_cache_clear(l_group);
+    log_it(L_INFO, "DEX history purged for net %s", a_net->pub.name);
+}
+
 static void s_dex_history_append(dap_ledger_t *a_ledger, const dex_pair_key_t *a_pair, uint64_t a_ts, uint256_t a_rate, uint256_t a_base,
                                  uint256_t a_quote, dap_hash_fast_t *a_tx_hash, dap_hash_fast_t *a_prev_hash,
                                  const dap_hash_fast_t *a_order_root, const dap_chain_addr_t *a_seller_addr,
@@ -6674,6 +7237,9 @@ static void s_dex_history_append(dap_ledger_t *a_ledger, const dex_pair_key_t *a
     dex_hist_pair_t *l_pair = s_hist_pair_get_or_create(a_pair);
     if (!l_pair)
         return log_it_f(L_ERROR, "Can't create historical pair %s / %s index!", a_pair->token_base, a_pair->token_quote);
+    if (!l_pair->pvt_journal_net)
+        l_pair->pvt_journal_net = a_ledger->net;
+    ++l_pair->events_ver;
 
     uint64_t l_ts = s_hist_bucket_ts(a_ts, s_dex_history_bucket_sec);
     dex_hist_bucket_t *l_bucket = NULL;
@@ -6706,6 +7272,10 @@ static void s_dex_history_append(dap_ledger_t *a_ledger, const dex_pair_key_t *a
                                                        a_order_root, a_rate, a_quote, a_side);
     if (l_oi)
         l_rec->filled_pct = s_hist_calc_fill_pct(l_oi, l_rec);
+    dex_event_key_t l_ev_key = l_rec->key;
+    if (s_dex_history_persist && !s_dex_journal_suppress)
+        s_hist_journal_write(a_ledger, a_pair, a_ts, a_rate, a_base, a_quote, &l_ev_key, a_order_root,
+                             a_seller_addr, a_buyer_addr, a_flags, a_side);
     debug_if_f(s_debug_more, L_DEBUG, "Added %s event %s, type: %s, pair: %s/%s @ %s, value: %s, seller: %s",
              a_side == DEX_SIDE_ASK ? "ASK" : "BID", dap_hash_fast_to_str_static(a_tx_hash), s_dex_op_flags_to_str(a_flags),
              a_pair->token_base, a_pair->token_quote, dap_uint256_to_char_ex(a_rate).frac, dap_uint256_to_char_ex(a_base).frac,
@@ -8659,17 +9229,48 @@ typedef struct dex_orders_row_snapshot {
 // Ledger tier of the old s_dex_fetch_min_abs() (used when the history cache
 // can't answer): the origin tx's own out_cond value and min_fill, read without
 // touching any cache structure - hence done after the cache lock is released.
+
 static void s_dex_resolve_row_min_fill(dap_ledger_t *a_ledger, dex_orders_row_snapshot_t *a_row)
 {
     if (!a_row->min_fill_origin_pending)
         return;
     a_row->min_fill_origin_pending = false;
+    dex_minfill_cache_entry_t *l_c = NULL;
+    pthread_mutex_lock(&s_dex_minfill_cache_lock);
+    HASH_FIND(hh, s_dex_minfill_cache, &a_row->root, sizeof(a_row->root), l_c);
+    if (l_c) {
+        a_row->min_fill_value = s_calc_pct(l_c->value, l_c->pct, 0);
+        pthread_mutex_unlock(&s_dex_minfill_cache_lock);
+        return;
+    }
+    pthread_mutex_unlock(&s_dex_minfill_cache_lock);
+
     dap_chain_datum_tx_t *l_tx = dap_ledger_tx_find_by_hash(a_ledger, &a_row->root);
     if (!l_tx)
         return;
     dap_chain_tx_out_cond_t *l_out_cond = dap_chain_datum_tx_out_cond_get(l_tx, DAP_CHAIN_TX_OUT_COND_SUBTYPE_SRV_DEX, NULL);
-    if (l_out_cond)
-        a_row->min_fill_value = s_calc_pct(l_out_cond->header.value, l_out_cond->subtype.srv_dex.min_fill & 0x7F, 0);
+    if (!l_out_cond)
+        return;
+    uint8_t l_pct = l_out_cond->subtype.srv_dex.min_fill & 0x7F;
+    a_row->min_fill_value = s_calc_pct(l_out_cond->header.value, l_pct, 0);
+
+    pthread_mutex_lock(&s_dex_minfill_cache_lock);
+    if (HASH_COUNT(s_dex_minfill_cache) >= DEX_MINFILL_CACHE_MAX) {
+        // Drop an arbitrary entry: the cache is a pure accelerator of immutable lookups.
+        dex_minfill_cache_entry_t *l_victim = s_dex_minfill_cache;
+        if (l_victim) {
+            HASH_DEL(s_dex_minfill_cache, l_victim);
+            DAP_DEL_Z(l_victim);
+        }
+    }
+    dex_minfill_cache_entry_t *l_new = DAP_NEW_Z(dex_minfill_cache_entry_t);
+    if (l_new) {
+        l_new->root = a_row->root;
+        l_new->value = l_out_cond->header.value;
+        l_new->pct = l_pct;
+        HASH_ADD(hh, s_dex_minfill_cache, root, sizeof(l_new->root), l_new);
+    }
+    pthread_mutex_unlock(&s_dex_minfill_cache_lock);
 }
 
 static void s_orders_row_snapshot_to_json(const dex_orders_row_snapshot_t *r, json_object *a_arr)
@@ -8698,6 +9299,18 @@ static void s_orders_row_snapshot_to_json(const dex_orders_row_snapshot_t *r, js
         json_object_object_add(o, "expires", json_object_new_string(l_ts_str));
     }
     json_object_array_add(a_arr, o);
+}
+
+static bool s_cli_srv_dex_is_heavy(int a_argc, char **a_argv)
+{
+    static const char *l_heavy[] = { "history", "orderbook", "orders", "tvl", "find_matches",
+                                     "slippage", "spread", "cancel_all_by_seller", "purchase_auto" };
+    if (a_argc < 2 || !a_argv[1])
+        return true;
+    for (size_t i = 0; i < sizeof(l_heavy) / sizeof(*l_heavy); i++)
+        if (!strcmp(a_argv[1], l_heavy[i]))
+            return true;
+    return false;
 }
 
 static int s_cli_srv_dex(int a_argc, char **a_argv, void **a_str_reply, int a_version)
@@ -9052,6 +9665,44 @@ static int s_cli_srv_dex(int a_argc, char **a_argv, void **a_str_reply, int a_ve
         dap_cli_server_cmd_find_option_val(a_argv, l_arg_index, a_argc, "-limit", &l_limit_str);
         dap_cli_server_cmd_find_option_val(a_argv, l_arg_index, a_argc, "-offset", &l_offset_str);
         int l_limit = l_limit_str ? atoi(l_limit_str) : DEX_CLI_DEFAULT_LIMIT, l_offset = l_offset_str ? atoi(l_offset_str) : 0;
+        l_limit = s_dex_clamp_user_limit(l_limit_str, l_limit);
+
+        // Serialized-reply cache over the RAM order index: keyed by the full request; validity is
+        // the orders version of the pair (or the net-wide version for an unfiltered listing) plus
+        // a TTL - the same staleness bound the history reply cache has.
+        char l_orders_ckey[256];
+        snprintf(l_orders_ckey, sizeof(l_orders_ckey), "orders|%llu|%s|%s|%s|%d|%d",
+                 (unsigned long long)l_net->pub.id.uint64,
+                 l_pair_str ? l_pair_str : "-",
+                 l_seller_str ? l_seller_str : "-",
+                 l_limit_str ? l_limit_str : "-",
+                 l_offset, 0);
+        {
+            uint64_t l_ver = 0, l_hit_ver = 0;
+            bool l_exists = true, l_hit_pair_exists = true;
+            if (l_pair_str) {
+                dex_pair_key_t l_vkey = {.net_id_quote = l_net->pub.id, .net_id_base = l_net->pub.id};
+                dap_strncpy(l_vkey.token_quote, l_ticker_quote, sizeof(l_vkey.token_quote) - 1);
+                dap_strncpy(l_vkey.token_base, l_ticker_base, sizeof(l_vkey.token_base) - 1);
+                l_exists = s_dex_orders_pair_version(&l_vkey, &l_ver);
+            } else
+                l_ver = atomic_load_explicit(&s_dex_orders_ver_global, memory_order_relaxed);
+            char *l_hit = s_dex_reply_cache_get(l_orders_ckey, &l_hit_ver, &l_hit_pair_exists);
+            if (l_hit) {
+                bool l_valid = l_exists && l_hit_pair_exists && l_hit_ver == l_ver;
+                if (!l_valid)
+                    DAP_DELETE(l_hit);
+                else {
+                    json_object *l_cached = json_tokener_parse(l_hit);
+                    DAP_DELETE(l_hit);
+                    if (l_cached) {
+                        json_object_put(l_json_reply);
+                        *json_arr_reply = l_cached;
+                        return 0;
+                    }
+                }
+            }
+        }
 
         dap_time_t l_now_ts = dap_ledger_get_blockchain_time(l_net->pub.ledger);
         if (s_dex_cache_enabled) {
@@ -9233,6 +9884,21 @@ static int s_cli_srv_dex(int a_argc, char **a_argv, void **a_str_reply, int a_ve
             dap_ledger_datum_iter_delete(it);
         }
         json_object_object_add(l_json_reply, "orders", l_arr);
+        {
+            const char *l_serialized = json_object_to_json_string(l_json_reply);
+            if (l_serialized) {
+                uint64_t l_ver = 0;
+                bool l_exists = true;
+                if (l_pair_str) {
+                    dex_pair_key_t l_vkey = {.net_id_quote = l_net->pub.id, .net_id_base = l_net->pub.id};
+                    dap_strncpy(l_vkey.token_quote, l_ticker_quote, sizeof(l_vkey.token_quote) - 1);
+                    dap_strncpy(l_vkey.token_base, l_ticker_base, sizeof(l_vkey.token_base) - 1);
+                    l_exists = s_dex_orders_pair_version(&l_vkey, &l_ver);
+                } else
+                    l_ver = atomic_load_explicit(&s_dex_orders_ver_global, memory_order_relaxed);
+                s_dex_reply_cache_put(l_orders_ckey, l_serialized, l_ver, l_exists);
+            }
+        }
     } break; // ORDERS
 
     case CMD_ORDERBOOK: {
@@ -9244,6 +9910,38 @@ static int s_cli_srv_dex(int a_argc, char **a_argv, void **a_str_reply, int a_ve
         dap_cli_server_cmd_find_option_val(a_argv, l_arg_index, a_argc, "-tick_price", &l_tick_price_str);
         dap_cli_server_cmd_find_option_val(a_argv, l_arg_index, a_argc, "-tick", &l_tick_dec_str);
         bool l_cumul = dap_cli_server_cmd_check_option(a_argv, l_arg_index, a_argc, "-cumulative") >= l_arg_index;
+
+        // Serialized-reply cache: the book lives in the RAM order index, so the reply is a pure
+        // function of (pair, depth, tick, cumulative) and the pair's orders version - TTL bounds
+        // the staleness of expiring-order filtering and the timestamps.
+        char l_obook_ckey[256];
+        snprintf(l_obook_ckey, sizeof(l_obook_ckey), "obook|%llu|%s|%d|%s|%s|%d",
+                 (unsigned long long)l_net->pub.id.uint64, l_pair_canon_str,
+                 l_depth, l_tick_price_str ? l_tick_price_str : "-",
+                 l_tick_dec_str ? l_tick_dec_str : "-", (int)l_cumul);
+        {
+            uint64_t l_ver = 0, l_hit_ver = 0;
+            bool l_hit_pair_exists = true;
+            dex_pair_key_t l_vkey = {.net_id_quote = l_net->pub.id, .net_id_base = l_net->pub.id};
+            dap_strncpy(l_vkey.token_quote, l_ticker_quote, sizeof(l_vkey.token_quote) - 1);
+            dap_strncpy(l_vkey.token_base, l_ticker_base, sizeof(l_vkey.token_base) - 1);
+            bool l_exists = s_dex_orders_pair_version(&l_vkey, &l_ver);
+            char *l_hit = s_dex_reply_cache_get(l_obook_ckey, &l_hit_ver, &l_hit_pair_exists);
+            if (l_hit) {
+                bool l_valid = l_exists && l_hit_pair_exists && l_hit_ver == l_ver;
+                if (!l_valid)
+                    DAP_DELETE(l_hit);
+                else {
+                    json_object *l_cached = json_tokener_parse(l_hit);
+                    DAP_DELETE(l_hit);
+                    if (l_cached) {
+                        json_object_put(l_json_reply);
+                        *json_arr_reply = l_cached;
+                        return 0;
+                    }
+                }
+            }
+        }
 
         if (l_depth_str) {
             l_depth = atoi(l_depth_str);
@@ -9520,6 +10218,18 @@ static int s_cli_srv_dex(int a_argc, char **a_argv, void **a_str_reply, int a_ve
         json_object_object_add(l_json_reply, "asks", l_arr_asks);
         json_object_object_add(l_json_reply, "bids", l_arr_bids);
         s_add_units(l_json_reply, l_ticker_base, l_ticker_quote);
+        {
+            const char *l_serialized = json_object_to_json_string(l_json_reply);
+            if (l_serialized) {
+                uint64_t l_ver = 0;
+                bool l_exists = true;
+                dex_pair_key_t l_vkey = {.net_id_quote = l_net->pub.id, .net_id_base = l_net->pub.id};
+                dap_strncpy(l_vkey.token_quote, l_ticker_quote, sizeof(l_vkey.token_quote) - 1);
+                dap_strncpy(l_vkey.token_base, l_ticker_base, sizeof(l_vkey.token_base) - 1);
+                l_exists = s_dex_orders_pair_version(&l_vkey, &l_ver);
+                s_dex_reply_cache_put(l_obook_ckey, l_serialized, l_ver, l_exists);
+            }
+        }
     } break; // ORDERBOOK
 
     case CMD_STATUS: {
@@ -9957,6 +10667,7 @@ static int s_cli_srv_dex(int a_argc, char **a_argv, void **a_str_reply, int a_ve
         }
 
         int l_limit = l_limit_str ? atoi(l_limit_str) : DEX_CLI_DEFAULT_LIMIT, l_offset = l_offset_str ? atoi(l_offset_str) : 0;
+        l_limit = s_dex_clamp_user_limit(l_limit_str, l_limit);
         enum { VIEW_EVENTS, VIEW_SUMMARY, VIEW_OHLC, VIEW_VOLUME, VIEW_STATS } l_view = VIEW_EVENTS;
         uint8_t l_filter_flags = 0;
         if (l_view_str) {
@@ -10269,25 +10980,70 @@ static int s_cli_srv_dex(int a_argc, char **a_argv, void **a_str_reply, int a_ve
             break;
         }
 
-        // Common variables for totals
+        // Serialized-reply cache: only the two heaviest views, only the
+        // history-cache data path (the ledger fallback has no version source).
         bool l_want_ohlc = (l_view == VIEW_OHLC);
+        bool l_reply_cacheable = s_dex_history_enabled && (l_view == VIEW_OHLC || l_view == VIEW_VOLUME) && l_bucket != 0;
+        char l_ckey[512];
+        if (l_reply_cacheable) {
+            snprintf(l_ckey, sizeof(l_ckey), "%s|%s|%u|%llu|%llu|%llu|%u|%u|%s|%s|%s",
+                     l_net->pub.name, l_want_ohlc ? "o" : "v", (unsigned)l_bucket,
+                     (unsigned long long)l_t_from, (unsigned long long)(l_t_to ? l_t_to : 0),
+                     (unsigned long long)(unsigned)l_limit, (unsigned)l_offset,
+                     (unsigned)l_filter_flags, l_fill_missing ? "f" : "-",
+                     l_seller_str ? l_seller_str : "-", l_buyer_str ? l_buyer_str : "-");
+            if (l_order_hash_str) {
+                char l_tail[80];
+                snprintf(l_tail, sizeof(l_tail), "|%s", l_order_hash_str);
+                size_t l_len = strlen(l_ckey);
+                snprintf(l_ckey + l_len, sizeof(l_ckey) - l_len, "%s", l_tail);
+            }
+            uint64_t l_hit_ver = 0;
+            bool l_hit_pair_exists = false;
+            char *l_hit = s_dex_reply_cache_get(l_ckey, &l_hit_ver, &l_hit_pair_exists);
+            if (l_hit) {
+                uint64_t l_ver_now = 0;
+                bool l_still_exists = s_dex_history_pair_version(&l_key, &l_ver_now);
+                bool l_valid = l_still_exists == l_hit_pair_exists && l_ver_now == l_hit_ver;
+                if (!l_valid) {
+                    DAP_DELETE(l_hit);
+                } else {
+                    // The cached reply is byte-for-byte what a fresh pass would serialize: hand
+                    // it over raw instead of parsing it into a tree for the executor to
+                    // serialize right back (the executor embeds it into the envelope as-is).
+                    debug_if_f(s_debug_more, L_DEBUG, "history reply cache hit for %s", l_ckey);
+                    dap_cli_cmd_reply_set_raw_json(l_hit);
+                    return 0;
+                }
+            }
+        }
+
+        // Common variables for totals
         uint256_t l_sum_base = uint256_0, l_sum_quote = uint256_0, l_spot_price = uint256_0;
         int q = 0;
 
         if (s_dex_history_enabled) {
             s_hist_totals_ctx_t l_ctx = { };
-            q = s_history_foreach_trade_cache(&l_key, l_t_from, l_t_to ? l_t_to : UINT64_MAX, l_seller_str ? &l_seller_addr : NULL,
-                               l_buyer_str ? &l_buyer_addr : NULL, l_order_hash_str ? &l_order_root : NULL, l_filter_flags,
-                                             s_history_totals_visit, &l_ctx);
+            json_object *l_arr = json_object_new_array();
+            int l_count = 0;
+            if (l_bucket) {
+                // Single pass: the series walk covers every event of the window
+                // exactly once with the same filters, so the command totals ride
+                // along in l_ctx (accumulated by s_calc_ohlcv_from_bucket)
+                // instead of a second full scan per request.
+                l_count = s_history_build_ohlcv_series(&l_key, l_t_from, l_t_to ? l_t_to : UINT64_MAX, l_bucket, l_want_ohlc,
+                                                       l_fill_missing, l_seller_str ? &l_seller_addr : NULL,
+                                                       l_buyer_str ? &l_buyer_addr : NULL,
+                                                       l_order_hash_str ? &l_order_root : NULL, l_filter_flags, l_arr, &l_ctx);
+                q = (int)l_ctx.trades;
+            } else {
+                q = s_history_foreach_trade_cache(&l_key, l_t_from, l_t_to ? l_t_to : UINT64_MAX, l_seller_str ? &l_seller_addr : NULL,
+                                   l_buyer_str ? &l_buyer_addr : NULL, l_order_hash_str ? &l_order_root : NULL, l_filter_flags,
+                                                 s_history_totals_visit, &l_ctx);
+            }
             l_sum_base = l_ctx.sum_base;
             l_sum_quote = l_ctx.sum_quote;
             l_spot_price = l_ctx.last_price;
-            json_object *l_arr = json_object_new_array();
-            int l_count = l_bucket ? s_history_build_ohlcv_series(&l_key, l_t_from, l_t_to ? l_t_to : UINT64_MAX, l_bucket, l_want_ohlc,
-                                                                  l_fill_missing, l_seller_str ? &l_seller_addr : NULL,
-                                                                  l_buyer_str ? &l_buyer_addr : NULL,
-                                                                  l_order_hash_str ? &l_order_root : NULL, l_filter_flags, l_arr)
-                                   : 0;
             if (l_count == -3) {
                 json_object_put(l_arr);
                 json_object_put(l_json_reply);
@@ -10615,6 +11371,14 @@ static int s_cli_srv_dex(int a_argc, char **a_argv, void **a_str_reply, int a_ve
         }
         json_object_object_add(l_json_reply, "totals", l_tot);
         s_add_units(l_json_reply, l_ticker_base, l_ticker_quote);
+        if (l_reply_cacheable) {
+            const char *l_serialized = json_object_to_json_string(l_json_reply);
+            if (l_serialized) {
+                uint64_t l_ver = 0;
+                bool l_exists = s_dex_history_pair_version(&l_key, &l_ver);
+                s_dex_reply_cache_put(l_ckey, l_serialized, l_ver, l_exists);
+            }
+        }
     } break; // HISTORY
 
     case CMD_CANCEL_ALL_BY_SELLER: {
@@ -10647,6 +11411,7 @@ static int s_cli_srv_dex(int a_argc, char **a_argv, void **a_str_reply, int a_ve
         else
             return dap_json_rpc_error_add(*json_arr_reply, -2, "bad -side \"%s\" (use ask|bid)", l_side_str), -2;
         int l_limit = l_limit_str ? atoi(l_limit_str) : INT_MAX, l_cnt = 0;
+        l_limit = s_dex_clamp_user_limit(l_limit_str, l_limit);
         if (l_limit < 0)
             l_limit *= -1;
         if (!l_wallet_str && !l_addr_str)

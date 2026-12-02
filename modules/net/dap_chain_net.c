@@ -78,9 +78,11 @@
 #include "dap_enc_http.h"
 #include "dap_chain_common.h"
 #include "dap_chain_cell.h"
+#include "dap_chain_cs_blocks.h"
 #include "dap_chain_datum_decree.h"
 #include "dap_chain_datum_anchor.h"
 #include "dap_chain_net.h"
+#include "dap_rpc_cache.h"
 #include "dap_chain_net_node_list.h"
 #include "dap_chain_net_tx.h"
 #include "dap_chain_net_anchor.h"
@@ -90,6 +92,7 @@
 #include "dap_chain_node_cli_cmd.h"
 #include "dap_notify_srv.h"
 #include "dap_chain_ledger.h"
+#include "dap_chain_ledger_snapshot.h"
 #include "dap_chain_arbitrage.h"
 #include "dap_global_db.h"
 #include "dap_chain_wallet_cache.h"
@@ -105,6 +108,7 @@
 #include "dap_chain_net_srv_xchange.h"
 #include "dap_chain_cs_esbocs.h"
 #include "dap_chain_net_srv_voting.h"
+#include "dap_chain_net_srv_dex.h"
 #include "dap_global_db_cluster.h"
 #include "dap_link_manager.h"
 #include "dap_stream_cluster.h"
@@ -113,6 +117,7 @@
 #include "dap_context.h"
 #include "dap_chain_cs_esbocs.h"
 #include "dap_chain_policy.h"
+#include "dap_chain_state_cache.h"   // dap_chain_state_cache_set_net_names (snapshot scoping)
 
 #include <stdio.h>
 #include <sys/types.h>
@@ -303,6 +308,10 @@ typedef struct dap_chain_net_pvt{
     dap_chain_net_decree_t *decree;
     decree_table_t *decrees;
     anchor_table_t *anchors;
+    // A reload is stop + purge + start; two of them overlapping means the second purge wipes the
+    // ledger while the first one's chain load is still reading it (SIGSEGV reproduced with two
+    // `ledger reload` commands in a row), so only one may be in flight per network.
+    bool reload_scheduled;
 } dap_chain_net_pvt_t;
 
 #define PVT(a) ((dap_chain_net_pvt_t *)a->pvt)
@@ -402,17 +411,60 @@ static void s_ch_in_pkt_callback(dap_stream_ch_t *a_ch, uint8_t a_type, const vo
 static void s_ch_out_pkt_callback(dap_stream_ch_t *a_ch, uint8_t a_type, const void *a_data, size_t a_data_size, void *a_arg);
 static void s_set_reply_text_node_status_json(dap_chain_net_t *a_net, json_object *a_json_out, int a_version);
 
+// Readiness for the CLI port's "GET /health": every net must be ONLINE (not
+// loading, not resyncing) and, in wallets_cache=all mode, its address index
+// warm - otherwise address queries are answered with 503 and the node must
+// not receive public traffic. Reads only already-maintained state.
+static bool s_net_rpc_ready(char *a_reason, size_t a_reason_size)
+{
+    bool l_any = false;
+    for (dap_chain_net_t *l_net = s_nets_by_name; l_net; l_net = l_net->hh.next) {
+        l_any = true;
+        dap_chain_net_state_t l_state = PVT(l_net)->state;
+        if (l_state != NET_STATE_ONLINE) {
+            snprintf(a_reason, a_reason_size, "net %s %s", l_net->pub.name, dap_chain_net_state_to_str(l_state));
+            return false;
+        }
+        char l_cache_reason[96] = "";
+        if (dap_chain_wallet_cache_mode_all() &&
+                !dap_chain_wallet_cache_is_warm(l_net->pub.id, l_cache_reason, sizeof(l_cache_reason))) {
+            snprintf(a_reason, a_reason_size, "net %s %s", l_net->pub.name, l_cache_reason);
+            return false;
+        }
+    }
+    if (!l_any) {
+        snprintf(a_reason, a_reason_size, "no networks loaded");
+        return false;
+    }
+    return true;
+}
+
 /**
  * @brief
  * init network settings from cellrame-node.cfg file
  * register net* commands in cellframe-node-cli interface
  * @return
  */
+// Token datum registry section (see the dump/load pair below): declared here because
+// the section is registered from dap_chain_net_init(), far above the definition.
+#define DAP_NET_TOKEN_DATUM_REG_SECTION "token_registry"
+static int s_token_datum_reg_snapshot_dump(void *a_ctx, uint64_t a_net_id, dap_string_t *a_out);
+static int s_token_datum_reg_snapshot_load(void *a_ctx, const uint8_t *a_data, size_t a_size);
+
 int dap_chain_net_init()
 {
     dap_ledger_init();
+    dap_rpc_cache_init();
     dap_chain_ch_init();
     dap_chain_net_anchor_init();
+    // The decree datums themselves, replayed on a snapshot-based start. Registered
+    // after the anchor section: sections run in registration order, and the anchors
+    // resolve their decree by hash, so the journal must be replayed first.
+    dap_chain_net_decree_journal_init();
+    // The token datum registry is a load-built index with no other persistence;
+    // as a state it is carried by its own snapshot section.
+    dap_ledger_add_snapshot_section(DAP_NET_TOKEN_DATUM_REG_SECTION, 0,
+            s_token_datum_reg_snapshot_dump, s_token_datum_reg_snapshot_load, NULL);
     dap_stream_ch_chain_net_init();
     dap_chain_node_client_init();
     dap_chain_net_srv_voting_init();
@@ -444,6 +496,7 @@ int dap_chain_net_init()
             "\tPurge the cache of chain net ledger and recalculate it from chain file\n"
         "net -net <net_name> poa_certs list\n"
             "\tPrint list of PoA cerificates for this network\n");
+    dap_cli_server_ready_callback_set(s_net_rpc_ready);
 
     s_debug_more = dap_config_get_item_bool_default(g_config,"chain_net","debug_more", s_debug_more);
     s_node_list_ttl = dap_config_get_item_int32_default(g_config, "global_db", "node_list_ttl", s_node_list_ttl);
@@ -1010,6 +1063,24 @@ void dap_chain_net_load_all()
     uint16_t l_nets_count = HASH_COUNT(s_nets_by_name);
     if (!l_nets_count)
         return log_it(L_ERROR, "No networks initialized!");
+    // Every network exists now, so the state cache can be told which names are
+    // networks: its scoped snapshot dump uses them to keep one network's
+    // registries out of another network's file.
+    {
+        const char *l_net_names[l_nets_count];
+        size_t l_n = 0;
+        for (dap_chain_net_t *l_it = s_nets_by_name; l_it && l_n < l_nets_count; l_it = l_it->hh.next)
+            l_net_names[l_n++] = l_it->pub.name;
+        dap_chain_state_cache_set_net_names(l_net_names, l_n);
+    }
+    // Fork compaction request ('block compact' left a compact.request next to the
+    // cell): run it here, before any loader thread exists - every chain object is
+    // built and its cell file is quiescent, so the rewrite cannot race the load.
+    // The rewrite drops the chain state and the ledger snapshot, and this very
+    // start rebuilds both from the compacted file.
+    for (dap_chain_net_t *l_cnet = s_nets_by_name; l_cnet; l_cnet = l_cnet->hh.next)
+        for (dap_chain_t *l_cchain = l_cnet->pub.chains; l_cchain; l_cchain = l_cchain->next)
+            dap_chain_cs_blocks_compact_on_request(l_cchain);
     pthread_t l_tids[l_nets_count];
     dap_chain_net_t *l_net = s_nets_by_name;
     dap_timerfd_t *l_load_notify_timer = dap_timerfd_start(5000, (dap_timerfd_callback_t)s_net_disk_load_notify_callback, NULL);
@@ -1107,12 +1178,28 @@ void s_set_reply_text_node_status(void **a_str_reply, dap_chain_net_t * a_net){
  * @return true
  * @return false
  */
+static void s_token_datum_reg_purge_chain(dap_chain_t *a_chain);
+
 void dap_chain_net_purge(dap_chain_net_t *l_net)
 {
     dap_chain_net_srv_stake_purge(l_net);
     dap_chain_net_decree_deinit(l_net);
     dap_ledger_purge(l_net->pub.ledger, false);
     dap_chain_wallet_cache_invalidate_net(l_net->pub.id);
+    // dap_ledger_purge fires no tx notifiers: poll state and the token datum
+    // registry would survive the wipe and desync (duplicate polls, stale tokens)
+    dap_chain_net_srv_voting_purge_net(l_net->pub.id);
+    dap_chain_net_srv_dex_purge_net(l_net);
+    {   // per-chain registry purge (same hook dap_chain_net_delete already has)
+        dap_chain_t *l_c = NULL;
+        DL_FOREACH(l_net->pub.chains, l_c)
+            s_token_datum_reg_purge_chain(l_c);
+    }
+    // The chains loaded below carry anchor datums, and an anchor is verified against the signer
+    // keys of the network decree - so the decree has to exist again before the reload, not after
+    // it: creating it only at the end of this function made the first anchor datum dereference a
+    // NULL decree and kill the node (reproduced with `net -net <net> ledger reload`).
+    dap_chain_net_decree_init(l_net);
     dap_chain_t *l_chain = NULL;
     DL_FOREACH(l_net->pub.chains, l_chain) {
         if (l_chain->callback_purge) {
@@ -1131,7 +1218,6 @@ void dap_chain_net_purge(dap_chain_net_t *l_net)
                 debug_if(s_debug_more, L_DEBUG, "Added atom from treshold");
         }
     }
-    dap_chain_net_decree_init(l_net);
 }
 
 /**
@@ -1189,6 +1275,54 @@ static bool s_chain_net_reload_ledger_cache_once(dap_chain_net_t *l_net)
  * @param str_reply
  * @return
  */
+// Owns the reload request until the timer fires: the network may be gone by then, so the
+// callback looks it up by id instead of keeping a pointer.
+static void s_chain_net_reload_timer(void *a_arg)
+{
+    dap_return_if_fail(a_arg);
+    dap_chain_net_id_t l_net_id = *(dap_chain_net_id_t *)a_arg;
+    DAP_DELETE(a_arg);
+    dap_chain_net_t *l_net = dap_chain_net_by_id(l_net_id);
+    if (!l_net) {
+        log_it(L_WARNING, "Network to reload is no longer there");
+        return;
+    }
+    if (!PVT(l_net)->reload_scheduled)   // a second request would overlap with this one
+        return;
+    int l_state = dap_chain_net_stop(l_net);
+    dap_usleep(1000 * 1000);        // let the network go offline before the ledger is purged
+    dap_chain_net_purge(l_net);
+    if (l_state)
+        dap_chain_net_start(l_net);
+    PVT(l_net)->reload_scheduled = false;
+}
+
+/**
+ * @brief Reloads a network (stop, purge the ledger, start) on a timer instead of in place.
+ *
+ * The reload tears the network - and the answer to the command that asked for it - down, so a
+ * CLI handler answers first and the reload follows a second later.
+ */
+bool dap_chain_net_reload_async(dap_chain_net_t *a_net)
+{
+    dap_return_val_if_fail(a_net, false);
+    if (PVT(a_net)->reload_scheduled) {
+        log_it(L_WARNING, "Network %s is already being reloaded, request ignored", a_net->pub.name);
+        return false;
+    }
+    dap_chain_net_id_t *l_net_id = DAP_NEW_Z(dap_chain_net_id_t);
+    dap_return_val_if_fail(l_net_id, false);
+    *l_net_id = a_net->pub.id;
+    PVT(a_net)->reload_scheduled = true;
+    if (dap_proc_thread_timer_add_pri(NULL, s_chain_net_reload_timer, l_net_id, 1000, true,
+                                      DAP_QUEUE_MSG_PRIORITY_NORMAL)) {
+        PVT(a_net)->reload_scheduled = false;
+        DAP_DELETE(l_net_id);
+        return false;
+    }
+    return true;
+}
+
 static int s_cli_net(int argc, char **argv, void **reply, int a_version)
 {
     json_object ** a_json_arr_reply = (json_object **) reply;
@@ -1860,11 +1994,13 @@ static int s_cli_net(int argc, char **argv, void **reply, int a_version)
                 return DAP_CHAIN_NET_JSON_RPC_INVALID_PARAMETER_COMMAND_CA;
             }
         } else if (l_ledger_str && !strcmp(l_ledger_str, "reload")) {
-            int l_return_state = dap_chain_net_stop(l_net);
-            sleep(1);   // wait to net going offline
-            dap_chain_net_purge(l_net);
-            if (l_return_state)
-                dap_chain_net_start(l_net);
+            // Answered first, reloaded a second later: the restart would drop the answer.
+            if (!dap_chain_net_reload_async(l_net)) {
+                json_object_put(l_jobj_return);
+                dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NET_JSON_RPC_UNKNOWN_SUBCOMMANDS,
+                                       "Can't schedule the reload of network %s", l_net->pub.name);
+                return DAP_CHAIN_NET_JSON_RPC_UNKNOWN_SUBCOMMANDS;
+            }
         } else if (l_list_str && !strcmp(l_list_str, "list")) {
             if (!l_net->pub.keys) {
                 json_object_put(l_jobj_return);
@@ -1929,12 +2065,35 @@ static int s_cmp_cfg_pri(dap_config_t *cfg1, dap_config_t *cfg2) {
 /**
  * @brief dap_chain_net_deinit
  */
+void dap_chain_net_snapshot_save_all(void)
+{
+    dap_chain_net_t *l_net = NULL, *l_tmp = NULL;
+    HASH_ITER(hh2, s_nets_by_id, l_net, l_tmp) {
+        if (!l_net->pub.ledger)
+            continue;
+        // A ledger still in load mode (a rebuild or a first scan in progress)
+        // holds a fraction of the state; anchoring it at the chain tip would
+        // claim coverage the file does not carry and the next start would
+        // trust it.
+        if (dap_chain_net_get_load_mode(l_net)) {
+            log_it(L_NOTICE, "Ledger snapshot: %s is still loading - shutdown save skipped",
+                   l_net->pub.name);
+            continue;
+        }
+        dap_ledger_snapshot_save(l_net->pub.ledger, true);
+    }
+}
+
 void dap_chain_net_deinit()
 {
+    dap_rpc_cache_deinit();
     dap_link_manager_deinit();
     dap_chain_net_balancer_deinit();
     dap_chain_net_t *l_net, *l_tmp;
     HASH_ITER(hh2, s_nets_by_id, l_net, l_tmp) {
+        // Note: the ledger snapshots are saved by the caller before the deinit
+        // chain runs (main() after dap_events_wait / the SIGTERM handler). Saving
+        // here as well would rewrite every snapshot twice on a graceful exit.
         dap_chain_net_delete(l_net);
     }
     dap_http_ban_list_client_deinit();
@@ -2059,6 +2218,20 @@ void dap_chain_net_test_set_mempool_cluster(dap_chain_net_t *a_net, dap_global_d
         return;
     if (!PVT(a_net)->mempool_clusters)
         PVT(a_net)->mempool_clusters = a_cluster;
+}
+
+void dap_chain_net_test_set_load_mode(dap_chain_net_t *a_net, bool a_load_mode)
+{
+    if (!a_net)
+        return;
+    PVT(a_net)->state = a_load_mode ? NET_STATE_LOADING : NET_STATE_OFFLINE;
+}
+
+void dap_chain_net_test_set_state(dap_chain_net_t *a_net, dap_chain_net_state_t a_state)
+{
+    if (!a_net)
+        return;
+    PVT(a_net)->state = a_state;
 }
 #endif
 
@@ -2216,7 +2389,9 @@ int s_net_init(const char *a_net_name, const char *a_path, uint16_t a_acl_idx)
         PVT( l_net )->node_role.enums = NODE_ROLE_FULL; // TODO: implement light mode
     case NODE_ROLE_FULL:
         l_ledger_flags |= DAP_LEDGER_CHECK_LOCAL_DS;
-        if (dap_config_get_item_bool_default(g_config, "ledger", "cache_enabled", false))
+        // On by default: the cache turns a restart from "re-process every transaction of every
+        // chain" into "read the cached state, continue from the last written point".
+        if (dap_config_get_item_bool_default(g_config, "ledger", "cache_enabled", true))
             l_ledger_flags |= DAP_LEDGER_CACHE_ENABLED;
     default:
         l_ledger_flags |= DAP_LEDGER_CHECK_CELLS_DS | DAP_LEDGER_CHECK_TOKEN_EMISSION;
@@ -2224,22 +2399,34 @@ int s_net_init(const char *a_net_name, const char *a_path, uint16_t a_acl_idx)
     if (dap_config_get_item_bool_default(g_config, "ledger", "mapped", true))
         l_ledger_flags |= DAP_LEDGER_MAPPED;
 
+    bool l_ledger_cell_chain = false;
     for (dap_chain_t *l_chain = l_net->pub.chains; l_chain; l_chain = l_chain->next) {
         if (l_chain->callback_load_from_gdb) {
-            l_ledger_flags &= ~DAP_LEDGER_MAPPED;
             l_ledger_flags |= DAP_LEDGER_THRESHOLD_ENABLED;
             continue;
         }
+        // A cell-backed chain exists: the ledger's transaction datums come from a
+        // memory-mapped cell and can be kept by pointer. A chain that loads from
+        // GDB (zerochain/DAG) must NOT drag the whole ledger into copy mode - its
+        // datums are not ledger transactions, and copying every tx body kept the
+        // entire chain in the heap (a fresh resync: 15.8 GB anon-rss, OOM-killed;
+        // seen again as ~32 KB of heap growth per applied block).
+        l_ledger_cell_chain = true;
         if (!l_chain->callback_get_poa_certs)
             continue;
         if (!l_net->pub.keys)
             l_net->pub.keys = l_chain->callback_get_poa_certs(l_chain, NULL, NULL);
     }
+    if (!l_ledger_cell_chain)
+        l_ledger_flags &= ~DAP_LEDGER_MAPPED;
     if (!l_net->pub.keys)
         log_it(L_WARNING, "PoA certificates for net %s not found", l_net->pub.name);
 
     // init LEDGER model
     l_net->pub.ledger = dap_ledger_create(l_net, l_ledger_flags);
+    log_it(L_NOTICE, "Ledger for net %s: mapped=%d cached=%d threshold=%d", l_net->pub.name,
+           !!(l_ledger_flags & DAP_LEDGER_MAPPED), !!(l_ledger_flags & DAP_LEDGER_CACHE_ENABLED),
+           !!(l_ledger_flags & DAP_LEDGER_THRESHOLD_ENABLED));
     // Decrees initializing
     dap_chain_net_decree_init(l_net);
     return 0;
@@ -2265,6 +2452,10 @@ static void *s_net_load(void *a_arg)
            l_net_pvt->state == NET_STATE_LOADING ? "NET_STATE_LOADING" : 
            l_net_pvt->state == NET_STATE_OFFLINE ? "NET_STATE_OFFLINE" : "OTHER");
     l_net_pvt->state = NET_STATE_LOADING;
+    // NOTE: no wallet-cache bulk_reset here - the wallet cache is invalidated by the purge/reload
+    // paths themselves (dap_chain_wallet_cache_invalidate_net), and a v2 ledger
+    // snapshot restores the unspent index across restarts: resetting the completion
+    // marker at every start forced a full history walk even though the index was ready.
 
     // Load stake cache if ledger cache is enabled
     // This sets up cache_tx_check_callback which is used in dap_ledger_tx_load
@@ -2285,6 +2476,12 @@ static void *s_net_load(void *a_arg)
     dap_chain_t *l_chain = l_net->pub.chains;
     clock_t l_chain_load_start_time; 
     l_chain_load_start_time = clock(); 
+    // Replay order merge: on a from-scratch load the zerochain token/emission datums
+    // are deferred and released at main's block time (dap_chain_net_replay_defer_try).
+    // No-op unless [ledger] replay_merged_order is set.
+    bool l_replay_ordered = dap_chain_net_get_load_mode(l_net);
+    if (l_replay_ordered)
+        dap_chain_net_replay_defer_begin(l_net);
     while (l_chain) {
         l_net->pub.fee_value = uint256_0;
         l_net->pub.fee_addr = c_dap_chain_addr_blank;
@@ -2325,6 +2522,16 @@ static void *s_net_load(void *a_arg)
         log_it(L_NOTICE, "[%s] Chain [%s] processing took %f seconds", l_chain->net_name, l_chain->name, time_taken);
         l_chain = l_chain->next;
     }
+    if (l_replay_ordered)
+        dap_chain_net_replay_defer_end(l_net);
+    // Deferred replay of [ledger] replay_retry_list: the chain file keeps atoms in
+    // arrival order, so the walk can meet a child before its parent and reject it
+    // with "previous not found" even though the rest of the network applied it.
+    // Every chain is in the ledger now - apply those datums before the net leaves
+    // load mode, so the state matches the legacy fleet's.
+    if (l_replay_ordered)
+        for (dap_chain_t *l_retry_chain = l_net->pub.chains; l_retry_chain; l_retry_chain = l_retry_chain->next)
+            dap_chain_cs_blocks_replay_retry(l_retry_chain);
     dap_ledger_load_end(l_net->pub.ledger);
     
     // Load fee_addr from main.cfg configuration
@@ -3120,6 +3327,20 @@ static void s_token_datum_reg_add(dap_chain_t *a_chain, dap_chain_datum_t *a_dat
     DAP_DELETE(l_token);
 }
 
+// Has this token declaration/update datum already been processed? The registry is
+// the exact by-hash record (see dap_chain_token_datum_list), so it answers the same
+// "already decided" question the ledger item table answers for transactions.
+static bool s_token_datum_is_known(const dap_hash_fast_t *a_hash)
+{
+    if (!a_hash)
+        return false;
+    pthread_mutex_lock(&s_token_datum_reg_lock);
+    dap_chain_token_datum_reg_t *l_entry = NULL;
+    HASH_FIND(hh, s_token_datum_reg, a_hash, sizeof(*a_hash), l_entry);
+    pthread_mutex_unlock(&s_token_datum_reg_lock);
+    return l_entry != NULL;
+}
+
 static void s_token_datum_reg_remove(dap_hash_fast_t *a_hash)
 {
     if (!a_hash)
@@ -3159,12 +3380,162 @@ static int s_token_datum_info_cmp(const void *a, const void *b)
 // Copy every token datum of a_chain (optionally only for a ticker) into a
 // freshly allocated array, ordered by creation time like the datum iterator
 // used to yield them. Caller frees *a_out with DAP_DELETE.
+// The token datum registry (which datums declare/update tokens, for `token list`)
+// is built by the datum walk and had no persistence: a snapshot-based start came up
+// with an empty registry and the token listing silently lost its declarations.
+// Per the state-not-replay rule it is stored as a section and loaded verbatim.
+static int s_token_datum_reg_snapshot_dump(void *a_ctx, uint64_t a_net_id, dap_string_t *a_out)
+{
+    (void)a_ctx;
+    dap_chain_net_t *l_net = dap_chain_net_by_id((dap_chain_net_id_t){ .uint64 = a_net_id });
+    if (!l_net)
+        return 0;
+    uint64_t l_count = 0;
+    pthread_mutex_lock(&s_token_datum_reg_lock);
+    for (dap_chain_token_datum_reg_t *l_e = s_token_datum_reg; l_e; l_e = l_e->hh.next)
+        if (l_e->chain && l_e->chain->net_id.uint64 == a_net_id)
+            ++l_count;
+    uint64_t l_hdr[2] = { a_net_id, l_count };
+    bool l_ok = dap_string_append_len(a_out, (const char *)l_hdr, sizeof(l_hdr)) != NULL;
+    for (dap_chain_token_datum_reg_t *l_e = s_token_datum_reg; l_ok && l_e; l_e = l_e->hh.next) {
+        if (!l_e->chain || l_e->chain->net_id.uint64 != a_net_id)
+            continue;
+        struct DAP_PACKED {
+            uint64_t chain_id;
+            uint8_t hash[sizeof(dap_chain_hash_fast_t)];
+            uint64_t ts_create;
+            int32_t ret_code;
+            uint16_t token_type;
+            char ticker[DAP_CHAIN_TICKER_SIZE_MAX];
+        } l_rec = { .chain_id = l_e->chain->id.uint64, .ts_create = l_e->ts_create,
+                .ret_code = l_e->ret_code, .token_type = l_e->token_type };
+        memcpy(l_rec.hash, &l_e->hash, sizeof(l_rec.hash));
+        dap_strncpy(l_rec.ticker, l_e->ticker, sizeof(l_rec.ticker) - 1);
+        l_ok = dap_string_append_len(a_out, (const char *)&l_rec, sizeof(l_rec)) != NULL;
+    }
+    pthread_mutex_unlock(&s_token_datum_reg_lock);
+    return l_ok ? 0 : -2;
+}
+
+static int s_token_datum_reg_snapshot_load(void *a_ctx, const uint8_t *a_data, size_t a_size)
+{
+    (void)a_ctx;
+    // The section carries the net id before the record count: the registry's records
+    // name their chain by id, and the net must be resolved to look them up.
+    if (!a_data || a_size < 2 * sizeof(uint64_t))
+        return -1;
+    uint64_t l_net_id = 0, l_count = 0;
+    memcpy(&l_net_id, a_data, sizeof(l_net_id));
+    memcpy(&l_count, a_data + sizeof(l_net_id), sizeof(l_count));
+    dap_chain_net_t *l_net = dap_chain_net_by_id((dap_chain_net_id_t){ .uint64 = l_net_id });
+    if (!l_net)
+        return -2;
+    const uint8_t *l_ptr = a_data + 2 * sizeof(uint64_t), *l_end = a_data + a_size;
+    struct DAP_PACKED {
+        uint64_t chain_id;
+        uint8_t hash[sizeof(dap_chain_hash_fast_t)];
+        uint64_t ts_create;
+        int32_t ret_code;
+        uint16_t token_type;
+        char ticker[DAP_CHAIN_TICKER_SIZE_MAX];
+    } l_rec;
+    size_t l_loaded = 0;
+    for (uint64_t i = 0; i < l_count; ++i) {
+        if ((size_t)(l_end - l_ptr) < sizeof(l_rec))
+            return -2;
+        memcpy(&l_rec, l_ptr, sizeof(l_rec));
+        l_ptr += sizeof(l_rec);
+        dap_chain_hash_fast_t l_hash = {};
+        memcpy(&l_hash, l_rec.hash, sizeof(l_hash));
+        // The chain is resolved by its id through the chain registry: a restored
+        // entry must not hold a pointer that predates the chain objects.
+        dap_chain_t *l_chain = dap_chain_find_by_id(l_net->pub.id, (dap_chain_id_t){ .uint64 = l_rec.chain_id });
+        if (!l_chain)
+            continue;
+        pthread_mutex_lock(&s_token_datum_reg_lock);
+        dap_chain_token_datum_reg_t *l_entry = NULL;
+        HASH_FIND(hh, s_token_datum_reg, &l_hash, sizeof(l_hash), l_entry);
+        if (!l_entry) {
+            l_entry = DAP_NEW_Z(dap_chain_token_datum_reg_t);
+            if (l_entry) {
+                l_entry->hash = l_hash;
+                HASH_ADD(hh, s_token_datum_reg, hash, sizeof(l_hash), l_entry);
+            }
+        }
+        if (l_entry) {
+            l_entry->chain = l_chain;
+            l_entry->ts_create = l_rec.ts_create;
+            l_entry->ret_code = l_rec.ret_code;
+            l_entry->token_type = l_rec.token_type;
+            dap_strncpy(l_entry->ticker, l_rec.ticker, sizeof(l_entry->ticker) - 1);
+            ++l_loaded;
+        }
+        pthread_mutex_unlock(&s_token_datum_reg_lock);
+    }
+    log_it(L_NOTICE, "Token registry: %zu token datum(s) restored", l_loaded);
+    return 0;
+}
+
+// Chains whose registry rebuild was already attempted. A pointer set is enough:
+// it is only a guard against walking the chain again when the walk legitimately
+// finds no token datums at all (an empty answer must not re-walk on every CLI
+// call); the chain objects live for the process's lifetime.
+static bool s_token_datum_reg_rebuild_tried(dap_chain_t *a_chain)
+{
+    static dap_chain_t *s_tried[8];
+    static size_t s_n_tried;
+    for (size_t i = 0; i < s_n_tried; ++i)
+        if (s_tried[i] == a_chain)
+            return true;
+    if (s_n_tried < 8)
+        s_tried[s_n_tried++] = a_chain;
+    return false;
+}
+
+// A no-scan start never walks datums, so the registry `token list` reads comes
+// up empty - and the snapshot section, dumped from that registry, is written a
+// header only. That is self-sustaining (live on cf-mm-0, 5.7-79: `token list`
+// answered "tokens: 0" while the restored ledger held every declaration).
+// Rebuild on demand by walking the chain's datum iterator: it reads block
+// bodies transiently (dap_chain_block_cache_transient), so the whole-chain walk
+// keeps one body in the heap at most. The walk FILLS the registry, so the next
+// snapshot carries it and later starts need no walk at all.
+static bool s_token_datum_reg_rebuild_walk(dap_chain_t *a_chain)
+{
+    if (!a_chain || !a_chain->callback_datum_iter_create)
+        return false;
+    dap_chain_datum_iter_t *l_iter = a_chain->callback_datum_iter_create(a_chain);
+    if (!l_iter)
+        return false;
+    size_t l_found = 0;
+    for (dap_chain_datum_t *l_datum = a_chain->callback_datum_iter_get_first(l_iter);
+            l_datum; l_datum = a_chain->callback_datum_iter_get_next(l_iter)) {
+        if (l_datum->header.type_id != DAP_CHAIN_DATUM_TOKEN)
+            continue;
+        dap_hash_fast_t l_hash = {};
+        if (l_iter->cur_hash)
+            l_hash = *l_iter->cur_hash;
+        else
+            dap_chain_datum_calc_hash(l_datum, &l_hash);
+        s_token_datum_reg_add(a_chain, l_datum, &l_hash, l_iter->ret_code);
+        ++l_found;
+    }
+    a_chain->callback_datum_iter_delete(l_iter);
+    if (l_found)
+        log_it(L_NOTICE, "Token registry: %zu token datum(s) rebuilt by a chain walk", l_found);
+    return l_found > 0;
+}
+
 size_t dap_chain_token_datum_list(dap_chain_t *a_chain, dap_chain_token_datum_info_t **a_out)
 {
     if (a_out)
         *a_out = NULL;
     if (!a_chain || !a_out)
         return 0;
+    // Lazy once-per-chain rebuild for a no-scan start (see the helper): only the
+    // chain that actually answers the listing pays for the walk, and only once.
+    if (!s_token_datum_reg_rebuild_tried(a_chain))
+        s_token_datum_reg_rebuild_walk(a_chain);
     size_t l_count = 0;
     pthread_mutex_lock(&s_token_datum_reg_lock);
     dap_chain_token_datum_reg_t *l_entry = NULL;
@@ -3195,7 +3566,375 @@ size_t dap_chain_token_datum_list(dap_chain_t *a_chain, dap_chain_token_datum_in
     return l_i;
 }
 
-int dap_chain_datum_add(dap_chain_t *a_chain, dap_chain_datum_t *a_datum, size_t a_datum_size, dap_hash_fast_t *a_datum_hash, void *a_datum_index_data)
+/* *** Transaction replay tally ***
+ * Every TX datum of a chain goes through dap_ledger_tx_load() during the load pass.
+ * A snapshot-based start applies none of them (the items are restored), so the
+ * distribution of results is the only direct evidence of what a from-scratch replay
+ * would do with the same chain: how many transactions it applies, how many it finds
+ * already cached and how many it rejects, by code.
+ */
+#define DAP_NET_TX_TALLY_CODES 24
+typedef struct s_net_tx_tally {
+    _Atomic int64_t code;
+    _Atomic uint64_t count;
+} s_net_tx_tally_t;
+static s_net_tx_tally_t s_tx_tally[DAP_NET_TX_TALLY_CODES];
+static _Atomic uint64_t s_tx_tally_ok, s_tx_tally_cached;
+static _Atomic uint32_t s_tx_tally_logged;
+
+// Block attribution for replay diagnostics. The load pass runs one thread per net
+// and applies a block's datums sequentially, so a thread-local position is exact.
+static _Thread_local uint64_t t_replay_block_num;
+
+// Loader context: this thread is applying datums that came out of an accepted chain
+// - a block being loaded from the cell, a DAG event, a deferred merged-order datum,
+// or a chain-cache rebuild. Trusted replay keys on it (see s_check_hal_or_replay):
+// it is what separates "the network's verdict, rebuild from it" from "an operator
+// is submitting this datum now" (mempool/live RPC), where full validation stays.
+// A depth, not a bool: the drain runs inside the block loop and the DAG applies
+// inside its own nested paths; mismatched push/pop must not silently lift the gate.
+static _Thread_local unsigned t_replay_loader_depth;
+
+void dap_chain_net_replay_loader_push(void)
+{
+    ++t_replay_loader_depth;
+}
+
+void dap_chain_net_replay_loader_pop(void)
+{
+    if (t_replay_loader_depth)
+        --t_replay_loader_depth;
+}
+
+bool dap_chain_net_replay_in_loader(void)
+{
+    return t_replay_loader_depth != 0;
+}
+
+void dap_chain_net_replay_note_block(uint64_t a_block_num)
+{
+    t_replay_block_num = a_block_num;
+}
+
+uint64_t dap_chain_net_replay_block_num(void)
+{
+    return t_replay_block_num;
+}
+
+void dap_chain_net_tx_replay_tally(int a_result, const dap_hash_fast_t *a_tx_hash)
+{
+    if (a_result == 0) {
+        atomic_fetch_add(&s_tx_tally_ok, 1);
+        return;
+    }
+    if (a_result == DAP_LEDGER_CHECK_ALREADY_CACHED) {
+        atomic_fetch_add(&s_tx_tally_cached, 1);
+        return;
+    }
+    // Rejections: a fixed table keyed by code, plus the first few hashes for a
+    // post-mortem. Bounded work per datum, no allocation.
+    for (int i = 0; i < DAP_NET_TX_TALLY_CODES; ++i) {
+        int64_t l_code = atomic_load(&s_tx_tally[i].code);
+        if (l_code == a_result) {
+            atomic_fetch_add(&s_tx_tally[i].count, 1);
+            break;
+        }
+        if (l_code == 0) {
+            int64_t l_expected = 0;
+            if (atomic_compare_exchange_strong(&s_tx_tally[i].code, &l_expected, a_result)) {
+                atomic_fetch_add(&s_tx_tally[i].count, 1);
+                break;
+            }
+            if (atomic_load(&s_tx_tally[i].code) == a_result) {
+                atomic_fetch_add(&s_tx_tally[i].count, 1);
+                break;
+            }
+        }
+    }
+    if (atomic_fetch_add(&s_tx_tally_logged, 1) < 20)
+        log_it(L_WARNING, "Ledger replay: tx %s rejected with code %d",
+               a_tx_hash ? dap_hash_fast_to_str_static(a_tx_hash) : "-", a_result);
+}
+
+void dap_chain_net_tx_replay_summary(void)
+{
+    uint64_t l_ok = atomic_exchange(&s_tx_tally_ok, 0);
+    uint64_t l_cached = atomic_exchange(&s_tx_tally_cached, 0);
+    atomic_store(&s_tx_tally_logged, 0);
+    if (!l_ok && !l_cached) {
+        for (int i = 0; i < DAP_NET_TX_TALLY_CODES; ++i)
+            if (atomic_load(&s_tx_tally[i].code))
+                goto l_have_rejects;
+        return;   // nothing was replayed (pure snapshot start)
+    }
+l_have_rejects:;
+    char l_rej[512] = {0};
+    size_t l_off = 0;
+    uint64_t l_total = l_ok + l_cached;
+    for (int i = 0; i < DAP_NET_TX_TALLY_CODES; ++i) {
+        int64_t l_code = atomic_exchange(&s_tx_tally[i].code, 0);
+        uint64_t l_count = atomic_exchange(&s_tx_tally[i].count, 0);
+        if (!l_code)
+            continue;
+        if (l_off < sizeof(l_rej))
+            l_off += snprintf(l_rej + l_off, sizeof(l_rej) - l_off, "%s%d=%" DAP_UINT64_FORMAT_U,
+                              l_off ? ", " : " ", (int)l_code, l_count);
+        l_total += l_count;
+    }
+    log_it(L_NOTICE, "Ledger replay tally: %" DAP_UINT64_FORMAT_U " tx datum(s) processed "
+           "(applied %" DAP_UINT64_FORMAT_U ", already cached %" DAP_UINT64_FORMAT_U
+           ", rejected%" DAP_UINT64_FORMAT_U " of %" DAP_UINT64_FORMAT_U ")%s",
+           l_total, l_ok, l_cached, l_total - l_ok - l_cached, l_total, l_rej[0] ? l_rej : " none");
+    // Rule 0xB impact measurement: how often an input verificator suppressed the
+    // DEX/XCHANGE order-creation check on this history. Zero means the rule changes
+    // nothing for the blocks already on chain; non-zero names exactly how many
+    // creations ran unvalidated, which is what the decree has to weigh.
+    log_it(L_NOTICE, "Policy 0xB measurement: DEX/XCHANGE order-creation check suppressed "
+           "%" DAP_UINT64_FORMAT_U " time(s), restored by the rule %" DAP_UINT64_FORMAT_U " time(s)",
+           dap_ledger_dex_gate_suppressed_count(), dap_ledger_dex_gate_unlocked_count());
+}
+
+/* *** Replay order merge: era-correct token state during a from-scratch load ***
+ * A replay applies the whole zerochain (all token permission updates up to the
+ * present) before main, so main datums of 2022-2023 are checked against today's
+ * token permissions and get ADDR_FORBIDDEN; their outputs never exist and every
+ * spender fails with PREV_TX_NOT_FOUND (~646k tx cascade). Live nodes
+ * interleave the chains by wall clock, so the deferred token UPDATE datums are
+ * released at main's own block time instead. Declarations and emissions stay
+ * eager: they carry the initial state and the value a main transaction spends.
+ * Entries hold file positions only: the DAG keeps event pointers inside the
+ * cell mapping window, which is dropped when the zerochain load ends.
+ * Off by default: [ledger] replay_merged_order=true. */
+#include <fcntl.h>
+#include <unistd.h>
+#include "dap_chain_cs_dag_event.h"
+
+#define DAP_REPLAY_DEFER_CONTEXTS 4
+
+typedef struct s_replay_defer_item {
+    dap_time_t ts;
+    uint64_t file_offset;
+    uint32_t event_size;
+    dap_hash_fast_t datum_hash;
+} s_replay_defer_item_t;
+
+typedef struct s_replay_defer_ctx {
+    uint64_t net_id;
+    dap_chain_t *chain;
+    int fd;
+    bool active, sorted;
+    size_t count, cap, head;
+    s_replay_defer_item_t *items;
+} s_replay_defer_ctx_t;
+
+static s_replay_defer_ctx_t s_replay_defer[DAP_REPLAY_DEFER_CONTEXTS];
+static _Atomic uint64_t s_replay_defer_applied, s_replay_defer_failed;
+static _Atomic uint32_t s_replay_defer_fail_logged;
+
+static bool s_replay_defer_enabled(void)
+{
+    static int l_enabled = -1;
+    if (l_enabled < 0)
+        l_enabled = dap_config_get_item_bool_default(g_config, "ledger", "replay_merged_order", false) ? 1 : 0;
+    return l_enabled == 1;
+}
+
+static s_replay_defer_ctx_t *s_replay_defer_ctx(uint64_t a_net_id)
+{
+    s_replay_defer_ctx_t *l_free = NULL;
+    for (size_t i = 0; i < DAP_REPLAY_DEFER_CONTEXTS; ++i) {
+        if (s_replay_defer[i].net_id == a_net_id)
+            return &s_replay_defer[i];
+        if (!s_replay_defer[i].net_id && !l_free)
+            l_free = &s_replay_defer[i];
+    }
+    if (l_free) {
+        l_free->net_id = a_net_id;
+        l_free->fd = -1;
+    }
+    return l_free;
+}
+
+void dap_chain_net_replay_defer_begin(dap_chain_net_t *a_net)
+{
+    if (!a_net || !s_replay_defer_enabled())
+        return;
+    log_it(L_NOTICE, "Replay order merge: armed for net %s", a_net->pub.name);
+    s_replay_defer_ctx_t *l_ctx = s_replay_defer_ctx(a_net->pub.id.uint64);
+    if (!l_ctx)
+        return;
+    DAP_DEL_Z(l_ctx->items);
+    l_ctx->chain = NULL;
+    l_ctx->count = l_ctx->cap = l_ctx->head = 0;
+    l_ctx->sorted = false;
+    l_ctx->active = true;
+}
+
+bool dap_chain_net_replay_defer_try(dap_chain_t *a_chain, dap_time_t a_ts, uint64_t a_file_offset,
+                                    uint32_t a_event_size, const dap_hash_fast_t *a_datum_hash)
+{
+    static int s_dbg;
+    if (s_dbg < 3) {
+        dap_chain_net_t *l_net_dbg = a_chain ? dap_chain_net_by_id(a_chain->net_id) : NULL;
+        s_replay_defer_ctx_t *l_ctx_dbg = l_net_dbg ? s_replay_defer_ctx(l_net_dbg->pub.id.uint64) : NULL;
+        log_it(L_NOTICE, "Replay order merge: try ts=%" DAP_UINT64_FORMAT_U " off=%" DAP_UINT64_FORMAT_U
+               " size=%u enabled=%d active=%d", (uint64_t)a_ts, a_file_offset, a_event_size,
+               s_replay_defer_enabled(), l_ctx_dbg ? (int)l_ctx_dbg->active : -1);
+        ++s_dbg;
+    }
+    if (!a_chain || !a_file_offset || !a_event_size || !a_datum_hash || !s_replay_defer_enabled())
+        return false;
+    dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
+    s_replay_defer_ctx_t *l_ctx = l_net ? s_replay_defer_ctx(l_net->pub.id.uint64) : NULL;
+    if (!l_ctx || !l_ctx->active)
+        return false;
+    if (l_ctx->count == l_ctx->cap) {
+        size_t l_new_cap = l_ctx->cap ? l_ctx->cap * 2 : 4096;
+        s_replay_defer_item_t *l_new = DAP_REALLOC_COUNT(l_ctx->items, l_new_cap);
+        if (!l_new) {
+            log_it(L_CRITICAL, "%s", c_error_memory_alloc);
+            return false;
+        }
+        l_ctx->items = l_new;
+        l_ctx->cap = l_new_cap;
+    }
+    s_replay_defer_item_t *l_it = &l_ctx->items[l_ctx->count++];
+    l_it->ts = a_ts;
+    l_it->file_offset = a_file_offset;
+    l_it->event_size = a_event_size;
+    l_it->datum_hash = *a_datum_hash;
+    l_ctx->chain = a_chain;
+    l_ctx->sorted = false;
+    return true;
+}
+
+static int s_replay_defer_item_cmp(const void *a_a, const void *a_b)
+{
+    const s_replay_defer_item_t *l_a = a_a, *l_b = a_b;
+    if (l_a->ts != l_b->ts)
+        return l_a->ts < l_b->ts ? -1 : 1;
+    return l_a->file_offset < l_b->file_offset ? -1 : (l_a->file_offset > l_b->file_offset ? 1 : 0);
+}
+
+// Applies deferred datums with ts <= a_until; a_until == 0 drains everything.
+static void s_replay_defer_drain(s_replay_defer_ctx_t *a_ctx, dap_time_t a_until)
+{
+    if (!a_ctx || !a_ctx->active || !a_ctx->count)
+        return;
+    if (!a_ctx->sorted) {
+        qsort(a_ctx->items, a_ctx->count, sizeof(s_replay_defer_item_t), s_replay_defer_item_cmp);
+        a_ctx->sorted = true;
+    }
+    if (a_ctx->fd < 0) {
+        dap_chain_cell_t *l_cell = a_ctx->chain
+                ? dap_chain_cell_find_by_id(a_ctx->chain, a_ctx->chain->active_cell_id) : NULL;
+        if (!l_cell || !l_cell->file_storage_path[0])
+            return;
+        a_ctx->fd = open(l_cell->file_storage_path, O_RDONLY | O_CLOEXEC);
+        if (a_ctx->fd < 0) {
+            log_it(L_ERROR, "Replay order merge: can't open %s, deferred datums stay inline",
+                   l_cell->file_storage_path);
+            a_ctx->active = false;
+            return;
+        }
+    }
+    // Loader context: a deferred datum being released is still a datum of an accepted
+    // chain, applied here instead of in its zerochain pass. The drain also runs from
+    // defer_end() outside any block loop, so the context cannot be inherited from the
+    // caller - pushed here for the apply loop only (a depth; nesting is fine).
+    dap_chain_net_replay_loader_push();
+    while (a_ctx->head < a_ctx->count) {
+        s_replay_defer_item_t *l_it = &a_ctx->items[a_ctx->head];
+        if (a_until && l_it->ts > a_until)
+            break;
+        uint8_t *l_buf = DAP_NEW_Z_SIZE(uint8_t, l_it->event_size);
+        if (!l_buf) {
+            log_it(L_CRITICAL, "%s", c_error_memory_alloc);
+            break;
+        }
+        ssize_t l_rd = pread(a_ctx->fd, l_buf, l_it->event_size, (off_t)l_it->file_offset);
+        if (l_rd == (ssize_t)l_it->event_size) {
+            dap_chain_datum_t *l_datum = dap_chain_cs_dag_event_get_datum(
+                    (dap_chain_cs_dag_event_t *)l_buf, l_it->event_size);
+            if (l_datum) {
+                size_t l_datum_size = sizeof(l_datum->header) + l_datum->header.data_size;
+                dap_hash_fast_t l_hash = l_it->datum_hash;
+                int l_rc = dap_chain_datum_add(a_ctx->chain, l_datum, l_datum_size, &l_hash, NULL);
+                // Drain tally: a deferred datum that fails here is lost for the era it
+                // was meant to serve, and every main tx relying on it cascades - the
+                // distribution tells whether the merged order itself is at fault.
+                if (l_rc == 0)
+                    ++s_replay_defer_applied;
+                else {
+                    ++s_replay_defer_failed;
+                    if (s_replay_defer_fail_logged < 5) {
+                        log_it(L_WARNING, "Replay order merge: deferred datum %s failed with code %d"
+                               " (ts=%" DAP_UINT64_FORMAT_U ")", dap_hash_fast_to_str_static(&l_hash),
+                               l_rc, (uint64_t)l_it->ts);
+                        ++s_replay_defer_fail_logged;
+                    }
+                }
+            }
+        } else {
+            log_it(L_WARNING, "Replay order merge: short read at %" DAP_UINT64_FORMAT_U " (%zd of %u)",
+                   l_it->file_offset, l_rd, l_it->event_size);
+        }
+        DAP_DELETE(l_buf);
+        ++a_ctx->head;
+    }
+    if (a_ctx->head == a_ctx->count) {
+        DAP_DEL_Z(a_ctx->items);
+        a_ctx->count = a_ctx->cap = a_ctx->head = 0;
+    }
+    dap_chain_net_replay_loader_pop();
+}
+
+void dap_chain_net_replay_drain_until(dap_chain_net_t *a_net, dap_time_t a_ts)
+{
+    if (!a_net || !s_replay_defer_enabled())
+        return;
+    s_replay_defer_drain(s_replay_defer_ctx(a_net->pub.id.uint64), a_ts);
+}
+
+void dap_chain_net_replay_defer_end(dap_chain_net_t *a_net)
+{
+    s_replay_defer_ctx_t *l_ctx = a_net ? s_replay_defer_ctx(a_net->pub.id.uint64) : NULL;
+    if (!l_ctx || !l_ctx->active)
+        return;
+    s_replay_defer_drain(l_ctx, 0);
+    log_it(L_NOTICE, "Replay order merge: net %s drained %" DAP_UINT64_FORMAT_U
+           " datum(s) applied, %" DAP_UINT64_FORMAT_U " failed", a_net->pub.name,
+           (uint64_t)atomic_load(&s_replay_defer_applied), (uint64_t)atomic_load(&s_replay_defer_failed));
+    if (l_ctx->fd >= 0) {
+        close(l_ctx->fd);
+        l_ctx->fd = -1;
+    }
+    DAP_DEL_Z(l_ctx->items);
+    l_ctx->count = l_ctx->cap = l_ctx->head = 0;
+    l_ctx->active = false;
+    l_ctx->chain = NULL;
+}
+
+static int s_datum_add_scoped(dap_chain_t *a_chain, dap_chain_datum_t *a_datum, size_t a_datum_size,
+                              dap_hash_fast_t *a_datum_hash, void *a_datum_index_data);
+
+/* The hard accept/reject lists are read from the chain's own config, so every
+ * lookup they drive has to know which chain is asking. The body returns from a
+ * dozen places; the scope is set here, around it, and restored once. */
+int dap_chain_datum_add(dap_chain_t *a_chain, dap_chain_datum_t *a_datum, size_t a_datum_size,
+                        dap_hash_fast_t *a_datum_hash, void *a_datum_index_data)
+{
+    if (!a_chain)
+        return -1;
+    uint64_t l_prev_scope = dap_ledger_hal_scope_get();
+    dap_ledger_hal_scope_set(a_chain->id.uint64);
+    int l_ret = s_datum_add_scoped(a_chain, a_datum, a_datum_size, a_datum_hash, a_datum_index_data);
+    dap_ledger_hal_scope_set(l_prev_scope);
+    return l_ret;
+}
+
+static int s_datum_add_scoped(dap_chain_t *a_chain, dap_chain_datum_t *a_datum, size_t a_datum_size,
+                              dap_hash_fast_t *a_datum_hash, void *a_datum_index_data)
 {
     size_t l_datum_data_size = a_datum->header.data_size;
     if (a_datum_size < l_datum_data_size + sizeof(a_datum->header)) {
@@ -3203,9 +3942,34 @@ int dap_chain_datum_add(dap_chain_t *a_chain, dap_chain_datum_t *a_datum, size_t
                a_datum_size );
         return -101;
     }
-    dap_ledger_t *l_ledger = dap_chain_net_by_id(a_chain->net_id)->pub.ledger;
-    if ( dap_ledger_datum_is_blacklisted(l_ledger, *a_datum_hash) )
-        return log_it(L_ERROR, "[%s] Datum is blackilsted", dap_chain_hash_fast_to_str_static(a_datum_hash)), -100;
+    dap_chain_net_t *l_datum_net = dap_chain_net_by_id(a_chain->net_id);
+    dap_ledger_t *l_ledger = l_datum_net->pub.ledger;
+    // The hard reject list is configured PER CHAIN - the files live in the chain's
+    // own config directory (chain-0.cfg.d for the zerochain, main.cfg.d for the main
+    // chain) and say "this datum does not belong to THAT chain". The ledger keeps
+    // both lists in one net-wide table, and losing that scope was expensive: an
+    // entry written for the zerochain vetoed the same transaction inside a main-chain
+    // block, which left 636449 spenders unapplied and cost the ledger 2676 balance
+    // keys against the reference node - every holder of CPUNK/QEVM among them. The
+    // scope is passed in for the duration of this call (dap_chain_datum_add wraps its
+    // body with dap_ledger_hal_scope_set), so the zerochain entry keeps blocking the
+    // zerochain copy while the main-chain copy is history the network already applied.
+    //
+    // The list must also not re-judge a datum the ledger already holds (the cache load
+    // re-walks the snapshot zone and would report a false -100 for an effect that is
+    // already there).
+    int l_datum_type = a_datum->header.type_id;
+    bool l_datum_already_known =
+            (l_datum_type == DAP_CHAIN_DATUM_TX && dap_ledger_tx_is_known(l_ledger, a_datum_hash))
+            || (l_datum_type == DAP_CHAIN_DATUM_TOKEN && s_token_datum_is_known(a_datum_hash));
+    if ( !l_datum_already_known && dap_ledger_datum_is_blacklisted(l_ledger, *a_datum_hash) ) {
+        // The reject list is configuration every node runs: a datum it blocks is
+        // absent for the whole network, so the transactions spending its outputs
+        // inherit a shared verdict - not a loss of this ledger. Recorded here so the
+        // snapshot anchor is not held back at the first blacklisted transaction.
+        dap_ledger_replay_mark_intrinsic(a_datum_hash);
+        return log_it(L_INFO, "[%s] Datum is blackilsted", dap_chain_hash_fast_to_str_static(a_datum_hash)), -100;
+    }
     switch (a_datum->header.type_id) {
         case DAP_CHAIN_DATUM_DECREE: {
             dap_chain_datum_decree_t *l_decree = (dap_chain_datum_decree_t *)a_datum->data;
@@ -3248,10 +4012,25 @@ int dap_chain_datum_add(dap_chain_t *a_chain, dap_chain_datum_t *a_datum, size_t
                 log_it(L_WARNING, "Depricated\nsign type: %s\naddress: %s\nnet: %s\ndatum: %s", dap_sign_type_to_str(l_sig->header.type), dap_chain_addr_to_str_static(&l_addr), a_chain->net_name, dap_chain_hash_fast_to_str_static(a_datum_hash));
             }
             int l_result = dap_ledger_tx_load(l_ledger, l_tx, a_datum_hash, (dap_ledger_datum_iter_data_t*)a_datum_index_data);
+
+            // Replay tally: how many TX datums the chain passes through the ledger and
+            // with which result. A snapshot-based start applies nothing (restored
+            // items), so this is what tells a restored ledger apart from a rebuilt one.
+            dap_chain_net_tx_replay_tally(l_result, a_datum_hash);
             
-            if (l_result == 0 && a_chain && a_chain->callback_count_tx_increase) {
+            // ALREADY_CACHED means the transaction is already in the ledger
+            // (snapshot-restored or re-applied) - it is still a transaction of the
+            // chain and must be counted. Without this the chain-wide counter starts
+            // from zero after a snapshot load (17 instead of ~650k on Backbone) and
+            // every '-all' history page is misclassified as a tail page.
+            // Count a transaction that is new to the ledger, and - only during a
+            // load pass - one restored from the snapshot (ALREADY_CACHED). A live
+            // merge re-applying blocks must not count the same tx twice.
+            bool l_count_tx = (l_result == 0)
+                    || (l_result == DAP_LEDGER_CHECK_ALREADY_CACHED
+                        && l_ledger->net && dap_chain_net_get_load_mode(l_ledger->net));
+            if (l_count_tx && a_chain && a_chain->callback_count_tx_increase)
                 a_chain->callback_count_tx_increase(a_chain);
-            }
             return l_result;
         }
         case DAP_CHAIN_DATUM_CA:
@@ -3332,6 +4111,42 @@ DAP_INLINE bool dap_chain_net_get_load_mode(dap_chain_net_t * a_net)
     return PVT(a_net)->state == NET_STATE_LOADING;
 }
 
+// The net's consensus chain: the ESBOCS one. A net without ESBOCS has no legacy
+// era concept at all, so the new rules apply there unconditionally.
+static dap_chain_t *s_net_esbocs_chain(dap_chain_net_t *a_net)
+{
+    if (!a_net)
+        return NULL;
+    for (dap_chain_t *l_chain = a_net->pub.chains; l_chain; l_chain = l_chain->next) {
+        const char *l_cs = dap_chain_get_cs_type(l_chain);
+        if (l_cs && !dap_strcmp(l_cs, "esbocs"))
+            return l_chain;
+    }
+    return NULL;
+}
+
+bool dap_chain_net_new_rules_in_force(dap_chain_net_t *a_net, uint64_t a_block_num)
+{
+    dap_chain_t *l_chain = s_net_esbocs_chain(a_net);
+    if (!l_chain)
+        return true;
+    return dap_chain_esbocs_new_rules_in_force_at(l_chain, a_block_num);
+}
+
+uint64_t dap_chain_net_consensus_version(dap_chain_net_t *a_net)
+{
+    dap_chain_t *l_chain = s_net_esbocs_chain(a_net);
+    return l_chain ? dap_chain_esbocs_get_consensus_version(l_chain) : 0;
+}
+
+bool dap_chain_net_is_replay(dap_chain_net_t * a_net)
+{
+    if (!a_net)
+        return false;
+    dap_chain_net_state_t l_state = PVT(a_net)->state;
+    return l_state == NET_STATE_LOADING || l_state == NET_STATE_SYNC_CHAINS;
+}
+
 int dap_chain_net_add_reward(dap_chain_net_t *a_net, uint256_t a_reward, uint64_t a_block_num)
 {
     dap_return_val_if_fail(a_net, -1);
@@ -3354,6 +4169,21 @@ int dap_chain_net_add_reward(dap_chain_net_t *a_net, uint256_t a_reward, uint64_
 void dap_chain_net_remove_last_reward(dap_chain_net_t *a_net)
 {
     DL_DELETE(PVT(a_net)->rewards, PVT(a_net)->rewards);
+}
+
+void dap_chain_net_enum_rewards(dap_chain_net_t *a_net,
+        void (*a_cb)(uint64_t a_block_num, uint256_t a_reward, void *a_arg), void *a_arg)
+{
+    dap_return_if_fail(a_net && a_cb);
+    // The list is kept newest-first; report in the natural (ascending block) order.
+    dap_list_t *l_rev = NULL;
+    for (struct block_reward *l_r = PVT(a_net)->rewards; l_r; l_r = l_r->next)
+        l_rev = dap_list_prepend(l_rev, l_r);
+    for (dap_list_t *l_it = l_rev; l_it; l_it = l_it->next) {
+        struct block_reward *l_r = (struct block_reward *)l_it->data;
+        a_cb(l_r->block_number, l_r->reward, a_arg);
+    }
+    dap_list_free(l_rev);
 }
 
 uint256_t dap_chain_net_get_reward(dap_chain_net_t *a_net, uint64_t a_block_num)

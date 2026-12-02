@@ -348,6 +348,7 @@ int dap_stake_ext_cache_add_lock(dap_stake_ext_cache_t *a_cache,
     dap_stake_ext_position_cache_item_t *l_position = NULL;
     HASH_FIND(hh, l_stake_ext->positions, &a_position_id, sizeof(uint64_t), l_position);
     if (!l_position) {
+        pthread_rwlock_unlock(&a_cache->cache_rwlock);
         log_it(L_ERROR, "Position not found in stake_ext cache for lock add");
         return -4;
     }
@@ -468,7 +469,11 @@ dap_stake_ext_cache_item_t *dap_stake_ext_cache_find_stake_ext(dap_stake_ext_cac
 {
     dap_return_val_if_fail(a_cache && a_stake_ext_hash, NULL);
     
-    pthread_rwlock_rdlock(&a_cache->cache_rwlock);
+    // Unlock only if the read lock was actually taken: a nested acquisition by the
+    // thread that already owns the write lock fails with EDEADLK, and the paired
+    // unlock would then release the OUTER lock.
+    if (pthread_rwlock_rdlock(&a_cache->cache_rwlock))
+        return NULL;
     
     // Direct O(1) hash lookup using optimized secondary table
     dap_stake_ext_cache_item_t *l_stake_ext = s_find_stake_ext_by_hash_fast(a_cache, a_stake_ext_hash);
@@ -565,7 +570,9 @@ dap_stake_ext_cache_item_t *dap_stake_ext_cache_find_stake_ext_by_name(dap_stake
 {
     if (!a_cache || !a_guuid)
         return NULL;
-    pthread_rwlock_rdlock(&a_cache->cache_rwlock);
+    // Unlock only on a successful acquisition, see dap_stake_ext_cache_find_stake_ext()
+    if (pthread_rwlock_rdlock(&a_cache->cache_rwlock))
+        return NULL;
     dap_stake_ext_cache_item_t *l_stake_ext = NULL, *l_tmp_stake_ext = NULL;
     HASH_FIND_STR(a_cache->stake_ext, a_guuid, l_stake_ext);
     pthread_rwlock_unlock(&a_cache->cache_rwlock);
@@ -1260,6 +1267,53 @@ static int s_stake_ext_lock_callback_verificator(dap_ledger_t *a_ledger, dap_cha
     }
 
     pthread_rwlock_unlock(&s_stake_ext_cache->cache_rwlock);
+
+    // The lock minted value*rate m-tokens for this very condition, so unlocking must burn
+    // them: a blank-address OUT_EXT of the delegated ticker equal to value*rate is mandatory.
+    // This check is unconditional (no flag can disable it), enforced while the
+    // stake-lock strict-mint policy decree is in force so that blocks mined before
+    // the decree replay exactly as before.
+    if (ret_code == 0 && dap_ledger_stake_strict_mint_in_force(a_ledger)) {
+        dap_hash_fast_t l_lock_tx_hash = a_cond->subtype.srv_stake_ext_lock.stake_ext_hash;
+        const char *l_lock_ticker = dap_ledger_tx_get_token_ticker_by_hash(a_ledger, &l_lock_tx_hash);
+        if (!l_lock_ticker) {
+            // Fall back to the outgoing condition's own previous tx ticker
+            dap_chain_tx_in_cond_t *l_in_cond = (dap_chain_tx_in_cond_t *)dap_chain_datum_tx_item_get(a_tx_in, NULL, NULL, TX_ITEM_TYPE_IN_COND, NULL);
+            if (l_in_cond)
+                l_lock_ticker = dap_ledger_tx_get_token_ticker_by_hash(a_ledger, &l_in_cond->header.tx_prev_hash);
+        }
+        char l_delegated_ticker_str[DAP_CHAIN_TICKER_SIZE_MAX] = {};
+        if (!l_lock_ticker) {
+            log_it(L_WARNING, "stake_ext unlock: can't determine the locked token ticker");
+            return -30;
+        }
+        dap_chain_datum_token_get_delegated_ticker(l_delegated_ticker_str, l_lock_ticker);
+        uint256_t l_emission_rate = dap_ledger_token_get_emission_rate(a_ledger, l_delegated_ticker_str);
+        uint256_t l_value_delegated = {};
+        if (IS_ZERO_256(l_emission_rate) ||
+                MULT_256_COIN(a_cond->header.value, l_emission_rate, &l_value_delegated) ||
+                IS_ZERO_256(l_value_delegated)) {
+            log_it(L_WARNING, "stake_ext unlock: can't derive the expected burn value for '%s'", l_delegated_ticker_str);
+            return -31;
+        }
+        uint256_t l_blank_out_value = {};
+        dap_chain_addr_t l_out_addr = {};
+        byte_t *l_item = NULL; size_t l_size = 0; int l_item_idx = 0;
+        TX_ITEM_ITER_TX_TYPE(l_item, TX_ITEM_TYPE_OUT_ALL, l_size, l_item_idx, a_tx_in) {
+            if (*l_item == TX_ITEM_TYPE_OUT_EXT) {
+                dap_chain_tx_out_ext_t *l_out = (dap_chain_tx_out_ext_t *)l_item;
+                l_out_addr = l_out->addr;
+                if (dap_chain_addr_is_blank(&l_out_addr) && !strcmp(l_out->token, l_delegated_ticker_str)) {
+                    SUM_256_256(l_blank_out_value, l_out->header.value, &l_blank_out_value);
+                }
+            }
+        }
+        if (IS_ZERO_256(l_blank_out_value) || !EQUAL_256(l_blank_out_value, l_value_delegated)) {
+            log_it(L_WARNING, "stake_ext unlock: mandatory burn of %s m-tokens to the blank address is missing or wrong",
+                   l_delegated_ticker_str);
+            return -32;
+        }
+    }
 
     return ret_code;
 }

@@ -30,6 +30,22 @@
 
 #define LOG_TAG "dap_ledger_utxo"
 
+// A blocklist entry with no activation time (becomes_effective == 0) carries no
+// era. 5.7 treated it as in force from the moment it was added (its check was
+// `becomes_effective <= blockchain_time`, and 0 is <= anything); this build
+// ignores it, which lets a spend through that the legacy network rejected - the
+// ledger forks on the public net for 36 such entries. The switch keeps the
+// current behaviour by default and restores the 5.7 reading when set (the
+// history path then applies it from the entry's own time, the state-only path
+// blocks outright, which is what a current-state query means).
+static bool s_zero_era_blocks(void)
+{
+    static int s_cached = -1;
+    if (s_cached < 0)
+        s_cached = dap_config_get_item_bool_default(g_config, "ledger", "blocklist_zero_era_blocks", false) ? 1 : 0;
+    return s_cached == 1;
+}
+
 // ============================================================================
 // UTXO BLOCKLIST INTERNAL API IMPLEMENTATIONS
 // ============================================================================
@@ -137,7 +153,12 @@ bool dap_ledger_utxo_block_get_state_at_time(dap_ledger_token_item_t *a_token_it
         pthread_rwlock_unlock(&a_token_item->utxo_blocklist_rwlock);
         
         // Use current state logic
-        bool l_is_blocked = (l_found->becomes_effective <= a_blockchain_time) &&
+        // A zero becomes_effective means the entry carries no era: by default, like
+        // the address-list fix (adf9ef6ea), era-less data must not retro-block past
+        // or present queries; [ledger] blocklist_zero_era_blocks restores the 5.7
+        // reading for networks whose legacy nodes rejected on such entries.
+        bool l_is_blocked = (l_found->becomes_effective || s_zero_era_blocks()) &&
+                           (l_found->becomes_effective <= a_blockchain_time) &&
                            (l_found->becomes_unblocked == 0 || l_found->becomes_unblocked > a_blockchain_time);
         return l_is_blocked;
     }
@@ -151,8 +172,13 @@ bool dap_ledger_utxo_block_get_state_at_time(dap_ledger_token_item_t *a_token_it
         if (l_history_item->bc_time <= a_blockchain_time) {
             switch (l_history_item->action) {
                 case BLOCK_ACTION_ADD:
-                    // Check if blocking is effective at query time
-                    if (l_history_item->becomes_effective <= a_blockchain_time) {
+                    // Check if blocking is effective at query time.
+                    // An era-less add (becomes_effective == 0) blocks nothing by
+                    // default; with [ledger] blocklist_zero_era_blocks it starts
+                    // blocking at the moment it was added (bc_time <= query time,
+                    // already true here), which is the 5.7 behaviour.
+                    if ((l_history_item->becomes_effective || s_zero_era_blocks()) &&
+                        l_history_item->becomes_effective <= a_blockchain_time) {
                         l_current_state_blocked = true;
                     }
                     break;

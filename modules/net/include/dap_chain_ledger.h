@@ -120,7 +120,15 @@ typedef enum dap_ledger_check_error {
     DAP_LEDGER_TOKEN_ADD_CHECK_TSD_FORBIDDEN,
     DAP_LEDGER_TOKEN_ADD_CHECK_TSD_OTHER_TICKER_EXPECTED,
     DAP_LEDGER_TX_CHECK_MULTIPLE_OUTS_TO_OTHER_NET,
-    DAP_LEDGER_TX_CHECK_INVALID_ADDR_TYPE
+    DAP_LEDGER_TX_CHECK_INVALID_ADDR_TYPE,
+    /* Girdled stake-lock emission guards */
+    DAP_LEDGER_TX_CHECK_STAKE_LOCK_EMIT_FLAG_REQUIRED,
+    DAP_LEDGER_TX_CHECK_STAKE_LOCK_GIRDLED_BASE_TX_CONFLICT,
+    /* Local emergency, never a chain verdict: the ledger knows the previous
+     * transaction but cannot produce its datum body (a snapshot started with an
+     * incomplete index). Must never be reported as PREV_TX_NOT_FOUND - that one
+     * is a shared network verdict, this one means OUR index is broken. */
+    DAP_LEDGER_TX_CHECK_PREV_DATUM_UNAVAILABLE
 } dap_ledger_check_error_t;
 
 typedef struct dap_ledger_datum_iter {
@@ -233,6 +241,9 @@ DAP_STATIC_INLINE const char *dap_ledger_check_error_str(dap_ledger_check_error_
     case DAP_LEDGER_TX_CHECK_OUT_ITEM_BLOCKED: return "Transaction output is blocked in UTXO blocklist for this token";
     case DAP_LEDGER_TX_CHECK_ARBITRAGE_NOT_AUTHORIZED: return "Arbitrage transaction not authorized: invalid owner signature or arbitrage disabled for token";
     case DAP_LEDGER_TX_CHECK_INVALID_ADDR_TYPE: return "Standard output cannot target a non-regular address type";
+    case DAP_LEDGER_TX_CHECK_STAKE_LOCK_EMIT_FLAG_REQUIRED: return "Self-minting stake-lock condition must carry the EMIT flag";
+    case DAP_LEDGER_TX_CHECK_STAKE_LOCK_GIRDLED_BASE_TX_CONFLICT: return "Self-minting stake-lock TX must not register itself as a base TX for a later mint";
+    case DAP_LEDGER_TX_CHECK_PREV_DATUM_UNAVAILABLE: return "Previous transaction is known to the ledger but its datum is unavailable (ledger index degraded)";
     /* Emisssion check return codes */
     case DAP_LEDGER_EMISSION_CHECK_VALUE_EXCEEDS_CURRENT_SUPPLY: return "Value of emission execeeds current token supply";
     case DAP_LEDGER_EMISSION_CHECK_LEGACY_FORBIDDEN: return "Legacy type of emissions are present for old chains comliance only";
@@ -279,6 +290,8 @@ void dap_ledger_handle_free(dap_ledger_t *a_ledger);
 
 void dap_ledger_set_local_cell_id(dap_ledger_t *a_ledger, dap_chain_cell_id_t a_local_cell_id);
 
+int dap_ledger_cache_reset(dap_ledger_t *a_ledger);
+
 DAP_STATIC_INLINE char *dap_ledger_get_gdb_group(dap_ledger_t *a_ledger, const char *a_suffix)
 {
     return a_ledger && *a_ledger->net->pub.name && a_suffix
@@ -293,6 +306,21 @@ DAP_STATIC_INLINE char *dap_ledger_get_gdb_group(dap_ledger_t *a_ledger, const c
  */
 int dap_ledger_tx_add(dap_ledger_t *a_ledger, dap_chain_datum_tx_t *a_tx, dap_hash_fast_t *a_tx_hash, bool a_from_threshold, dap_ledger_datum_iter_data_t *a_datum_index_data);
 int dap_ledger_tx_load(dap_ledger_t *a_ledger, dap_chain_datum_tx_t *a_tx, dap_chain_hash_fast_t *a_tx_hash, dap_ledger_datum_iter_data_t *a_datum_index_data);
+/**
+ * @brief Attach the datum body to a snapshot-restored ledger item WITHOUT running
+ *        any check, and report whether the ledger carries the transaction at all.
+ *
+ *        With a complete snapshot the ledger already holds the verdict for every
+ *        transaction of the covered blocks, so re-applying such a datum can only
+ *        reproduce the decision taken when the snapshot was written, while the
+ *        checks it runs (HAL/HRL, token permissions, signatures, double-spend
+ *        lookups) are exactly what a cache start exists to avoid. The scan still
+ *        owes the restored items their datum bodies, and this is that step.
+ *
+ * @return true when the item is in the ledger (its body is attached now if it was
+ *         missing), false when the ledger does not carry this transaction.
+ */
+bool dap_ledger_tx_attach_restored(dap_ledger_t *a_ledger, dap_chain_datum_tx_t *a_tx, dap_chain_hash_fast_t *a_tx_hash);
 int dap_ledger_tx_remove(dap_ledger_t *a_ledger, dap_chain_datum_tx_t *a_tx, dap_hash_fast_t *a_tx_hash);
 
 int dap_ledger_tx_add_check(dap_ledger_t *a_ledger, dap_chain_datum_tx_t *a_tx, size_t a_datum_size, dap_hash_fast_t *a_datum_hash);
@@ -310,6 +338,11 @@ dap_chain_datum_token_t *dap_ledger_token_ticker_check(dap_ledger_t * a_ledger, 
  */
 
 int dap_ledger_token_add(dap_ledger_t *a_ledger, byte_t *a_token, size_t a_token_size, dap_time_t a_creation_time);
+// Restores a declaration that this ledger itself persisted (snapshot section or the
+// GlobalDB token cache): the signature was verified before that record was written,
+// so only the structural checks run here - see the definition for why re-verifying
+// rejected every legacy declaration on restore.
+int dap_ledger_token_restore(dap_ledger_t *a_ledger, byte_t *a_token, size_t a_token_size, dap_time_t a_creation_time);
 int dap_ledger_token_load(dap_ledger_t *a_ledger, byte_t *a_token, size_t a_token_size, dap_time_t a_creation_time);
 int dap_ledger_token_add_check(dap_ledger_t *a_ledger, byte_t *a_token, size_t a_token_size);
 json_object *dap_ledger_token_info(dap_ledger_t *a_ledger, size_t a_limit, size_t a_offset, int a_version, int a_history_limit);
@@ -325,6 +358,7 @@ size_t dap_ledger_token_get_auth_signs_valid(dap_ledger_t *a_ledger, const char 
 size_t dap_ledger_token_get_auth_signs_total(dap_ledger_t *a_ledger, const char *a_token_ticker);
 dap_list_t *dap_ledger_token_get_auth_pkeys_hashes(dap_ledger_t *a_ledger, const char *a_token_ticker);
 uint256_t dap_ledger_token_get_emission_rate(dap_ledger_t *a_ledger, const char *a_token_ticker);
+uint32_t dap_ledger_token_get_flags(dap_ledger_t *a_ledger, const char *a_token_ticker);
 
 /**
  * Add token emission datum
@@ -420,6 +454,12 @@ dap_ledger_locked_out_t *dap_ledger_get_locked_values(dap_ledger_t *a_ledger, da
  */
 dap_chain_datum_tx_t *dap_ledger_tx_find_datum_by_hash( dap_ledger_t *a_ledger, const dap_chain_hash_fast_t *a_tx_hash,
                                                         dap_ledger_tx_item_t **a_item_out, bool a_unspent_only );
+
+// Whether the ledger already tracks this transaction (datum attached or not).
+// Restored items carry no datum until it is attached lazily, so the datum lookup
+// above cannot answer this.
+bool dap_ledger_tx_is_known(dap_ledger_t *a_ledger, const dap_hash_fast_t *a_tx_hash);
+
 #define dap_ledger_tx_find_by_hash(a_ledger, a_tx_hash) \
     dap_ledger_tx_find_datum_by_hash(a_ledger, a_tx_hash, NULL, false)
 #define dap_ledger_tx_unspent_find_by_hash(a_ledger, a_tx_hash) \
@@ -440,10 +480,29 @@ dap_list_t *dap_ledger_get_list_tx_outs_unspent_by_addr(dap_ledger_t *a_ledger, 
         bool a_cond_only, dap_chain_tx_out_cond_subtype_t a_cond_subtype, bool a_mempool_check,
         bool a_skip_blocklist);
 
+// One unspent output of an address, with the details a per-address index needs
+// to store it (not just hash+index). a_out_type is a TX_ITEM_TYPE_* value,
+// a_ts_unlock the OUT_STD unlock time (0 when the output has none).
+typedef void (*dap_ledger_unspent_out_cb_t)(void *a_arg, const dap_chain_hash_fast_t *a_tx_hash,
+        uint32_t a_out_idx, uint8_t a_out_type, dap_time_t a_ts_unlock,
+        const char *a_token_ticker, const uint256_t *a_value);
+
+// Walks the ledger's in-memory index once and reports every unspent output of
+// a_addr (optionally filtered by token). One in-memory pass, no disk I/O: this
+// is the primitive for filling a per-address cache after a miss, so the next
+// lookup - including an empty one - is answered from that cache instead of
+// scanning the ledger again. Returns the number of outputs reported.
+uint64_t dap_ledger_foreach_unspent_out_by_addr(dap_ledger_t *a_ledger, const char *a_token,
+        const dap_chain_addr_t *a_addr, dap_ledger_unspent_out_cb_t a_cb, void *a_arg);
+
 bool dap_ledger_tx_check_recipient(dap_ledger_t* a_ledger, dap_chain_hash_fast_t* a_tx_prev_hash, dap_chain_addr_t *a_addr);
 
 // Get all transactions from the cache with the specified out_cond items
 dap_list_t* dap_ledger_tx_cache_find_out_cond_all(dap_ledger_t *a_ledger, dap_chain_net_srv_uid_t a_srv_uid);
+
+// Count cached transactions carrying the given service tag (works on
+// snapshot-restored items without datums; the tag is part of the cached record)
+uint64_t dap_ledger_tx_cache_count_by_service_tag(dap_ledger_t *a_ledger, dap_chain_net_srv_uid_t a_srv_uid);
 
 dap_chain_tx_out_cond_t *dap_ledger_out_cond_unspent_find_by_addr(dap_ledger_t *a_ledger, const char *a_token, dap_chain_tx_out_cond_subtype_t a_subtype,
                                                                   const dap_chain_addr_t *a_addr, dap_chain_hash_fast_t *a_tx_first_hash, int *a_out_idx);
@@ -514,12 +573,30 @@ int dap_ledger_srv_callback_decree_add(dap_ledger_t *a_ledger, dap_chain_net_srv
 int dap_ledger_srv_callback_event_verify_add(dap_ledger_t *a_ledger, dap_chain_net_srv_uid_t a_srv_uid, dap_ledger_srv_callback_event_verify_t a_callback);
 
 bool dap_ledger_datum_is_blacklisted(dap_ledger_t *a_ledger, dap_hash_fast_t a_hash);
+/**
+ * @brief Set the chain whose datums the hard accept/reject lists are consulted for,
+ *        or 0 for "no chain context" (net-wide, the mempool case).
+ *
+ * The lists are configured per chain (chain-0.cfg.d, main.cfg.d) and mean "this
+ * datum does not belong to THAT chain". The ledger keeps them in one net-wide
+ * table, so the lookup needs to know which chain currently asks.
+ */
+void dap_ledger_hal_scope_set(uint64_t a_chain_id);
+uint64_t dap_ledger_hal_scope_get(void);
 
 bool dap_ledger_cache_enabled(dap_ledger_t *a_ledger);
 void dap_ledger_set_cache_tx_check_callback(dap_ledger_t *a_ledger, dap_ledger_cache_tx_check_callback_t a_callback);
 dap_chain_tx_out_cond_t* dap_chain_ledger_get_tx_out_cond_linked_to_tx_in_cond(dap_ledger_t *a_ledger, dap_chain_tx_in_cond_t *a_in_cond);
 void dap_ledger_load_end(dap_ledger_t *a_ledger);
 dap_time_t dap_ledger_get_blockchain_time(dap_ledger_t *a_ledger);
+// True when the strict girdled-mint rules are in force at the ledger's current blockchain time
+bool dap_ledger_stake_strict_mint_in_force(dap_ledger_t *a_ledger);
+
+// Rule 0xB: is the DEX/XCHANGE order-creation check exempt from the input-verifier
+// suppression? Plus counters describing what the suppression did.
+bool dap_ledger_dex_order_gate_in_force(dap_ledger_t *a_ledger);
+uint64_t dap_ledger_dex_gate_suppressed_count(void);
+uint64_t dap_ledger_dex_gate_unlocked_count(void);
 
 dap_chain_tx_event_t *dap_ledger_event_find(dap_ledger_t *a_ledger, dap_hash_fast_t *a_tx_hash);
 dap_list_t *dap_ledger_event_get_list_ex(dap_ledger_t *a_ledger, const char *a_group_name, bool a_need_lock);
