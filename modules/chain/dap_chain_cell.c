@@ -25,6 +25,8 @@
 #include <unistd.h>
 #include "dap_chain.h"
 #include "dap_chain_cell.h"
+#include "dap_chain_net.h"
+#include "dap_chain_ledger_snapshot.h"
 
 // Absolute file offset of the atom currently being fed to the chain from a
 // non-mapped cell: the consensus layer stores it in the chain-state index so the
@@ -912,6 +914,18 @@ int dap_chain_cell_load(dap_chain_t *a_chain, dap_chain_cell_t *a_cell)
         } else {
             log_it(L_WARNING, "Chain %s: state index refused (code %lld), scanning the cell",
                    a_chain->name, (long long)l_restored);
+            // The index that would have supplied the block cache is gone, so the
+            // ledger snapshot's scan skip must go with it: a skip-armed walk
+            // does not re-add the blocks the snapshot "covers" and needs that
+            // index to answer for them - without it the cache ends up with a
+            // hole under the anchor (observed as a walk that completes at a tip
+            // far below the snapshot position and a chain stuck in "sync in
+            // process" while its block numbering drops between restarts). The
+            // walk below then does the full verification, which rebuilds both
+            // the cache and the index.
+            dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
+            if (l_net && l_net->pub.ledger)
+                dap_ledger_snapshot_skip_consume(l_net->pub.ledger);
         }
     }
 

@@ -1400,14 +1400,12 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
             }
 
             size_t i_tmp = 0;
-            bool l_after_flag = false;
             dap_chain_block_cache_t *l_block_cache = PVT(l_blocks)->blocks;
             if (!l_head)
                 l_block_cache = HASH_LAST(l_block_cache);
             if (l_seek_cache) {
                 // Start at the boundary; the from_hash filter below matches it immediately.
                 l_hash_flag = true;
-                l_after_flag = l_seek_after;
                 l_block_cache = l_seek_after ? (l_head ? l_seek_cache->hh.next : l_seek_cache->hh.prev)
                                              : l_seek_cache;
             } else if (!l_signed_flag && !l_first_signed_flag && !l_has_dates && !l_has_hashes) {
@@ -2715,7 +2713,16 @@ static void s_chain_state_maybe_arm(dap_chain_cs_blocks_t *a_blocks)
     if (!l_rc) {
         uint64_t l_skip_num = 0;
         dap_chain_hash_fast_t l_skip_hash = {};
-        if (!dap_ledger_snapshot_skip_get(l_ledger, &l_skip_num, &l_skip_hash)) {
+        // The sidecar may only arm the scan skip when the ledger has no snapshot
+        // mode at all (the GlobalDB-cache era): with snapshots the ledger
+        // snapshot is the ONLY authority for the scan position. A stale or
+        // tainted sidecar used to arm the skip here the moment the ledger
+        // anchor was absent - including right after the loader consumed the
+        // snapshot anchor on an index refusal - and that armed skip stopped the
+        // walk at the sidecar's last block (3-master: a 1.4 MB remnant armed
+        // 13,577 and the walk "completed" 616k blocks short of the tip).
+        if (!dap_ledger_snapshot_skip_get(l_ledger, &l_skip_num, &l_skip_hash)
+                && !dap_ledger_snapshot_mode(l_ledger)) {
             dap_ledger_snapshot_skip_set(l_ledger, l_hdr.last_block_num, &l_hdr.last_block_hash);
             log_it(L_NOTICE, "Chain state: verification skip armed up to block %" DAP_UINT64_FORMAT_U
                    " (no ledger snapshot anchor)", l_hdr.last_block_num);
@@ -4145,7 +4152,23 @@ static dap_chain_atom_verify_res_t s_callback_atom_add(dap_chain_t * a_chain, da
                     }
                     s_blocks_unlock(PVT(l_blocks));
                     if (l_fork_notify.pending) {
-                        s_chain_state_reset(l_blocks);
+                        // A fork reverts a branch above the fork point: keep the
+                        // index prefix below it (the walk re-appends the main
+                        // branch above as it goes) instead of dropping the whole
+                        // sidecar. A dropped sidecar forced a full cell scan on
+                        // every start of every non-compacted chain - the fleet's
+                        // "state index refused (code -1)" on each boot.
+                        dap_chain_cs_blocks_pvt_t *l_fork_pvt = PVT(l_blocks);
+                        bool l_state_kept = false;
+                        if (l_fork_pvt->state) {
+                            dap_chain_block_cache_t *l_ancestor = dap_chain_block_cache_get_by_hash(l_blocks,
+                                    &l_fork_notify.block_before_fork_hash);
+                            if (l_ancestor && l_ancestor->block_number)
+                                l_state_kept = dap_chain_state_truncate(l_fork_pvt->state,
+                                        l_ancestor->block_number) == 0;
+                        }
+                        if (!l_state_kept)
+                            s_chain_state_reset(l_blocks);
                         s_fork_resolved_notify(l_blocks->chain, l_fork_notify.block_before_fork_hash,
                                                l_fork_notify.reverted_blocks_list, l_fork_notify.reverted_blocks_cnt,
                                                l_fork_notify.main_blocks_cnt);
