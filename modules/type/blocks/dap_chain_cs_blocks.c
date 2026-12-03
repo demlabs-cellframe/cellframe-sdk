@@ -4143,7 +4143,23 @@ static dap_chain_atom_verify_res_t s_callback_atom_add(dap_chain_t * a_chain, da
                     }
                     s_blocks_unlock(PVT(l_blocks));
                     if (l_fork_notify.pending) {
-                        s_chain_state_reset(l_blocks);
+                        // A fork reverts a branch above the fork point: keep the
+                        // index prefix below it (the walk re-appends the main
+                        // branch above as it goes) instead of dropping the whole
+                        // sidecar. A dropped sidecar forced a full cell scan on
+                        // every start of every non-compacted chain - the fleet's
+                        // "state index refused (code -1)" on each boot.
+                        dap_chain_cs_blocks_pvt_t *l_fork_pvt = PVT(l_blocks);
+                        bool l_state_kept = false;
+                        if (l_fork_pvt->state) {
+                            dap_chain_block_cache_t *l_ancestor = dap_chain_block_cache_get_by_hash(l_blocks,
+                                    &l_fork_notify.block_before_fork_hash);
+                            if (l_ancestor && l_ancestor->block_number)
+                                l_state_kept = dap_chain_state_truncate(l_fork_pvt->state,
+                                        l_ancestor->block_number) == 0;
+                        }
+                        if (!l_state_kept)
+                            s_chain_state_reset(l_blocks);
                         s_fork_resolved_notify(l_blocks->chain, l_fork_notify.block_before_fork_hash,
                                                l_fork_notify.reverted_blocks_list, l_fork_notify.reverted_blocks_cnt,
                                                l_fork_notify.main_blocks_cnt);
