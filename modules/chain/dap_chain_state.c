@@ -132,7 +132,11 @@ static void s_ensure_file_locked(dap_chain_state_t *a_state)
     if (a_state->file || a_state->file_failed)
         return;
     char *l_path = dap_chain_state_path(a_state);
-    a_state->file = l_path ? fopen(l_path, "wb") : NULL;
+    // "w+b", not "wb": the index must be readable by this same process too -
+    // dap_chain_state_truncate() (a fork switch) re-reads the records to keep
+    // the prefix, and a write-only handle made that read fail, which fell back
+    // to dropping the whole sidecar and brought the full-scan loop right back.
+    a_state->file = l_path ? fopen(l_path, "w+b") : NULL;
     if (!a_state->file) {
         a_state->file_failed = true;
         log_it(L_WARNING, "Chain state: can't open %s for writing", l_path ? l_path : "-");
