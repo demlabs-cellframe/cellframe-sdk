@@ -2389,13 +2389,22 @@ int s_net_init(const char *a_net_name, const char *a_path, uint16_t a_acl_idx)
         PVT( l_net )->node_role.enums = NODE_ROLE_FULL; // TODO: implement light mode
     case NODE_ROLE_FULL:
         l_ledger_flags |= DAP_LEDGER_CHECK_LOCAL_DS;
-        // On by default: the cache turns a restart from "re-process every transaction of every
-        // chain" into "read the cached state, continue from the last written point".
-        if (dap_config_get_item_bool_default(g_config, "ledger", "cache_enabled", true))
-            l_ledger_flags |= DAP_LEDGER_CACHE_ENABLED;
+        /* fallthrough */
     default:
         l_ledger_flags |= DAP_LEDGER_CHECK_CELLS_DS | DAP_LEDGER_CHECK_TOKEN_EMISSION;
     }
+    // On by default, for EVERY role: masters and roots keep the whole chain just
+    // like full nodes, and the cache turns their restart from "re-process every
+    // transaction of every chain" into "read the cached state, continue from the
+    // last written point". Wiring this flag to NODE_ROLE_FULL alone left every
+    // master/root node without a ledger snapshot - dap_ledger_snapshot_save()
+    // failed its snapshot_mode sanity check on every tick, no ledger-snapshot.bin
+    // was ever written, and each restart re-walked the whole cell (with the
+    // consensus side's state-index restore refused downstream: no full snapshot,
+    // no scan skip). The light role is remapped to full above, so no role that
+    // reaches this point lacks the full chain.
+    if (dap_config_get_item_bool_default(g_config, "ledger", "cache_enabled", true))
+        l_ledger_flags |= DAP_LEDGER_CACHE_ENABLED;
     if (dap_config_get_item_bool_default(g_config, "ledger", "mapped", true))
         l_ledger_flags |= DAP_LEDGER_MAPPED;
 
