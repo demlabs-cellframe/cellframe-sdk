@@ -1400,14 +1400,12 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
             }
 
             size_t i_tmp = 0;
-            bool l_after_flag = false;
             dap_chain_block_cache_t *l_block_cache = PVT(l_blocks)->blocks;
             if (!l_head)
                 l_block_cache = HASH_LAST(l_block_cache);
             if (l_seek_cache) {
                 // Start at the boundary; the from_hash filter below matches it immediately.
                 l_hash_flag = true;
-                l_after_flag = l_seek_after;
                 l_block_cache = l_seek_after ? (l_head ? l_seek_cache->hh.next : l_seek_cache->hh.prev)
                                              : l_seek_cache;
             } else if (!l_signed_flag && !l_first_signed_flag && !l_has_dates && !l_has_hashes) {
