@@ -2713,7 +2713,16 @@ static void s_chain_state_maybe_arm(dap_chain_cs_blocks_t *a_blocks)
     if (!l_rc) {
         uint64_t l_skip_num = 0;
         dap_chain_hash_fast_t l_skip_hash = {};
-        if (!dap_ledger_snapshot_skip_get(l_ledger, &l_skip_num, &l_skip_hash)) {
+        // The sidecar may only arm the scan skip when the ledger has no snapshot
+        // mode at all (the GlobalDB-cache era): with snapshots the ledger
+        // snapshot is the ONLY authority for the scan position. A stale or
+        // tainted sidecar used to arm the skip here the moment the ledger
+        // anchor was absent - including right after the loader consumed the
+        // snapshot anchor on an index refusal - and that armed skip stopped the
+        // walk at the sidecar's last block (3-master: a 1.4 MB remnant armed
+        // 13,577 and the walk "completed" 616k blocks short of the tip).
+        if (!dap_ledger_snapshot_skip_get(l_ledger, &l_skip_num, &l_skip_hash)
+                && !dap_ledger_snapshot_mode(l_ledger)) {
             dap_ledger_snapshot_skip_set(l_ledger, l_hdr.last_block_num, &l_hdr.last_block_hash);
             log_it(L_NOTICE, "Chain state: verification skip armed up to block %" DAP_UINT64_FORMAT_U
                    " (no ledger snapshot anchor)", l_hdr.last_block_num);
