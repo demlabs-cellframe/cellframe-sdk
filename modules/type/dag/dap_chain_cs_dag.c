@@ -223,9 +223,18 @@ static void s_dag_index_append_at(dap_chain_t *a_chain, const dap_chain_hash_fas
     if (fwrite(&l_rec, sizeof(l_rec), 1, l_pvt->index_file) == 1) {
         atomic_store(&l_pvt->index_records, l_records + 1);
         l_pvt->index_last_hash = *a_hash;
-        // Flush the header on every append: the restore validates the LAST record
-        // against header.last_hash, so a lagging count/hash rejects a valid index.
-        s_dag_index_flush_header(a_chain);
+        // Flush the header on every LIVE append: the restore validates the LAST
+        // record against header.last_hash, so a lagging count/hash rejects a
+        // valid index. A bulk (re)load appends the whole chain through here and
+        // one header write (two seeks, a stat of the cell file and two flushes)
+        // per record dominated the load - flush every 1024th record there, plus
+        // on the first live append after it. A crash inside that window leaves
+        // a stale header; the restore then refuses the index and the cell scan
+        // runs, which is exactly the pre-index behaviour.
+        dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
+        bool l_bulk = l_net && dap_chain_net_is_replay(l_net);
+        if (!l_bulk || !((l_records + 1) % 1024))
+            s_dag_index_flush_header(a_chain);
     }
     pthread_mutex_unlock(&l_pvt->index_mutex);
 }

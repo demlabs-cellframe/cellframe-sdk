@@ -132,7 +132,11 @@ static void s_ensure_file_locked(dap_chain_state_t *a_state)
     if (a_state->file || a_state->file_failed)
         return;
     char *l_path = dap_chain_state_path(a_state);
-    a_state->file = l_path ? fopen(l_path, "wb") : NULL;
+    // "w+b", not "wb": the index must be readable by this same process too -
+    // dap_chain_state_truncate() (a fork switch) re-reads the records to keep
+    // the prefix, and a write-only handle made that read fail, which fell back
+    // to dropping the whole sidecar and brought the full-scan loop right back.
+    a_state->file = l_path ? fopen(l_path, "w+b") : NULL;
     if (!a_state->file) {
         a_state->file_failed = true;
         log_it(L_WARNING, "Chain state: can't open %s for writing", l_path ? l_path : "-");
@@ -394,6 +398,111 @@ void dap_chain_state_drop(dap_chain_state_t *a_state)
     memset(&a_state->last_hash, 0, sizeof(a_state->last_hash));
     a_state->file_failed = true;
     pthread_mutex_unlock(&a_state->lock);
+}
+
+// Truncates the block index to the records at or below a_keep_num and keeps the
+// sidecar live for the rest of the process. The fork resolution used to DROP
+// the whole sidecar: every chain file that still carries branch atoms (i.e.
+// every chain that was never compacted) met a fork on each load, the index was
+// removed for good, and the next start could only rescan the whole cell -
+// observed on the 5.8 fleet as "state index refused (code -1)" on every boot
+// with a 40-50 minute walk. The valid prefix is kept instead; the same walk
+// re-appends the main-branch blocks above the fork point through
+// dap_chain_state_note_block(), so the next start finds a complete index.
+// Returns 0 when the index is usable afterwards, a negative value on an io or
+// validation failure (the caller falls back to dap_chain_state_drop).
+int dap_chain_state_truncate(dap_chain_state_t *a_state, uint64_t a_keep_num)
+{
+    if (!a_state || !a_keep_num)
+        return -1;
+    pthread_mutex_lock(&a_state->lock);
+    FILE *l_file = a_state->file;
+    bool l_own_file = false;
+    if (!l_file) {
+        char *l_path = dap_chain_state_path(a_state);
+        l_file = l_path ? fopen(l_path, "r+b") : NULL;
+        DAP_DELETE(l_path);
+        if (!l_file) {
+            pthread_mutex_unlock(&a_state->lock);
+            return -2;
+        }
+        l_own_file = true;
+    }
+    int l_ret = 0;
+    dap_chain_state_hdr_t l_hdr = {};
+    uint8_t *l_recs = NULL;
+    do {
+        if (fflush(l_file) || fseeko(l_file, 0, SEEK_SET)
+                || fread(&l_hdr, sizeof(l_hdr), 1, l_file) != 1
+                || memcmp(l_hdr.magic, s_chain_state_magic, sizeof(l_hdr.magic))
+                || l_hdr.version != DAP_CHAIN_STATE_VERSION) {
+            l_ret = -3;
+            break;
+        }
+        if (fseeko(l_file, 0, SEEK_END) || ftello(l_file) < (off_t)sizeof(l_hdr)) {
+            l_ret = -4;
+            break;
+        }
+        uint64_t l_recs_in_file = ((uint64_t)ftello(l_file) - sizeof(l_hdr)) / sizeof(dap_chain_state_rec_t);
+        if (!l_recs_in_file) {
+            l_ret = -5;
+            break;
+        }
+        // Records are consecutive by block number: walk them once, keep the
+        // prefix at or below the fork point.
+        size_t l_all_size = (size_t)(l_recs_in_file * sizeof(dap_chain_state_rec_t));
+        l_recs = DAP_NEW_SIZE(uint8_t, l_all_size);
+        if (!l_recs) {
+            l_ret = -6;
+            break;
+        }
+        if (fseeko(l_file, sizeof(l_hdr), SEEK_SET) || fread(l_recs, 1, l_all_size, l_file) != l_all_size) {
+            l_ret = -7;
+            break;
+        }
+        uint64_t l_keep = 0;
+        dap_chain_state_rec_t l_last_kept = {};
+        for (uint64_t i = 0; i < l_recs_in_file; ++i) {
+            dap_chain_state_rec_t *l_rec = (dap_chain_state_rec_t *)(l_recs + i * sizeof(*l_rec));
+            if (l_rec->num > a_keep_num)
+                break;
+            l_last_kept = *l_rec;
+            ++l_keep;
+        }
+        if (!l_keep || dap_hash_fast_is_blank(&l_last_kept.hash)) {
+            l_ret = -8;
+            break;
+        }
+        // Rewrite the file: kept records + a matching header.
+        off_t l_keep_size = (off_t)(sizeof(l_hdr) + l_keep * sizeof(dap_chain_state_rec_t));
+        if (ftruncate(fileno(l_file), l_keep_size)) {
+            l_ret = -9;
+            break;
+        }
+        a_state->records = l_keep;
+        a_state->last_num = l_last_kept.num;
+        a_state->last_hash = l_last_kept.hash;
+        a_state->crc_state = crc64_update(DAP_CHAIN_STATE_CRC_INIT, l_recs,
+                (size_t)(l_keep * sizeof(dap_chain_state_rec_t)));
+        s_write_header_locked(a_state, true);
+        log_it(L_NOTICE, "Chain state: index truncated to block %" DAP_UINT64_FORMAT_U
+               " (%" DAP_UINT64_FORMAT_U " of %" DAP_UINT64_FORMAT_U " records kept)",
+               a_keep_num, l_keep, l_recs_in_file);
+    } while (0);
+    DAP_DELETE(l_recs);
+    if (l_own_file) {
+        if (l_ret) {
+            fclose(l_file);
+        } else {
+            // Adopt the reopened handle as the writer's handle (the walk keeps
+            // appending to it as it accepts blocks above the fork).
+            a_state->file = l_file;
+            a_state->file_failed = false;
+            fseeko(l_file, 0, SEEK_END);
+        }
+    }
+    pthread_mutex_unlock(&a_state->lock);
+    return l_ret;
 }
 
 

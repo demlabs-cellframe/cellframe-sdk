@@ -115,8 +115,15 @@ void dap_chain_state_note_block(dap_chain_state_t *a_state, uint64_t a_num, uint
 int dap_chain_state_flush(dap_chain_state_t *a_state, bool a_sync);
 
 // Closes and removes the sidecar and stops writing it for the rest of the
-// process (a fork switch or an explicit 'chain cache drop state').
+// process (an explicit 'chain cache drop state'; a fork switch truncates the
+// index instead - see dap_chain_state_truncate).
 void dap_chain_state_drop(dap_chain_state_t *a_state);
+
+// Truncates the block index to the records at or below a_keep_num and keeps the
+// sidecar live (a fork switch invalidates only the part above the fork point).
+// Returns 0 when the index is usable afterwards, negative on io/validation
+// failure; the caller then falls back to dap_chain_state_drop.
+int dap_chain_state_truncate(dap_chain_state_t *a_state, uint64_t a_keep_num);
 
 // Datum index and chain-wide transaction counter (moved here from the blocks
 // layer: both are chain-level state). add/find/remove/clear/count are safe to
