@@ -1081,6 +1081,12 @@ void dap_chain_net_load_all()
     for (dap_chain_net_t *l_cnet = s_nets_by_name; l_cnet; l_cnet = l_cnet->hh.next)
         for (dap_chain_t *l_cchain = l_cnet->pub.chains; l_cchain; l_cchain = l_cchain->next)
             dap_chain_cs_blocks_compact_on_request(l_cchain);
+    // Same pre-load window: a block index its own validation rejects (torn,
+    // non-consecutive, foreign) is set aside so this start rebuilds it instead
+    // of stopping the walk at the damage boundary. Healthy files are untouched.
+    for (dap_chain_net_t *l_cnet2 = s_nets_by_name; l_cnet2; l_cnet2 = l_cnet2->hh.next)
+        for (dap_chain_t *l_cchain2 = l_cnet2->pub.chains; l_cchain2; l_cchain2 = l_cchain2->next)
+            dap_chain_cs_blocks_quarantine_bad_sidecar(l_cchain2);
     pthread_t l_tids[l_nets_count];
     dap_chain_net_t *l_net = s_nets_by_name;
     dap_timerfd_t *l_load_notify_timer = dap_timerfd_start(5000, (dap_timerfd_callback_t)s_net_disk_load_notify_callback, NULL);

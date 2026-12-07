@@ -505,6 +505,101 @@ int dap_chain_state_truncate(dap_chain_state_t *a_state, uint64_t a_keep_num)
     return l_ret;
 }
 
+// Validates a sidecar file WITHOUT a state object: the startup self-repair runs
+// before the chains open anything and must be able to judge the file by itself.
+// The checks are exactly the ones the load-time restore relies on - a header
+// that names this net and cell, at least one record, real first and last
+// records, and CONSECUTIVE block numbers (a torn or forked index has holes or
+// garbage there; every start then walks the whole cell and stops at the damage
+// boundary with the chain far below the ledger position - the fleet's stuck
+// state). Returns 0 when the file describes itself, a negative code otherwise;
+// a_reason receives a short human-readable cause.
+int dap_chain_state_file_self_check(const char *a_path, uint64_t a_net_id, uint64_t a_cell_id,
+                                    char *a_reason, size_t a_reason_size)
+{
+    if (!a_path || !*a_path)
+        return -1;
+    FILE *l_file = fopen(a_path, "rb");
+    if (!l_file) {
+        if (a_reason && a_reason_size)
+            dap_strncpy(a_reason, "unreadable", a_reason_size);
+        return -2;
+    }
+    int l_ret = 0;
+    dap_chain_state_hdr_t l_hdr = {};
+    dap_chain_state_rec_t l_rec = {};
+    do {
+        if (fread(&l_hdr, sizeof(l_hdr), 1, l_file) != 1) {
+            if (a_reason && a_reason_size)
+                dap_strncpy(a_reason, "short header", a_reason_size);
+            l_ret = -3;
+            break;
+        }
+        if (memcmp(l_hdr.magic, s_chain_state_magic, sizeof(l_hdr.magic))
+                || l_hdr.version != DAP_CHAIN_STATE_VERSION
+                || l_hdr.header_size != sizeof(l_hdr)) {
+            if (a_reason && a_reason_size)
+                dap_strncpy(a_reason, "foreign or outdated header", a_reason_size);
+            l_ret = -4;
+            break;
+        }
+        if (l_hdr.net_id != a_net_id || l_hdr.cell_id != a_cell_id) {
+            if (a_reason && a_reason_size)
+                dap_strncpy(a_reason, "another net or cell", a_reason_size);
+            l_ret = -5;
+            break;
+        }
+        if (fseeko(l_file, 0, SEEK_END) || ftello(l_file) < (off_t)sizeof(l_hdr)) {
+            if (a_reason && a_reason_size)
+                dap_strncpy(a_reason, "truncated", a_reason_size);
+            l_ret = -6;
+            break;
+        }
+        uint64_t l_recs = ((uint64_t)ftello(l_file) - sizeof(l_hdr)) / sizeof(l_rec);
+        if (!l_recs) {
+            if (a_reason && a_reason_size)
+                dap_strncpy(a_reason, "no records", a_reason_size);
+            l_ret = -7;
+            break;
+        }
+        if (fseeko(l_file, sizeof(l_hdr), SEEK_SET) || fread(&l_rec, sizeof(l_rec), 1, l_file) != 1
+                || !l_rec.num || !l_rec.size || dap_hash_fast_is_blank(&l_rec.hash)) {
+            if (a_reason && a_reason_size)
+                dap_strncpy(a_reason, "torn first record", a_reason_size);
+            l_ret = -8;
+            break;
+        }
+        uint64_t l_first_num = l_rec.num;
+        for (uint64_t i = 1; i < l_recs; ++i) {
+            if (fread(&l_rec, sizeof(l_rec), 1, l_file) != 1) {
+                if (a_reason && a_reason_size)
+                    dap_strncpy(a_reason, "short record stream", a_reason_size);
+                l_ret = -9;
+                break;
+            }
+            if (l_rec.num != l_first_num + i) {
+                if (a_reason && a_reason_size)
+                    snprintf(a_reason, a_reason_size,
+                                 "non-consecutive records (block %" DAP_UINT64_FORMAT_U
+                                 " where %" DAP_UINT64_FORMAT_U " was expected)",
+                                 l_rec.num, l_first_num + i);
+                l_ret = -10;
+                break;
+            }
+        }
+        if (l_ret)
+            break;
+        if (dap_hash_fast_is_blank(&l_rec.hash)) {
+            if (a_reason && a_reason_size)
+                dap_strncpy(a_reason, "blank last record", a_reason_size);
+            l_ret = -11;
+            break;
+        }
+    } while (0);
+    fclose(l_file);
+    return l_ret;
+}
+
 
 void dap_chain_state_datum_add(dap_chain_state_t *a_state, const dap_chain_state_datum_t *a_rec)
 {

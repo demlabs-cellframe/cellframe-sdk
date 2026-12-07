@@ -20,6 +20,8 @@
     You should have received a copy of the GNU General Public License
     along with any DAP SDK based project.  If not, see <http://www.gnu.org/licenses/>.
 */
+#include <dirent.h>
+#include <stdlib.h>
 #include <pthread.h>
 #include <errno.h>
 #include "dap_common.h"
@@ -3609,6 +3611,88 @@ int dap_chain_cs_blocks_compact_forks(dap_chain_t *a_chain, char *a_out, size_t 
 }
 
 // Runs at chain load start: `block compact` wrote a request next to the data.
+// Startup self-repair for a damaged block index. A sidecar that cannot describe
+// itself - torn, non-consecutive, foreign net/cell - makes every start behave
+// the same way: the index restore refuses, the walk has no trustworthy cover
+// and the chain ends far below the ledger snapshot position (the 5.8 fleet's
+// "stuck at block 13577 / 2780" state). Operators had to delete the file by
+// hand to recover. Set such a file aside ONCE, before the loaders start: the
+// snapshot state restores as usual and the scan rebuilds the index. A healthy
+// sidecar - and an absent one - is left exactly as is; the trigger is the
+// file's own validation, not a heuristic. The quarantined file is kept next to
+// the data (.quarantined-<ts>) for forensics; only the three newest are kept.
+void dap_chain_cs_blocks_quarantine_bad_sidecar(dap_chain_t *a_chain)
+{
+    if (!a_chain || !s_is_blocks_chain(a_chain))
+        return;
+    // Same reason as the compaction runner: the cell's file path is filled later,
+    // the storage directory comes from the chain config.
+    const char *l_storage = DAP_CHAIN_PVT(a_chain)->file_storage_dir;
+    if (!l_storage || !*l_storage)
+        return;
+    char l_dir[MAX_PATH + 1] = {};
+    dap_strncpy(l_dir, l_storage, sizeof(l_dir));
+    size_t l_len = strlen(l_dir);
+    while (l_len && l_dir[l_len - 1] == '/')
+        l_dir[--l_len] = '\0';
+    char *l_path = dap_strdup_printf("%s/%0" DAP_UINT64_FORMAT_x ".dchaincell.state",
+                                     l_dir, a_chain->active_cell_id.uint64);
+    if (!l_path)
+        return;
+    char l_reason[160] = {};
+    int l_check = dap_chain_state_file_self_check(l_path, a_chain->net_id.uint64,
+            a_chain->active_cell_id.uint64, l_reason, sizeof(l_reason));
+    if (l_check >= 0 || access(l_path, F_OK)) {
+        // Healthy, or no sidecar at all: nothing to repair.
+        DAP_DELETE(l_path);
+        return;
+    }
+    char *l_q = dap_strdup_printf("%s.quarantined-%ld", l_path, (long)time(NULL));
+    if (!l_q || rename(l_path, l_q)) {
+        log_it(L_ERROR, "Chain %s: block index %s is unusable (%s) and can't be set aside: %s",
+               a_chain->name, l_path, l_reason, dap_strerror(errno));
+        DAP_DELETE(l_q);
+        DAP_DELETE(l_path);
+        return;
+    }
+    log_it(L_WARNING, "Chain %s: block index %s is unusable (%s) - set aside as %s; "
+           "the scan rebuilds it from the cell, the ledger state restores from its snapshot",
+           a_chain->name, l_path, l_reason, l_q);
+    // Keep the three newest quarantined files, drop older ones.
+    {
+        typedef struct { char *path; time_t ts; } q_rec_t;
+        q_rec_t l_qs[64];
+        size_t l_qn = 0;
+        DIR *l_d = opendir(l_dir[0] ? l_dir : ".");
+        struct dirent *l_e = NULL;
+        while (l_d && (l_e = readdir(l_d)) && l_qn < 64) {
+            const char *l_qm = strstr(l_e->d_name, ".dchaincell.state.quarantined-");
+            if (!l_qm || strncmp(l_e->d_name, l_path + l_len + 1, strlen(l_path + l_len + 1)))
+                continue;
+            l_qs[l_qn].ts = (time_t)strtoll(l_qm + strlen(".dchaincell.state.quarantined-"), NULL, 10);
+            l_qs[l_qn].path = dap_strdup_printf("%s/%s", l_dir, l_e->d_name);
+            if (l_qs[l_qn].path)
+                ++l_qn;
+        }
+        if (l_d)
+            closedir(l_d);
+        // Newest first.
+        for (size_t i = 0; i < l_qn; ++i)
+            for (size_t j = i + 1; j < l_qn; ++j)
+                if (l_qs[j].ts > l_qs[i].ts) {
+                    q_rec_t l_t = l_qs[i]; l_qs[i] = l_qs[j]; l_qs[j] = l_t;
+                }
+        for (size_t i = 3; i < l_qn; ++i) {
+            unlink(l_qs[i].path);
+            log_it(L_NOTICE, "Chain %s: dropped an old quarantined block index %s", a_chain->name, l_qs[i].path);
+        }
+        for (size_t i = 0; i < l_qn; ++i)
+            DAP_DELETE(l_qs[i].path);
+    }
+    DAP_DELETE(l_q);
+    DAP_DELETE(l_path);
+}
+
 void dap_chain_cs_blocks_compact_on_request(dap_chain_t *a_chain)
 {
     if (!a_chain || !s_is_blocks_chain(a_chain))

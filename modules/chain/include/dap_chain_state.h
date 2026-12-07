@@ -125,6 +125,13 @@ void dap_chain_state_drop(dap_chain_state_t *a_state);
 // failure; the caller then falls back to dap_chain_state_drop.
 int dap_chain_state_truncate(dap_chain_state_t *a_state, uint64_t a_keep_num);
 
+// Validates a sidecar FILE by itself (no state object needed): the startup
+// self-repair runs before the chains open anything. 0 = the file describes
+// itself (header names this net and cell, first/last records are real, block
+// numbers run consecutively); negative otherwise, with a_reason set.
+int dap_chain_state_file_self_check(const char *a_path, uint64_t a_net_id, uint64_t a_cell_id,
+                                    char *a_reason, size_t a_reason_size);
+
 // Datum index and chain-wide transaction counter (moved here from the blocks
 // layer: both are chain-level state). add/find/remove/clear/count are safe to
 // call from any thread; find copies the record out.
