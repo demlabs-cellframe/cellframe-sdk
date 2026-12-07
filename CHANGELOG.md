@@ -101,6 +101,40 @@ Additional guarantees:
   same continuity validation, constant-time event numbering, and a no-rescan
   start.
 
+- **A damaged index repairs itself at startup.** The sidecar is validated by
+  its own content before the loaders start (header naming this net and cell,
+  real first/last records, consecutive block numbers). A file that fails is
+  renamed `.quarantined-<ts>` (the three newest are kept for forensics), the
+  ledger state still restores from its snapshot, and the scan rebuilds the
+  index. A healthy or absent sidecar is never touched: the trigger is the
+  file's own validation, not a heuristic. This ends the state where a torn
+  index sent every start into a walk that stopped at the damage boundary
+  with the chain far below the ledger position.
+
+- **A fork switch truncates the index instead of deleting it.** The records
+  at or below the fork point stay; the walk re-appends the main branch above
+  it, so the next start still finds a usable index. Previously the whole
+  file was removed, and every start on a chain that still carried branch
+  atoms had to rescan.
+
+- **The sidecar no longer arms the scan skip when ledger snapshots are on.**
+  The snapshot is the only authority for the scan position; a stale sidecar
+  armed from its own tip stopped walks short of the chain tip. An index
+  refusal always means a full verified walk that rebuilds both the cache
+  and the index.
+
+- **The ledger snapshot cache serves every node role.** Masters and roots
+  keep the whole chain exactly like full nodes and now write and restore
+  the same snapshots (the cache flag used to be wired to the full role
+  only, so a master never produced a snapshot and rescanned on every
+  start).
+
+- **The DAG event index flushes its header in batches during bulk loads**
+  (every 1024 records) instead of on every appended record: the per-record
+  header write (two seeks, a stat and two flushes) dominated cell loads. A
+  crash inside the batch window leaves a stale header; the restore refuses
+  the index and the scan runs.
+
 ### Fork compaction
 
 - **`block compact`** schedules an offline cleanup of a chain's cell file: on

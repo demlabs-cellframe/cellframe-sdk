@@ -2584,8 +2584,13 @@ static void s_session_round_clear(dap_chain_esbocs_session_t *a_session)
 static bool s_session_round_new(void *a_arg)
 {
     dap_chain_esbocs_session_t *a_session = (dap_chain_esbocs_session_t*)a_arg;
-    if (atomic_load_explicit(&a_session->stopping, memory_order_acquire))
+    if (atomic_load_explicit(&a_session->stopping, memory_order_acquire)) {
+        // The enqueue flag was set by the caller (s_session_try_round_new); no
+        // round will run for this callback, so it must not stay set - the same
+        // leak the failed-committee branch below used to have.
+        a_session->new_round_enqueued = false;
         return false;
+    }
     if (!a_session->round_fast_forward)
         s_session_update_penalty(a_session);
     dap_time_t l_prev_round_start_ts = a_session->cur_round.round_start_ts;
