@@ -10329,6 +10329,7 @@ int cmd_gdb_import(int a_argc, char **a_argv, void **a_str_reply, UNUSED_ARG int
 #endif
         return -1;
     }
+    bool l_import_failed = false;
     for (size_t i = 0, l_groups_count = json_object_array_length(l_json); i < l_groups_count; ++i) {
         struct json_object *l_group_obj = json_object_array_get_idx(l_json, i);
         if (!l_group_obj) {
@@ -10357,12 +10358,14 @@ int cmd_gdb_import(int a_argc, char **a_argv, void **a_str_reply, UNUSED_ARG int
             if(!l_group_store[j].key) {
                 log_it(L_CRITICAL, "%s", c_error_memory_alloc);
                 l_records_count = j;
+                l_import_failed = true;
                 break;
             }
             l_group_store[j].group  = dap_strdup(l_group_name);
             if(!l_group_store[j].group) {
                 log_it(L_CRITICAL, "%s", c_error_memory_alloc);
                 l_records_count = j;
+                l_import_failed = true;
                 break;
             }
             dap_nanotime_t l_temp = json_object_get_int64(l_ts);
@@ -10370,13 +10373,21 @@ int cmd_gdb_import(int a_argc, char **a_argv, void **a_str_reply, UNUSED_ARG int
             l_group_store[j].value_len = (uint64_t)json_object_get_int64(l_value_len);
 
             const char *l_value_str = json_object_get_string(l_value);
-            char *l_val = DAP_NEW_Z_SIZE(char, l_group_store[j].value_len);
+            // Zero-length records are valid (the penalty/kick lists are made of
+            // them, the value itself carries no payload). DAP_NEW_Z_SIZE
+            // refuses a size below sizeof(type), so it turns a 0-byte value
+            // into "allocation failed" and the whole group stops at the first
+            // penalty record. Allocate one byte for an empty value and skip
+            // the base64 step instead.
+            char *l_val = DAP_NEW_Z_SIZE(char, l_group_store[j].value_len ? l_group_store[j].value_len : 1);
             if(!l_val) {
                 log_it(L_CRITICAL, "%s", c_error_memory_alloc);
                 l_records_count = j;
+                l_import_failed = true;
                 break;
             }
-            dap_enc_base64_decode(l_value_str, strlen(l_value_str), l_val, DAP_ENC_DATA_TYPE_B64);
+            if (l_group_store[j].value_len)
+                dap_enc_base64_decode(l_value_str, strlen(l_value_str), l_val, DAP_ENC_DATA_TYPE_B64);
             l_group_store[j].value  = (uint8_t*)l_val;
             if (l_record_size > 5) {
                 json_object *l_jobj_crc = json_object_object_get(l_record, "crc");
@@ -10385,8 +10396,20 @@ int cmd_gdb_import(int a_argc, char **a_argv, void **a_str_reply, UNUSED_ARG int
                 uint8_t l_flags = (uint8_t)json_object_get_uint64(l_jobj_flags);
                 uint64_t l_crc = json_object_get_uint64(l_jobj_crc);
                 const char *l_sign_str = json_object_get_string(l_jobj_sign);
-                int l_len = dap_strlen(l_sign_str);
+                int l_len = l_sign_str ? dap_strlen(l_sign_str) : 0;
+                if (l_len <= 0) {
+                    log_it(L_ERROR, "Record with key %s carries no signature", l_group_store[j].key);
+                    l_import_failed = true;
+                    l_records_count = j;
+                    break;
+                }
                 dap_sign_t *l_sign = DAP_NEW_Z_SIZE(dap_sign_t, DAP_ENC_BASE64_DECODE_SIZE(l_len) + 1);
+                if (!l_sign) {
+                    log_it(L_CRITICAL, "%s", c_error_memory_alloc);
+                    l_import_failed = true;
+                    l_records_count = j;
+                    break;
+                }
                 size_t l_sign_decree_size = dap_enc_base64_decode(l_sign_str, l_len, l_sign, DAP_ENC_DATA_TYPE_B64);
                 if (dap_sign_get_size(l_sign) != l_sign_decree_size) {
                     log_it(L_ERROR, "Can't reade signature from record with key %s", l_group_store[j].key);
@@ -10397,17 +10420,30 @@ int cmd_gdb_import(int a_argc, char **a_argv, void **a_str_reply, UNUSED_ARG int
             } else {
                 //Loading old record
                 dap_cert_t *l_cert_record = dap_cert_find_by_name(DAP_STREAM_NODE_ADDR_CERT_NAME);
+                if (!l_cert_record) {
+                    log_it(L_ERROR, "Can't import record with key %s: no node certificate to sign it",
+                           l_group_store[j].key);
+                    l_import_failed = true;
+                    l_records_count = j;
+                    break;
+                }
                 l_group_store[j].sign = dap_store_obj_sign(&l_group_store[j], l_cert_record->enc_key, &l_group_store[j].crc);
             }
         }
         if (dap_global_db_driver_apply(l_group_store, l_records_count)) {
             log_it(L_CRITICAL, "An error occured on importing group %s...", l_group_name);
+            l_import_failed = true;
         } else {
             log_it(L_INFO, "Imported %zu records of group %s", l_records_count, l_group_name);
         }
         dap_store_obj_free(l_group_store, l_records_count);
     }
     json_object_put(l_json);
+    if (l_import_failed) {
+        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_GENERAL_ERR,
+                               "GDB import finished with errors, see the node log");
+        return -1;
+    }
     return 0;
 }
 
