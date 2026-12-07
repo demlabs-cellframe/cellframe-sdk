@@ -2618,6 +2618,13 @@ static bool s_session_round_new(void *a_arg)
             a_session->ts_round_sync_start = dap_time_now();
             s_session_sync_backoff_increase(a_session, "minimum_active_validators_not_found");
             a_session->sync_failed = true;
+            // This branch can be entered from s_session_try_round_new(), which
+            // sets new_round_enqueued before the call. The successful path
+            // clears the flag at the end of the round setup; a failed committee
+            // selection used to return early and leave it set, so every later
+            // try-round trigger (a new block, the mempool, a peer message) was
+            // ignored and the node stayed online but silent.
+            a_session->new_round_enqueued = false;
             return false;
         }
     }
