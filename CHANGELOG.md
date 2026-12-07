@@ -102,14 +102,53 @@ Additional guarantees:
   start.
 
 - **A damaged index repairs itself at startup.** The sidecar is validated by
-  its own content before the loaders start (header naming this net and cell,
-  real first/last records, consecutive block numbers). A file that fails is
+  its own content before the loaders start (header naming this net and cell
+  with a sound CRC and a record count the file can hold, real first/last
+  records, consecutive block numbers). A file that fails is
   renamed `.quarantined-<ts>` (the three newest are kept for forensics), the
   ledger state still restores from its snapshot, and the scan rebuilds the
   index. A healthy or absent sidecar is never touched: the trigger is the
   file's own validation, not a heuristic. This ends the state where a torn
   index sent every start into a walk that stopped at the damage boundary
   with the chain far below the ledger position.
+
+- **Each network keeps its own block index from the snapshot, and it is ready
+  when the chains load.** A node loads the snapshots of all its networks
+  before any chain starts. The section carrying the block index was applied
+  at load end - after the cell loaders had already asked for it and given up -
+  and it lived in one process-global buffer, so the network whose snapshot
+  loaded second also replaced the first one's index. The first network then
+  restored a state whose block index ended at the other network's height (or
+  had none at all), refused it and walked the chain from zero over the
+  restored ledger - the "stuck at block 13577 / 2780" state, reproduced on
+  every start. The section is now applied while the payload is parsed (the
+  early-section facility) and kept per network; a ledger takes only its own.
+
+- **A state is restored only with a block index that reaches its anchor.**
+  The no-scan start needs one: the chain-state sidecar, or the block index the
+  snapshot carries itself. When neither covers the anchor, the restored
+  ledger is walked from zero, rejects the blocks below the anchor and stops
+  the chain short of it. Such a snapshot is now refused before its state is
+  applied, renamed `.refused-<ts>` together with the unusable sidecar, and the
+  scan rebuilds the ledger and the index from the cell in the same start. A
+  healthy pair - the sidecar covering the anchor, or a complete snapshot
+  index - is never touched.
+
+- **A snapshot is not written when the scan did not reach the restored
+  state.** A start whose walk stopped below the snapshot position used to keep
+  the aggregate balances (they survive the drop of the phantom items) and save
+  them anchored at the low cache tip. That file looks self-consistent by
+  height - its transaction section matches the tip - while its balances
+  describe a much later chain position; the next start restores it, wedges at
+  that tip and rewrites the same file. Snapshot saving is now disabled for
+  such a run until the state is re-derived (a clean start or `ledger reload`).
+
+- **A block index section that does not reach the chain tip is not written.**
+  The dump skips blocks without a known file position (a live tail that
+  arrived without one), so the section could end below the anchor the very
+  snapshot records. A partial index cannot restore a start and only suggested
+  a usable second source; the snapshot is now written without the section in
+  that case, and a start with a damaged sidecar rebuilds by the normal scan.
 
 - **A fork switch truncates the index instead of deleting it.** The records
   at or below the fork point stay; the walk re-appends the main branch above

@@ -3167,12 +3167,25 @@ int64_t dap_chain_cs_blocks_restore_index_from_records(dap_chain_t *a_chain,
 
     // Self-heal the sidecar: a fork switch drops it (dap_chain_state_drop), and
     // a snapshot-armed skip would prevent the rebuild-by-scan its removal
-    // assumes. Re-index the restored records into a fresh sidecar so the next
-    // start has both sources again. The ledger state file is buffered stdio;
-    // the header catches up on its periodic flush and on shutdown.
+    // assumes. A sidecar that is unreadable OR that ends below the anchor (a
+    // valid prefix the restore refused as "behind the snapshot") is replaced by
+    // the restored records: appending the live tail to a stale index would only
+    // leave a gap for the next start to trip over. The state file is buffered
+    // stdio; the header catches up on its periodic flush and on shutdown.
     dap_chain_state_t *l_state = s_chain_state_get(l_blocks);
     dap_chain_state_hdr_t l_hdr = {};
-    if (l_state && dap_chain_state_read(l_state, &l_hdr)) {
+    int l_read_rc = l_state ? dap_chain_state_read(l_state, &l_hdr) : -1;
+    bool l_sidecar_behind = !l_read_rc && l_hdr.last_block_num < l_anchor_num;
+    if (l_state && (l_read_rc || l_sidecar_behind)) {
+        if (l_sidecar_behind) {
+            log_it(L_NOTICE, "Chain state: the sidecar ends at block %"
+                   DAP_UINT64_FORMAT_U " but the restored state is at %" DAP_UINT64_FORMAT_U
+                   " - rebuilding it from the snapshot's block index",
+                   l_hdr.last_block_num, l_anchor_num);
+            // Keep the writer enabled: reset() recreates the file on the next
+            // note_block, drop() would disable it.
+            dap_chain_state_reset(l_state);
+        }
         for (size_t i = 0; i < a_count; ++i) {
             const dap_chain_cs_blocks_index_rec_t *l_rec = &l_records[i];
             dap_chain_hash_fast_t l_hash = {}, l_prev = {};
@@ -3183,8 +3196,8 @@ int64_t dap_chain_cs_blocks_restore_index_from_records(dap_chain_t *a_chain,
                     &l_hash, &l_prev, true, l_rec->datum_count);
         }
         dap_chain_state_tx_count_set(l_state, 0);
-        log_it(L_NOTICE, "Chain state: the sidecar was missing, re-indexed %zu restored "
-               "records into it from the ledger snapshot's block index", a_count);
+        log_it(L_NOTICE, "Chain state: re-indexed %zu restored records into the sidecar "
+               "from the ledger snapshot's block index", a_count);
     }
     return (int64_t)a_count;
 }
@@ -3641,7 +3654,7 @@ void dap_chain_cs_blocks_quarantine_bad_sidecar(dap_chain_t *a_chain)
         return;
     char l_reason[160] = {};
     int l_check = dap_chain_state_file_self_check(l_path, a_chain->net_id.uint64,
-            a_chain->active_cell_id.uint64, l_reason, sizeof(l_reason));
+            a_chain->active_cell_id.uint64, l_reason, sizeof(l_reason), NULL);
     if (l_check >= 0 || access(l_path, F_OK)) {
         // Healthy, or no sidecar at all: nothing to repair.
         DAP_DELETE(l_path);
@@ -3656,7 +3669,8 @@ void dap_chain_cs_blocks_quarantine_bad_sidecar(dap_chain_t *a_chain)
         return;
     }
     log_it(L_WARNING, "Chain %s: block index %s is unusable (%s) - set aside as %s; "
-           "the scan rebuilds it from the cell, the ledger state restores from its snapshot",
+           "the scan rebuilds it from the cell (the ledger snapshot restores only if its"
+           " own block index reaches the anchor)",
            a_chain->name, l_path, l_reason, l_q);
     // Keep the three newest quarantined files, drop older ones.
     {

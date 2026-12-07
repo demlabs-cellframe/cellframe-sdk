@@ -119,18 +119,39 @@ int dap_chain_state_flush(dap_chain_state_t *a_state, bool a_sync);
 // index instead - see dap_chain_state_truncate).
 void dap_chain_state_drop(dap_chain_state_t *a_state);
 
+// Empties the sidecar in place: the file is removed and every counter reset,
+// but writes stay enabled, so the next note_block recreates it. Used when the
+// index the file describes no longer matches the restored state (it ends below
+// the snapshot anchor) and must be rebuilt from the snapshot's block index -
+// drop() would leave the writer disabled.
+void dap_chain_state_reset(dap_chain_state_t *a_state);
+
 // Truncates the block index to the records at or below a_keep_num and keeps the
 // sidecar live (a fork switch invalidates only the part above the fork point).
 // Returns 0 when the index is usable afterwards, negative on io/validation
 // failure; the caller then falls back to dap_chain_state_drop.
 int dap_chain_state_truncate(dap_chain_state_t *a_state, uint64_t a_keep_num);
 
+// What a self-checked sidecar covers: the first and last block numbers and the
+// end of the last record inside the cell file. The ledger snapshot load uses
+// this to decide whether the index can serve as the no-scan starting point for
+// the state the snapshot restores.
+typedef struct dap_chain_state_file_span {
+    uint64_t first_num;
+    uint64_t last_num;
+    uint64_t last_offset;   // position of the last record's atom inside the cell file
+    uint64_t last_end;      // last record's offset + size in the cell file
+    dap_chain_hash_fast_t last_hash;
+} dap_chain_state_file_span_t;
+
 // Validates a sidecar FILE by itself (no state object needed): the startup
 // self-repair runs before the chains open anything. 0 = the file describes
 // itself (header names this net and cell, first/last records are real, block
-// numbers run consecutively); negative otherwise, with a_reason set.
+// numbers run consecutively); negative otherwise, with a_reason set. a_span is
+// filled on success (may be NULL).
 int dap_chain_state_file_self_check(const char *a_path, uint64_t a_net_id, uint64_t a_cell_id,
-                                    char *a_reason, size_t a_reason_size);
+                                    char *a_reason, size_t a_reason_size,
+                                    dap_chain_state_file_span_t *a_span);
 
 // Datum index and chain-wide transaction counter (moved here from the blocks
 // layer: both are chain-level state). add/find/remove/clear/count are safe to

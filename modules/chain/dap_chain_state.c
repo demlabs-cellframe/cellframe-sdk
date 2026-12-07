@@ -378,6 +378,30 @@ int dap_chain_state_flush(dap_chain_state_t *a_state, bool a_sync)
     return l_ok ? 0 : -2;
 }
 
+void dap_chain_state_reset(dap_chain_state_t *a_state)
+{
+    if (!a_state)
+        return;
+    pthread_mutex_lock(&a_state->lock);
+    if (a_state->file) {
+        fclose(a_state->file);
+        a_state->file = NULL;
+    }
+    char *l_path = dap_chain_state_path(a_state);
+    if (l_path)
+        remove(l_path);
+    DAP_DELETE(l_path);
+    a_state->records = 0;
+    a_state->crc_state = DAP_CHAIN_STATE_CRC_INIT;
+    a_state->last_num = 0;
+    a_state->last_count = 0;
+    memset(&a_state->last_hash, 0, sizeof(a_state->last_hash));
+    // Unlike drop(): the file is recreated by the next note_block, so the
+    // writer must stay enabled.
+    a_state->file_failed = false;
+    pthread_mutex_unlock(&a_state->lock);
+}
+
 void dap_chain_state_drop(dap_chain_state_t *a_state)
 {
     if (!a_state)
@@ -515,8 +539,11 @@ int dap_chain_state_truncate(dap_chain_state_t *a_state, uint64_t a_keep_num)
 // state). Returns 0 when the file describes itself, a negative code otherwise;
 // a_reason receives a short human-readable cause.
 int dap_chain_state_file_self_check(const char *a_path, uint64_t a_net_id, uint64_t a_cell_id,
-                                    char *a_reason, size_t a_reason_size)
+                                    char *a_reason, size_t a_reason_size,
+                                    dap_chain_state_file_span_t *a_span)
 {
+    if (a_span)
+        memset(a_span, 0, sizeof(*a_span));
     if (!a_path || !*a_path)
         return -1;
     FILE *l_file = fopen(a_path, "rb");
@@ -526,6 +553,7 @@ int dap_chain_state_file_self_check(const char *a_path, uint64_t a_net_id, uint6
         return -2;
     }
     int l_ret = 0;
+    uint64_t l_first_num = 0;
     dap_chain_state_hdr_t l_hdr = {};
     dap_chain_state_rec_t l_rec = {};
     do {
@@ -549,6 +577,28 @@ int dap_chain_state_file_self_check(const char *a_path, uint64_t a_net_id, uint6
             l_ret = -5;
             break;
         }
+        // The same header checks the load-time restore (dap_chain_state_read)
+        // makes: a header with a broken CRC or one that claims more records
+        // than the file holds is refused by the restore anyway, and a start
+        // that took this file for usable would then walk without an index.
+        {
+            uint64_t l_crc = l_hdr.crc64;
+            l_hdr.crc64 = 0;
+            bool l_crc_ok = crc64((const uint8_t *)&l_hdr, sizeof(l_hdr)) == l_crc;
+            l_hdr.crc64 = l_crc;
+            if (!l_crc_ok) {
+                if (a_reason && a_reason_size)
+                    dap_strncpy(a_reason, "header crc mismatch", a_reason_size);
+                l_ret = -12;
+                break;
+            }
+        }
+        if (!l_hdr.last_block_num) {
+            if (a_reason && a_reason_size)
+                dap_strncpy(a_reason, "no anchor in the header", a_reason_size);
+            l_ret = -13;
+            break;
+        }
         if (fseeko(l_file, 0, SEEK_END) || ftello(l_file) < (off_t)sizeof(l_hdr)) {
             if (a_reason && a_reason_size)
                 dap_strncpy(a_reason, "truncated", a_reason_size);
@@ -562,6 +612,14 @@ int dap_chain_state_file_self_check(const char *a_path, uint64_t a_net_id, uint6
             l_ret = -7;
             break;
         }
+        if (l_hdr.records_count > l_recs) {
+            if (a_reason && a_reason_size)
+                snprintf(a_reason, a_reason_size,
+                         "header claims %" DAP_UINT64_FORMAT_U " records, the file holds %"
+                         DAP_UINT64_FORMAT_U, l_hdr.records_count, l_recs);
+            l_ret = -14;
+            break;
+        }
         if (fseeko(l_file, sizeof(l_hdr), SEEK_SET) || fread(&l_rec, sizeof(l_rec), 1, l_file) != 1
                 || !l_rec.num || !l_rec.size || dap_hash_fast_is_blank(&l_rec.hash)) {
             if (a_reason && a_reason_size)
@@ -569,9 +627,8 @@ int dap_chain_state_file_self_check(const char *a_path, uint64_t a_net_id, uint6
             l_ret = -8;
             break;
         }
-        uint64_t l_first_num = l_rec.num;
-        for (uint64_t i = 1; i < l_recs; ++i) {
-            if (fread(&l_rec, sizeof(l_rec), 1, l_file) != 1) {
+        l_first_num = l_rec.num;
+        for (uint64_t i = 1; i < l_recs; ++i) {            if (fread(&l_rec, sizeof(l_rec), 1, l_file) != 1) {
                 if (a_reason && a_reason_size)
                     dap_strncpy(a_reason, "short record stream", a_reason_size);
                 l_ret = -9;
@@ -596,6 +653,15 @@ int dap_chain_state_file_self_check(const char *a_path, uint64_t a_net_id, uint6
             break;
         }
     } while (0);
+    if (!l_ret && a_span) {
+        // l_rec holds the last record that was read (the only one when the file
+        // carries a single record): the span is what a no-scan start can rely on.
+        a_span->first_num = l_first_num;
+        a_span->last_num = l_rec.num;
+        a_span->last_offset = l_rec.offset;
+        a_span->last_end = l_rec.offset + l_rec.size;
+        a_span->last_hash = l_rec.hash;
+    }
     fclose(l_file);
     return l_ret;
 }
