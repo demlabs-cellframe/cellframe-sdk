@@ -719,144 +719,18 @@ char *dap_chain_mempool_tx_create(dap_chain_t *a_chain, dap_enc_key_t *a_key_fro
 /**
  * Make transfer transaction to collect a commission & insert to cache
  *
- * return hash_tx Ok, , NULL other Error
+ * return hash_tx Ok, NULL other Error
  */
+static char *s_collect_tx_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t *a_key,
+        const dap_chain_addr_t *a_addr_to, dap_list_t *a_block_list, uint256_t a_value_fee,
+        const char *a_hash_out_type, bool a_fees, size_t a_min_blocks, uint256_t a_min_value);
+
 char *dap_chain_mempool_tx_coll_fee_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t *a_key_from,
                                            const dap_chain_addr_t *a_addr_to, dap_list_t *a_block_list,
                                            uint256_t a_value_fee, const char *a_hash_out_type)
 {
-    uint256_t                   l_value_out = {};
-    uint256_t                   l_net_fee = {};
-    dap_chain_datum_tx_t        *l_tx;
-    dap_chain_addr_t            l_addr_fee = {};
-
-    dap_return_val_if_fail(a_blocks && a_key_from && a_addr_to && a_block_list, NULL);
-    dap_chain_t *l_chain = a_blocks->chain;
-    bool l_net_fee_used = dap_chain_net_tx_get_fee(l_chain->net_id, &l_net_fee, &l_addr_fee);
-    dap_ledger_t *l_ledger = dap_chain_net_by_id(l_chain->net_id)->pub.ledger;
-    dap_pkey_t *l_sign_pkey = dap_pkey_from_enc_key(a_key_from);
-    if (!l_sign_pkey) {
-        log_it(L_ERROR, "Can't serialize public key of sign certificate");
-        return NULL;
-    }
-    //add tx
-    if (NULL == (l_tx = dap_chain_datum_tx_create())) {
-        log_it(L_WARNING, "Can't create datum tx");
-        return NULL;
-    }
-    for(dap_list_t *bl = a_block_list; bl; bl = bl->next) {
-        uint256_t l_value_out_block = {};
-        dap_hash_fast_t *l_block_hash = bl->data;
-        dap_chain_block_cache_t *l_block_cache = dap_chain_block_cache_get_by_hash(a_blocks, l_block_hash);
-        if (!l_block_cache) {
-            char l_block_hash_str[DAP_HASH_FAST_STR_SIZE];
-            dap_hash_fast_to_str(l_block_hash, l_block_hash_str, DAP_HASH_FAST_STR_SIZE);
-            log_it(L_ERROR, "Can't find cache for block hash %s", l_block_hash_str);
-            continue;
-        }
-        //verification of signatures of all blocks
-        dap_sign_t *l_sign = dap_chain_block_sign_get(l_block_cache->block, l_block_cache->block_size, 0);
-        if (!l_sign || !dap_pkey_compare_with_sign(l_sign_pkey, l_sign)) {
-            log_it(L_WARNING, "Block %s signature does not match certificate key", l_block_cache->block_hash_str);
-            continue;
-        }
-
-        dap_list_t *l_list_used_out = dap_chain_block_get_list_tx_cond_outs_with_val(l_ledger, l_block_cache, &l_value_out_block);
-        if (!l_list_used_out)
-            continue;
-
-        //add 'in' items
-        {
-            uint256_t l_value_to_items = dap_chain_datum_tx_add_in_cond_item_list(&l_tx, l_list_used_out);
-            assert(EQUAL_256(l_value_to_items, l_value_out_block));
-#ifndef DAP_DEBUG
-            UNUSED(l_value_to_items);
-#endif
-            dap_list_free_full(l_list_used_out, NULL);
-        }
-        SUM_256_256(l_value_out, l_value_out_block, &l_value_out);
-    }
-    dap_hash_fast_t l_sign_pkey_hash;
-    dap_hash_fast(l_sign_pkey->pkey, l_sign_pkey->header.size, &l_sign_pkey_hash);
-    DAP_DELETE(l_sign_pkey);
-
-    if (dap_chain_datum_tx_get_size(l_tx) == sizeof(dap_chain_datum_tx_t)) {
-        // tx is empty, no valid inputs
-        dap_chain_datum_tx_delete(l_tx);
-        return NULL;
-    }
-
-    //add 'fee' items
-    {
-        uint256_t l_value_pack = {};
-        // Network fee
-        if (l_net_fee_used) {
-            if (dap_chain_datum_tx_add_out_ext_item(&l_tx, &l_addr_fee, l_net_fee, l_ledger->net->pub.native_ticker) == 1)
-                SUM_256_256(l_value_pack, l_net_fee, &l_value_pack);
-            else {
-                log_it(L_WARNING, "Can't create net_fee out item in transaction fee");
-                dap_chain_datum_tx_delete(l_tx);
-                return NULL;
-            }
-        }
-        // Validator's fee
-        if (!IS_ZERO_256(a_value_fee)) {
-            if (dap_chain_datum_tx_add_fee_item(&l_tx, a_value_fee) == 1)
-                SUM_256_256(l_value_pack, a_value_fee, &l_value_pack);
-            else {
-                log_it(L_WARNING, "Can't create valid_fee item in transaction fee");
-                dap_chain_datum_tx_delete(l_tx);
-                return NULL;
-            }
-        }
-        if (compare256(l_value_out, l_value_pack) == 1)
-            SUBTRACT_256_256(l_value_out, l_value_pack, &l_value_out);
-        else {
-            log_it(L_WARNING, "The transaction fee is greater than the sum of the block fees");
-            dap_chain_datum_tx_delete(l_tx);
-            return NULL;
-        }
-    }
-
-    // Check and apply sovereign tax for this key
-    uint256_t l_value_tax = {};
-    dap_chain_net_srv_stake_item_t *l_key_item = dap_chain_net_srv_stake_check_pkey_hash(l_chain->net_id, &l_sign_pkey_hash);
-    if (l_key_item && !IS_ZERO_256(l_key_item->sovereign_tax) &&
-                !dap_chain_addr_is_blank(&l_key_item->sovereign_addr)) {
-        MULT_256_COIN(l_value_out, l_key_item->sovereign_tax, &l_value_tax);
-        if (compare256(l_value_tax, l_value_out) < 1)
-            SUBTRACT_256_256(l_value_out, l_value_tax, &l_value_out);
-    }
-
-    //add 'out' items
-    if (!IS_ZERO_256(l_value_out)) {
-        if (dap_chain_datum_tx_add_out_ext_item(&l_tx, a_addr_to, l_value_out, l_ledger->net->pub.native_ticker) != 1) {
-            dap_chain_datum_tx_delete(l_tx);
-            log_it(L_WARNING, "Can't create out item in transaction fee");
-            return NULL;
-        }
-    }
-    if (!IS_ZERO_256(l_value_tax)) {
-        if (dap_chain_datum_tx_add_out_ext_item(&l_tx, &l_key_item->sovereign_addr, l_value_tax, l_ledger->net->pub.native_ticker) != 1) {
-            dap_chain_datum_tx_delete(l_tx);
-            log_it(L_WARNING, "Can't create out item in transaction fee");
-            return NULL;
-        }
-    }
-
-    // add 'sign' items
-    if(dap_chain_datum_tx_add_sign_item(&l_tx, a_key_from) != 1) {
-        dap_chain_datum_tx_delete(l_tx);
-        log_it(L_WARNING, "Can't sign item in transaction fee");
-        return NULL;
-    }
-
-    size_t l_tx_size = dap_chain_datum_tx_get_size(l_tx);
-    dap_chain_datum_t *l_datum = dap_chain_datum_create(DAP_CHAIN_DATUM_TX, l_tx, l_tx_size);
-    DAP_DELETE(l_tx);
-    char *l_ret = dap_chain_mempool_datum_add(l_datum, l_chain, a_hash_out_type);
-    DAP_DELETE(l_datum);
-    return l_ret;
+    return s_collect_tx_create(a_blocks, a_key_from, a_addr_to, a_block_list, a_value_fee,
+                               a_hash_out_type, true, 1, uint256_0);
 }
 
 /**

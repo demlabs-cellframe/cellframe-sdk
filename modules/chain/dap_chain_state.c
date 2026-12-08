@@ -4,6 +4,7 @@
 #include "dap_crc64.h"
 #include "dap_strfuncs.h"
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <string.h>
 #ifdef _WIN32
@@ -45,6 +46,7 @@ struct dap_chain_state {
     dap_chain_hash_fast_t last_hash;
     time_t last_save;
     bool file_failed;
+    bool preserve_file;
 };
 
 static const char s_chain_state_magic[8] = { 'C', 'F', 'C', 'H', 'N', 'S', 'T', '2' };
@@ -132,12 +134,18 @@ static void s_ensure_file_locked(dap_chain_state_t *a_state)
     if (a_state->file || a_state->file_failed)
         return;
     char *l_path = dap_chain_state_path(a_state);
-    // "w+b", not "wb": the index must be readable by this same process too -
-    // dap_chain_state_truncate() (a fork switch) re-reads the records to keep
-    // the prefix, and a write-only handle made that read fail, which fell back
-    // to dropping the whole sidecar and brought the full-scan loop right back.
-    a_state->file = l_path ? fopen(l_path, "w+b") : NULL;
+    // Startup recovery removes a rejected index explicitly. Do not truncate
+    // an existing path here (for example after a failed read or rename).
+    int l_fd = l_path ? open(l_path, O_RDWR | O_CREAT | O_EXCL
+#ifdef _WIN32
+            | O_BINARY
+#endif
+            , 0666) : -1;
+    a_state->file = l_fd < 0 ? NULL : fdopen(l_fd, "w+b");
     if (!a_state->file) {
+        if (l_fd >= 0)
+            close(l_fd);
+        a_state->preserve_file = l_fd < 0;
         a_state->file_failed = true;
         log_it(L_WARNING, "Chain state: can't open %s for writing", l_path ? l_path : "-");
     } else {
@@ -156,144 +164,128 @@ static void s_ensure_file_locked(dap_chain_state_t *a_state)
     DAP_DELETE(l_path);
 }
 
+static dap_chain_state_result_t s_scan_error(dap_chain_state_result_t a_result,
+        char *a_reason, size_t a_reason_size, const char *a_message)
+{
+    if (a_reason && a_reason_size)
+        snprintf(a_reason, a_reason_size, "%s", a_message);
+    return a_result;
+}
+
+// A read error is not evidence of corruption. EOF on the fixed header or on a
+// record the measured file length promised is; spare bytes at the end are not.
+static dap_chain_state_result_t s_scan_file(FILE *a_file, uint64_t a_net_id, uint64_t a_cell_id,
+        uint64_t a_anchor, bool (*a_visit)(void *, const dap_chain_state_rec_t *), void *a_arg,
+        dap_chain_state_scan_t *a_scan, char *a_reason, size_t a_reason_size)
+{
+#define SCAN_ERROR(a_result, a_msg) s_scan_error(a_result, a_reason, a_reason_size, a_msg)
+    dap_chain_state_scan_t l_scan = {};
+    if (fstat(fileno(a_file), &l_scan.identity) || !S_ISREG(l_scan.identity.st_mode))
+        return SCAN_ERROR(DAP_CHAIN_STATE_IO, "cannot inspect sidecar as a regular file");
+    dap_chain_state_hdr_t *l_hdr = &l_scan.header;
+    if (l_scan.identity.st_size < (off_t)sizeof(*l_hdr))
+        return SCAN_ERROR(DAP_CHAIN_STATE_INVALID, "short header");
+    if (fseeko(a_file, 0, SEEK_SET) || fread(l_hdr, sizeof(*l_hdr), 1, a_file) != 1)
+        return SCAN_ERROR(DAP_CHAIN_STATE_IO, "cannot read sidecar header");
+    if (memcmp(l_hdr->magic, s_chain_state_magic, sizeof(l_hdr->magic))
+            || l_hdr->version != DAP_CHAIN_STATE_VERSION || l_hdr->header_size != sizeof(*l_hdr))
+        return SCAN_ERROR(DAP_CHAIN_STATE_INVALID, "foreign or outdated header");
+    uint64_t l_hdr_crc = l_hdr->crc64;
+    l_hdr->crc64 = 0;
+    bool l_crc_ok = crc64((const uint8_t *)l_hdr, sizeof(*l_hdr)) == l_hdr_crc;
+    l_hdr->crc64 = l_hdr_crc;
+    if (!l_crc_ok)
+        return SCAN_ERROR(DAP_CHAIN_STATE_INVALID, "header CRC mismatch");
+    if (l_hdr->net_id != a_net_id || l_hdr->cell_id != a_cell_id)
+        return SCAN_ERROR(DAP_CHAIN_STATE_INCOMPATIBLE, "sidecar belongs to another network or cell");
+
+    uint64_t l_count = ((uint64_t)l_scan.identity.st_size - sizeof(*l_hdr)) / sizeof(dap_chain_state_rec_t);
+    if (!l_count || l_hdr->records_count > l_count)
+        return SCAN_ERROR(DAP_CHAIN_STATE_INVALID, "truncated record stream");
+
+    // The disk header may lag a valid append. Its records_crc64 covers only the
+    // flushed prefix; continue through all complete records for the actual tip.
+    uint64_t l_crc = DAP_CHAIN_STATE_CRC_INIT;
+    for (uint64_t i = 0; i < l_count; ++i) {
+        dap_chain_state_rec_t l_rec;
+        if (fread(&l_rec, sizeof(l_rec), 1, a_file) != 1)
+            return SCAN_ERROR(DAP_CHAIN_STATE_IO, "cannot read complete sidecar record");
+        if (!l_rec.num || !l_rec.size || dap_hash_fast_is_blank(&l_rec.hash))
+            return SCAN_ERROR(DAP_CHAIN_STATE_INVALID, "empty block record");
+        if (i && (l_scan.last.num == UINT64_MAX || l_rec.num != l_scan.last.num + 1))
+            return SCAN_ERROR(DAP_CHAIN_STATE_INVALID, "non-consecutive block records");
+        l_crc = crc64_update(l_crc, (const uint8_t *)&l_rec, sizeof(l_rec));
+        if (i + 1 == l_hdr->records_count && (l_crc ^ DAP_CHAIN_STATE_CRC_XOROUT) != l_hdr->records_crc64)
+            return SCAN_ERROR(DAP_CHAIN_STATE_INVALID, "record CRC mismatch");
+        if (!i)
+            l_scan.first = l_rec;
+        l_scan.last = l_rec;
+        if (l_rec.num == a_anchor) {
+            l_scan.anchor = l_rec;
+            l_scan.anchor_count = i + 1;
+            l_scan.anchor_crc = l_crc;
+        }
+        if (a_visit && !a_visit(a_arg, &l_rec))
+            a_visit = NULL;
+    }
+    l_hdr->records_count = l_count;
+    l_hdr->last_block_num = l_scan.last.num;
+    l_hdr->last_block_hash = l_scan.last.hash;
+    *a_scan = l_scan;
+    return DAP_CHAIN_STATE_OK;
+#undef SCAN_ERROR
+}
+
+dap_chain_state_result_t dap_chain_state_scan(dap_chain_state_t *a_state, uint64_t a_anchor,
+        bool (*a_visit)(void *, const dap_chain_state_rec_t *), void *a_arg,
+        dap_chain_state_scan_t *a_scan, char *a_reason, size_t a_reason_size)
+{
+    if (a_reason && a_reason_size)
+        *a_reason = '\0';
+    if (!a_state || !a_scan)
+        return DAP_CHAIN_STATE_RESOURCE;
+    memset(a_scan, 0, sizeof(*a_scan));
+    char *l_path = dap_chain_state_path(a_state);
+    if (!l_path)
+        return s_scan_error(DAP_CHAIN_STATE_RESOURCE, a_reason, a_reason_size, "no sidecar path");
+    // Serialized against note_block/flush. Restore visitors stage in memory
+    // only: they take no chain/state locks while this lock is held.
+    pthread_mutex_lock(&a_state->lock);
+    FILE *l_file = fopen(l_path, "rb");
+    dap_chain_state_result_t l_result;
+    if (!l_file) {
+        l_result = errno == ENOENT
+                ? s_scan_error(DAP_CHAIN_STATE_ABSENT, a_reason, a_reason_size, "sidecar absent")
+                : s_scan_error(DAP_CHAIN_STATE_IO, a_reason, a_reason_size, dap_strerror(errno));
+    } else {
+        l_result = s_scan_file(l_file, a_state->chain->net_id.uint64, a_state->cell_id.uint64,
+                              a_anchor, a_visit, a_arg, a_scan, a_reason, a_reason_size);
+        fclose(l_file);
+    }
+    pthread_mutex_unlock(&a_state->lock);
+    DAP_DELETE(l_path);
+    return l_result;
+}
+
 int dap_chain_state_read(dap_chain_state_t *a_state, dap_chain_state_hdr_t *a_hdr)
 {
-    if (!a_state || !a_hdr)
-        return -1;
-    // Serialized against note_block/flush: 'chain cache show/verify' reads at
-    // runtime while the writer may be mid-flush.
-    pthread_mutex_lock(&a_state->lock);
-    char *l_path = dap_chain_state_path(a_state);
-    FILE *l_file = l_path ? fopen(l_path, "rb") : NULL;
-    DAP_DELETE(l_path);
-    if (!l_file) {
-        pthread_mutex_unlock(&a_state->lock);
-        return -1;
-    }
-    bool l_ok = fread(a_hdr, sizeof(*a_hdr), 1, l_file) == 1;
-    if (!l_ok || memcmp(a_hdr->magic, s_chain_state_magic, sizeof(a_hdr->magic))
-            || a_hdr->version != DAP_CHAIN_STATE_VERSION
-            || a_hdr->header_size != sizeof(*a_hdr)) {
-        fclose(l_file);
-        pthread_mutex_unlock(&a_state->lock);
-        return -3;
-    }
-    if (a_hdr->net_id != a_state->chain->net_id.uint64
-            || a_hdr->cell_id != a_state->cell_id.uint64 || !a_hdr->last_block_num) {
-        fclose(l_file);
-        pthread_mutex_unlock(&a_state->lock);
-        return -4;
-    }
-    uint64_t l_crc = a_hdr->crc64;
-    a_hdr->crc64 = 0;
-    l_ok = crc64((const uint8_t *)a_hdr, sizeof(*a_hdr)) == l_crc;
-    a_hdr->crc64 = l_crc;
-    if (!l_ok) {
-        fclose(l_file);
-        pthread_mutex_unlock(&a_state->lock);
-        return -5;
-    }
-    if (fseeko(l_file, 0, SEEK_END) != 0) {
-        fclose(l_file);
-        pthread_mutex_unlock(&a_state->lock);
-        return -6;
-    }
-    off_t l_size = ftello(l_file);
-    if (l_size < 0 || (uint64_t)l_size < sizeof(*a_hdr)) {
-        fclose(l_file);
-        pthread_mutex_unlock(&a_state->lock);
-        return -7;
-    }
-    // The header is flushed periodically, so the file may hold a few records it
-    // does not describe yet (a crash can also leave a torn record). Trust the
-    // records: the usable count is the file size in whole records, and the tip
-    // is the LAST record, not the header.
-    uint64_t l_records_in_file = (uint64_t)(l_size - sizeof(*a_hdr)) / sizeof(dap_chain_state_rec_t);
-    if (!l_records_in_file || a_hdr->records_count > l_records_in_file) {
-        fclose(l_file);
-        pthread_mutex_unlock(&a_state->lock);
-        return -8;
-    }
-    dap_chain_state_rec_t l_last = {};
-    off_t l_last_off = (off_t)(sizeof(*a_hdr)
-            + (l_records_in_file - 1) * sizeof(dap_chain_state_rec_t));
-    l_ok = fseeko(l_file, l_last_off, SEEK_SET) == 0
-            && fread(&l_last, sizeof(l_last), 1, l_file) == 1;
-    if (!l_ok || dap_hash_fast_is_blank(&l_last.hash)) {
-        fclose(l_file);
-        pthread_mutex_unlock(&a_state->lock);
-        return -9;
-    }
-    a_hdr->records_count = l_records_in_file;
-    a_hdr->last_block_num = l_last.num;
-    a_hdr->last_block_hash = l_last.hash;
-    // The first record is validated too: a zero/torn record at the head (left by a
-    // crash during the very first append) makes every continuity check fail and
-    // would keep the node scanning forever. Reject the index explicitly instead, so
-    // the caller rescans and rebuilds it.
-    dap_chain_state_rec_t l_first = {};
-    if (fseeko(l_file, sizeof(*a_hdr), SEEK_SET) == 0
-            && fread(&l_first, sizeof(l_first), 1, l_file) == 1
-            && (!l_first.num || !l_first.size || dap_hash_fast_is_blank(&l_first.hash))) {
-        fclose(l_file);
-        pthread_mutex_unlock(&a_state->lock);
-        return -10;
-    }
-    fclose(l_file);
-    pthread_mutex_unlock(&a_state->lock);
-    return 0;
+    if (!a_hdr)
+        return DAP_CHAIN_STATE_RESOURCE;
+    dap_chain_state_scan_t l_scan;
+    dap_chain_state_result_t l_rc = dap_chain_state_scan(a_state, 0, NULL, NULL, &l_scan, NULL, 0);
+    if (!l_rc)
+        *a_hdr = l_scan.header;
+    return l_rc;
 }
 
-bool dap_chain_state_last_record(dap_chain_state_t *a_state, dap_chain_state_rec_t *a_out)
+void dap_chain_state_disable_writes(dap_chain_state_t *a_state)
 {
-    if (!a_state || !a_out)
-        return false;
+    if (!a_state)
+        return;
     pthread_mutex_lock(&a_state->lock);
-    bool l_ret = false;
-    char *l_path = dap_chain_state_path(a_state);
-    FILE *l_file = l_path ? fopen(l_path, "rb") : NULL;
-    DAP_DELETE(l_path);
-    if (l_file) {
-        bool l_ok = fseeko(l_file, 0, SEEK_END) == 0;
-        off_t l_size = l_ok ? ftello(l_file) : -1;
-        uint64_t l_records = l_size > (off_t)sizeof(dap_chain_state_hdr_t)
-                ? (uint64_t)(l_size - sizeof(dap_chain_state_hdr_t)) / sizeof(dap_chain_state_rec_t) : 0;
-        if (l_records) {
-            off_t l_off = (off_t)(sizeof(dap_chain_state_hdr_t)
-                    + (l_records - 1) * sizeof(dap_chain_state_rec_t));
-            l_ret = fseeko(l_file, l_off, SEEK_SET) == 0
-                    && fread(a_out, sizeof(*a_out), 1, l_file) == 1;
-        }
-        fclose(l_file);
-    }
+    a_state->file_failed = true;
+    a_state->preserve_file = true;
     pthread_mutex_unlock(&a_state->lock);
-    return l_ret;
-}
-
-int dap_chain_state_for_each_record(dap_chain_state_t *a_state,
-        bool (*a_cb)(void *a_arg, const dap_chain_state_rec_t *a_rec), void *a_arg)
-{
-    if (!a_state || !a_cb)
-        return -1;
-    char *l_path = dap_chain_state_path(a_state);
-    FILE *l_file = l_path ? fopen(l_path, "rb") : NULL;
-    DAP_DELETE(l_path);
-    if (!l_file)
-        return -2;
-    if (fseeko(l_file, sizeof(dap_chain_state_hdr_t), SEEK_SET)) {
-        fclose(l_file);
-        return -3;
-    }
-    dap_chain_state_rec_t l_rec;
-    int l_ret = 0;
-    while (fread(&l_rec, sizeof(l_rec), 1, l_file) == 1) {
-        if (!a_cb(a_arg, &l_rec)) {
-            l_ret = -4;
-            break;
-        }
-    }
-    fclose(l_file);
-    return l_ret;
 }
 
 void dap_chain_state_note_block(dap_chain_state_t *a_state, uint64_t a_num, uint64_t a_blocks_count,
@@ -378,7 +370,7 @@ int dap_chain_state_flush(dap_chain_state_t *a_state, bool a_sync)
     return l_ok ? 0 : -2;
 }
 
-void dap_chain_state_reset(dap_chain_state_t *a_state)
+void dap_chain_state_drop(dap_chain_state_t *a_state, bool a_force)
 {
     if (!a_state)
         return;
@@ -387,31 +379,7 @@ void dap_chain_state_reset(dap_chain_state_t *a_state)
         fclose(a_state->file);
         a_state->file = NULL;
     }
-    char *l_path = dap_chain_state_path(a_state);
-    if (l_path)
-        remove(l_path);
-    DAP_DELETE(l_path);
-    a_state->records = 0;
-    a_state->crc_state = DAP_CHAIN_STATE_CRC_INIT;
-    a_state->last_num = 0;
-    a_state->last_count = 0;
-    memset(&a_state->last_hash, 0, sizeof(a_state->last_hash));
-    // Unlike drop(): the file is recreated by the next note_block, so the
-    // writer must stay enabled.
-    a_state->file_failed = false;
-    pthread_mutex_unlock(&a_state->lock);
-}
-
-void dap_chain_state_drop(dap_chain_state_t *a_state)
-{
-    if (!a_state)
-        return;
-    pthread_mutex_lock(&a_state->lock);
-    if (a_state->file) {
-        fclose(a_state->file);
-        a_state->file = NULL;
-    }
-    char *l_path = dap_chain_state_path(a_state);
+    char *l_path = a_force || !a_state->preserve_file ? dap_chain_state_path(a_state) : NULL;
     if (l_path)
         remove(l_path);
     DAP_DELETE(l_path);
@@ -440,6 +408,10 @@ int dap_chain_state_truncate(dap_chain_state_t *a_state, uint64_t a_keep_num)
     if (!a_state || !a_keep_num)
         return -1;
     pthread_mutex_lock(&a_state->lock);
+    if (a_state->preserve_file) {
+        pthread_mutex_unlock(&a_state->lock);
+        return DAP_CHAIN_STATE_IO;
+    }
     FILE *l_file = a_state->file;
     bool l_own_file = false;
     if (!l_file) {
@@ -528,144 +500,6 @@ int dap_chain_state_truncate(dap_chain_state_t *a_state, uint64_t a_keep_num)
     pthread_mutex_unlock(&a_state->lock);
     return l_ret;
 }
-
-// Validates a sidecar file WITHOUT a state object: the startup self-repair runs
-// before the chains open anything and must be able to judge the file by itself.
-// The checks are exactly the ones the load-time restore relies on - a header
-// that names this net and cell, at least one record, real first and last
-// records, and CONSECUTIVE block numbers (a torn or forked index has holes or
-// garbage there; every start then walks the whole cell and stops at the damage
-// boundary with the chain far below the ledger position - the fleet's stuck
-// state). Returns 0 when the file describes itself, a negative code otherwise;
-// a_reason receives a short human-readable cause.
-int dap_chain_state_file_self_check(const char *a_path, uint64_t a_net_id, uint64_t a_cell_id,
-                                    char *a_reason, size_t a_reason_size,
-                                    dap_chain_state_file_span_t *a_span)
-{
-    if (a_span)
-        memset(a_span, 0, sizeof(*a_span));
-    if (!a_path || !*a_path)
-        return -1;
-    FILE *l_file = fopen(a_path, "rb");
-    if (!l_file) {
-        if (a_reason && a_reason_size)
-            dap_strncpy(a_reason, "unreadable", a_reason_size);
-        return -2;
-    }
-    int l_ret = 0;
-    uint64_t l_first_num = 0;
-    dap_chain_state_hdr_t l_hdr = {};
-    dap_chain_state_rec_t l_rec = {};
-    do {
-        if (fread(&l_hdr, sizeof(l_hdr), 1, l_file) != 1) {
-            if (a_reason && a_reason_size)
-                dap_strncpy(a_reason, "short header", a_reason_size);
-            l_ret = -3;
-            break;
-        }
-        if (memcmp(l_hdr.magic, s_chain_state_magic, sizeof(l_hdr.magic))
-                || l_hdr.version != DAP_CHAIN_STATE_VERSION
-                || l_hdr.header_size != sizeof(l_hdr)) {
-            if (a_reason && a_reason_size)
-                dap_strncpy(a_reason, "foreign or outdated header", a_reason_size);
-            l_ret = -4;
-            break;
-        }
-        if (l_hdr.net_id != a_net_id || l_hdr.cell_id != a_cell_id) {
-            if (a_reason && a_reason_size)
-                dap_strncpy(a_reason, "another net or cell", a_reason_size);
-            l_ret = -5;
-            break;
-        }
-        // The same header checks the load-time restore (dap_chain_state_read)
-        // makes: a header with a broken CRC or one that claims more records
-        // than the file holds is refused by the restore anyway, and a start
-        // that took this file for usable would then walk without an index.
-        {
-            uint64_t l_crc = l_hdr.crc64;
-            l_hdr.crc64 = 0;
-            bool l_crc_ok = crc64((const uint8_t *)&l_hdr, sizeof(l_hdr)) == l_crc;
-            l_hdr.crc64 = l_crc;
-            if (!l_crc_ok) {
-                if (a_reason && a_reason_size)
-                    dap_strncpy(a_reason, "header crc mismatch", a_reason_size);
-                l_ret = -12;
-                break;
-            }
-        }
-        if (!l_hdr.last_block_num) {
-            if (a_reason && a_reason_size)
-                dap_strncpy(a_reason, "no anchor in the header", a_reason_size);
-            l_ret = -13;
-            break;
-        }
-        if (fseeko(l_file, 0, SEEK_END) || ftello(l_file) < (off_t)sizeof(l_hdr)) {
-            if (a_reason && a_reason_size)
-                dap_strncpy(a_reason, "truncated", a_reason_size);
-            l_ret = -6;
-            break;
-        }
-        uint64_t l_recs = ((uint64_t)ftello(l_file) - sizeof(l_hdr)) / sizeof(l_rec);
-        if (!l_recs) {
-            if (a_reason && a_reason_size)
-                dap_strncpy(a_reason, "no records", a_reason_size);
-            l_ret = -7;
-            break;
-        }
-        if (l_hdr.records_count > l_recs) {
-            if (a_reason && a_reason_size)
-                snprintf(a_reason, a_reason_size,
-                         "header claims %" DAP_UINT64_FORMAT_U " records, the file holds %"
-                         DAP_UINT64_FORMAT_U, l_hdr.records_count, l_recs);
-            l_ret = -14;
-            break;
-        }
-        if (fseeko(l_file, sizeof(l_hdr), SEEK_SET) || fread(&l_rec, sizeof(l_rec), 1, l_file) != 1
-                || !l_rec.num || !l_rec.size || dap_hash_fast_is_blank(&l_rec.hash)) {
-            if (a_reason && a_reason_size)
-                dap_strncpy(a_reason, "torn first record", a_reason_size);
-            l_ret = -8;
-            break;
-        }
-        l_first_num = l_rec.num;
-        for (uint64_t i = 1; i < l_recs; ++i) {            if (fread(&l_rec, sizeof(l_rec), 1, l_file) != 1) {
-                if (a_reason && a_reason_size)
-                    dap_strncpy(a_reason, "short record stream", a_reason_size);
-                l_ret = -9;
-                break;
-            }
-            if (l_rec.num != l_first_num + i) {
-                if (a_reason && a_reason_size)
-                    snprintf(a_reason, a_reason_size,
-                                 "non-consecutive records (block %" DAP_UINT64_FORMAT_U
-                                 " where %" DAP_UINT64_FORMAT_U " was expected)",
-                                 l_rec.num, l_first_num + i);
-                l_ret = -10;
-                break;
-            }
-        }
-        if (l_ret)
-            break;
-        if (dap_hash_fast_is_blank(&l_rec.hash)) {
-            if (a_reason && a_reason_size)
-                dap_strncpy(a_reason, "blank last record", a_reason_size);
-            l_ret = -11;
-            break;
-        }
-    } while (0);
-    if (!l_ret && a_span) {
-        // l_rec holds the last record that was read (the only one when the file
-        // carries a single record): the span is what a no-scan start can rely on.
-        a_span->first_num = l_first_num;
-        a_span->last_num = l_rec.num;
-        a_span->last_offset = l_rec.offset;
-        a_span->last_end = l_rec.offset + l_rec.size;
-        a_span->last_hash = l_rec.hash;
-    }
-    fclose(l_file);
-    return l_ret;
-}
-
 
 void dap_chain_state_datum_add(dap_chain_state_t *a_state, const dap_chain_state_datum_t *a_rec)
 {
@@ -1498,77 +1332,39 @@ int dap_chain_state_cache_set_bin(const char *a_group, const void *a_key, size_t
     return dap_chain_state_kv_set(l_kv, l_created_id, l_store, l_store_len);
 }
 
-int dap_chain_state_adopt_file(dap_chain_state_t *a_state, uint64_t a_anchor_num)
+int dap_chain_state_adopt_file(dap_chain_state_t *a_state, const dap_chain_state_scan_t *a_scan)
 {
-    if (!a_state)
+    if (!a_state || !a_scan || !a_scan->anchor_count)
         return -1;
     pthread_mutex_lock(&a_state->lock);
-    int l_ret = 0;
     char *l_path = dap_chain_state_path(a_state);
     FILE *l_file = l_path ? fopen(l_path, "r+b") : NULL;
     DAP_DELETE(l_path);
-    if (!l_file) {
-        l_ret = -2;
-        goto out;
-    }
-    if (fseeko(l_file, 0, SEEK_END) || ftello(l_file) < (off_t)sizeof(dap_chain_state_hdr_t)) {
-        fclose(l_file);
-        l_ret = -3;
-        goto out;
-    }
-    off_t l_size = ftello(l_file);
-    uint64_t l_records = (uint64_t)(l_size - sizeof(dap_chain_state_hdr_t)) / sizeof(dap_chain_state_rec_t);
-    if (!l_records) {
-        fclose(l_file);
-        l_ret = -3;
-        goto out;
-    }
-    dap_chain_state_rec_t l_rec = {};
-    if (fseeko(l_file, sizeof(dap_chain_state_hdr_t), SEEK_SET)
-            || fread(&l_rec, sizeof(l_rec), 1, l_file) != 1) {
-        fclose(l_file);
-        l_ret = -3;
-        goto out;
-    }
-    // Keep only the records up to the anchor: the loader re-applies the blocks
-    // above it and would append duplicate records for them otherwise.
-    uint64_t l_first_num = l_rec.num;
-    uint64_t l_keep = l_records;
-    if (a_anchor_num >= l_first_num && a_anchor_num - l_first_num < l_records)
-        l_keep = a_anchor_num - l_first_num + 1;
-    else if (a_anchor_num < l_first_num)
-        l_keep = 0;
-    uint64_t l_crc = DAP_CHAIN_STATE_CRC_INIT;
-    if (fseeko(l_file, sizeof(dap_chain_state_hdr_t), SEEK_SET)) {
-        fclose(l_file);
-        l_ret = -3;
-        goto out;
-    }
-    for (uint64_t i = 0; i < l_keep; ++i) {
-        if (fread(&l_rec, sizeof(l_rec), 1, l_file) != 1) {
+    struct stat l_stat;
+    off_t l_end = (off_t)(sizeof(dap_chain_state_hdr_t) + a_scan->anchor_count * sizeof(dap_chain_state_rec_t));
+    bool l_ok = l_file && !a_state->file && !fstat(fileno(l_file), &l_stat)
+            && l_stat.st_dev == a_scan->identity.st_dev && l_stat.st_ino == a_scan->identity.st_ino
+            && l_stat.st_size == a_scan->identity.st_size && l_stat.st_mtime == a_scan->identity.st_mtime
+            && !fseeko(l_file, l_end, SEEK_SET)
+            && (l_stat.st_size == l_end || !ftruncate(fileno(l_file), l_end));
+    if (l_ok) {
+        // The reader already computed the anchor CRC. Trim complete records
+        // above it and ANY torn bytes so new records are properly aligned.
+        a_state->file = l_file;
+        a_state->records = a_scan->anchor_count;
+        a_state->crc_state = a_scan->anchor_crc;
+        a_state->last_num = a_state->last_count = a_scan->anchor.num;
+        a_state->last_hash = a_scan->anchor.hash;
+        a_state->file_failed = false;
+        a_state->preserve_file = false;
+        // The old header may still describe a longer prefix than we kept.
+        s_write_header_locked(a_state, true);
+    } else {
+        if (l_file)
             fclose(l_file);
-            l_ret = -4;
-            goto out;
-        }
-        l_crc = crc64_update(l_crc, (const uint8_t *)&l_rec, sizeof(l_rec));
+        a_state->file_failed = true;
+        a_state->preserve_file = true;
     }
-    if (l_keep < l_records) {
-        fflush(l_file);
-        if (ftruncate(fileno(l_file), (off_t)(sizeof(dap_chain_state_hdr_t) + l_keep * sizeof(dap_chain_state_rec_t))))
-            log_it(L_WARNING, "Chain state: can't trim the index tail (%s)", dap_strerror(errno));
-    }
-    a_state->file = l_file;
-    a_state->records = l_keep;
-    a_state->crc_state = l_crc;
-    a_state->last_num = l_keep ? l_rec.num : 0;
-    a_state->last_count = a_state->last_num;
-    a_state->last_hash = l_keep ? l_rec.hash : (dap_chain_hash_fast_t){};
-    a_state->file_failed = false;
-    // Publish the trimmed count at once: the on-disk header still describes the
-    // dropped tail until the next periodic flush, and a crash in that window would
-    // make the reader reject its own index.
-    s_write_header_locked(a_state, true);
-out:
     pthread_mutex_unlock(&a_state->lock);
-    return l_ret;
+    return l_ok ? 0 : -1;
 }

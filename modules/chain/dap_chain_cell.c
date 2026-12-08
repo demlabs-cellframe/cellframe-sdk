@@ -678,41 +678,23 @@ dap_chain_cell_t * dap_chain_cell_create_fill(dap_chain_t * a_chain, dap_chain_c
         .storage_rwlock = PTHREAD_RWLOCK_INITIALIZER
     };
     off_t l_size = !fseeko(l_file, 0, SEEK_END) ? ftello(l_file) : -1;
-    if (l_size < 0)
+    if (l_size < 0) {
+        log_it(L_ERROR, "Can't get size of chain cell \"%s\": %s", file_storage_path, dap_strerror(errno));
         CLEANUP_AND_RET;
-    else if ( (size_t)l_size < sizeof(dap_chain_cell_file_header_t) ) {
-        if ( l_size ) {
-            // A non-empty file shorter than the header is a partial write or a
-            // foreign format. It used to be reopened "w+b" (truncated) right
-            // here, so the operator's bytes were destroyed and the loss was
-            // only mentioned at INFO level. Keep the original next to the new
-            // file instead: the data stays recoverable and the start is loud.
-            char l_corrupt_path[MAX_PATH + 32];
-            snprintf(l_corrupt_path, sizeof(l_corrupt_path), "%s.corrupt-%ld",
-                     file_storage_path, (long)time(NULL));
-            log_it(L_WARNING, "Cell storage 0x%016"DAP_UINT64_FORMAT_X" \"%s\" is shorter than its header (%lld bytes), moving it to \"%s\" and initializing a fresh file",
-                            a_cell_id.uint64, file_storage_path, (long long)l_size, l_corrupt_path);
-            fclose(l_file);
-            l_file = NULL;
-            if ( rename(file_storage_path, l_corrupt_path) ) {
-                log_it(L_ERROR, "Can't move the short cell storage \"%s\" aside, error %d",
-                                file_storage_path, errno);
-                CLEANUP_AND_RET;
-            }
-            if ( !(l_file = fopen(file_storage_path, "w+b")) ) {
-                log_it(L_ERROR, "Chain cell \"%s\" cannot be created, error %d", file_storage_path, errno);
-                CLEANUP_AND_RET;
-            }
-            l_cell->file_storage = l_file;
-        }
-        if ( s_cell_file_write_header(l_cell) < 0 ) {
+    }
+    if (l_size > 0 && l_size < (off_t)sizeof(dap_chain_cell_file_header_t)) {
+        log_it(L_ERROR, "Canonical chain cell \"%s\" is shorter than its header (%lld bytes); "
+               "leaving the file untouched and refusing to load it", file_storage_path, (long long)l_size);
+        CLEANUP_AND_RET;
+    }
+    if (!l_size) {
+        if (s_cell_file_write_header(l_cell) < 0 || fflush(l_file)) {
             log_it(L_ERROR, "Can't init file storage for cell 0x%016"DAP_UINT64_FORMAT_X" \"%s\", errno %d",
                              a_cell_id.uint64, file_storage_path, errno);
             CLEANUP_AND_RET;
         }
         log_it(L_NOTICE, "Initialized file storage for cell 0x%016"DAP_UINT64_FORMAT_X" \"%s\"",
                           a_cell_id.uint64, file_storage_path);
-        fflush(l_file);
     }
 
     if ( a_chain->is_mapped && s_cell_map_new_volume(l_cell, 0, true) ) {
@@ -876,7 +858,7 @@ int dap_chain_cell_load(dap_chain_t *a_chain, dap_chain_cell_t *a_cell)
     if (l_full_size < 0)
         return log_it(L_ERROR, "Can't get chain size, error %d: \"%s\"", errno, dap_strerror(errno)), -1;
     if ( l_full_size < (off_t)sizeof(dap_chain_cell_file_header_t) ) {
-        log_it(L_ERROR, "Chain cell \"%s\" is corrupt, create new file", a_cell->file_storage_path);
+        log_it(L_ERROR, "Canonical chain cell \"%s\" has a short header; refusing to load it", a_cell->file_storage_path);
         return -1;
     }
     dap_chain_cell_file_header_t *l_hdr = NULL;

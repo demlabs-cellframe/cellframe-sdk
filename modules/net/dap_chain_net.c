@@ -1042,7 +1042,7 @@ bool s_net_disk_load_notify_callback(UNUSED_ARG void *a_arg) {
  * @brief
  * load network config settings
  */
-void dap_chain_net_load_all()
+int dap_chain_net_load_all(void)
 {
     if ( dap_config_get_item_bool_default(g_config, "server", "enabled", false) ) {
         char l_local_ip[INET6_ADDRSTRLEN] = { '\0' };
@@ -1062,7 +1062,7 @@ void dap_chain_net_load_all()
     }
     uint16_t l_nets_count = HASH_COUNT(s_nets_by_name);
     if (!l_nets_count)
-        return log_it(L_ERROR, "No networks initialized!");
+        return log_it(L_ERROR, "No networks initialized!"), -1;
     // Every network exists now, so the state cache can be told which names are
     // networks: its scoped snapshot dump uses them to keep one network's
     // registries out of another network's file.
@@ -1088,16 +1088,32 @@ void dap_chain_net_load_all()
         for (dap_chain_t *l_cchain2 = l_cnet2->pub.chains; l_cchain2; l_cchain2 = l_cchain2->next)
             dap_chain_cs_blocks_quarantine_bad_sidecar(l_cchain2);
     pthread_t l_tids[l_nets_count];
-    dap_chain_net_t *l_net = s_nets_by_name;
+    size_t l_started = 0;
+    int l_ret = 0;
     dap_timerfd_t *l_load_notify_timer = dap_timerfd_start(5000, (dap_timerfd_callback_t)s_net_disk_load_notify_callback, NULL);
-    for (int i = 0; i < l_nets_count; ++i) {
-        pthread_create(&l_tids[i], NULL, s_net_load, l_net);
-        l_net = l_net->hh.next;
+    for (dap_chain_net_t *l_net = s_nets_by_name; l_net; l_net = l_net->hh.next) {
+        int l_rc = pthread_create(&l_tids[l_started], NULL, s_net_load, l_net);
+        if (l_rc) {
+            log_it(L_ERROR, "Can't start loading network %s: %s", l_net->pub.name, dap_strerror(l_rc));
+            l_ret = -l_rc;
+            break;
+        }
+        ++l_started;
     }
-    for (int i = 0; i < l_nets_count; ++i) {
-        pthread_join(l_tids[i], NULL);
+    for (size_t i = 0; i < l_started; ++i) {
+        void *l_result = NULL;
+        int l_rc = pthread_join(l_tids[i], &l_result);
+        if (l_rc) {
+            log_it(L_ERROR, "Can't join network loader: %s", dap_strerror(l_rc));
+            if (!l_ret)
+                l_ret = -l_rc;
+        } else if (l_result && !l_ret) {
+            l_ret = (int)(intptr_t)l_result;
+        }
     }
-    dap_timerfd_delete_mt(l_load_notify_timer->worker, l_load_notify_timer->esocket_uuid);
+    if (l_load_notify_timer)
+        dap_timerfd_delete_mt(l_load_notify_timer->worker, l_load_notify_timer->esocket_uuid);
+    return l_ret;
 }
 
 dap_string_t* dap_cli_list_net()
@@ -2500,8 +2516,11 @@ static void *s_net_load(void *a_arg)
     while (l_chain) {
         l_net->pub.fee_value = uint256_0;
         l_net->pub.fee_addr = c_dap_chain_addr_blank;
-        if (!dap_chain_load_all(l_chain)) {
-            log_it (L_NOTICE, "Loaded chain files");
+        l_err_code = dap_chain_load_all(l_chain);
+        if (l_err_code < 0)
+            break;
+        if (!l_err_code) {
+            log_it(L_NOTICE, "Loaded chain files");
             if ( DAP_CHAIN_PVT(l_chain)->need_reorder ) 
             {
                 log_it(L_DAP, "Reordering chain files for chain %s", l_chain->name);
@@ -2519,7 +2538,9 @@ static void *s_net_load(void *a_arg)
                     dap_chain_wallet_cache_invalidate_net(l_net->pub.id);
                     l_net->pub.fee_value = uint256_0;
                     l_net->pub.fee_addr = c_dap_chain_addr_blank;
-                    dap_chain_load_all(l_chain);
+                    l_err_code = dap_chain_load_all(l_chain);
+                    if (l_err_code < 0)
+                        break;
                 } else
                     log_it(L_WARNING, "No purge callback for chain %s, can't reload it with correct order", l_chain->name);
             }
@@ -2537,6 +2558,9 @@ static void *s_net_load(void *a_arg)
         log_it(L_NOTICE, "[%s] Chain [%s] processing took %f seconds", l_chain->net_name, l_chain->name, time_taken);
         l_chain = l_chain->next;
     }
+    if (l_err_code < 0)
+        goto ret;
+    l_err_code = 0;
     if (l_replay_ordered)
         dap_chain_net_replay_defer_end(l_net);
     // Deferred replay of [ledger] replay_retry_list: the chain file keeps atoms in
@@ -2761,7 +2785,7 @@ static void *s_net_load(void *a_arg)
 ret:
     if (l_err_code)
         log_it(L_ERROR, "Loading chains of net %s finished with (%d) error code.", l_net->pub.name, l_err_code);
-    return NULL;
+    return (void *)(intptr_t)l_err_code;
 }
 
 dap_global_db_cluster_t *dap_chain_net_get_mempool_cluster(dap_chain_t *a_chain)
@@ -4551,7 +4575,10 @@ static bool s_sync_timer_rebind_owner_cb(void *a_arg)
         return false;
     }
     l_arg->owner_worker = l_owner_worker;
-    dap_worker_exec_callback_on(l_owner_worker, s_sync_timer_rebind_owner_on_owner_cb, l_arg);
+    if (dap_worker_exec_callback_on_ex(l_owner_worker, s_sync_timer_rebind_owner_on_owner_cb, l_arg, free)) {
+        s_sync_owner_rebind_clear(l_net_pvt);
+        DAP_DELETE(l_arg);
+    }
     return false;
 }
 
@@ -4595,10 +4622,9 @@ static int s_net_states_proc_schedule(dap_chain_net_t *a_net)
     dap_chain_net_pvt_t *l_net_pvt = PVT(a_net);
     dap_worker_t *l_owner_worker = l_net_pvt->sync_context.owner_worker;
     if (l_owner_worker) {
-        if (dap_worker_get_current() == l_owner_worker)
-            s_net_states_proc_run_inline(a_net);
-        else
-            dap_worker_exec_callback_on(l_owner_worker, s_net_states_proc_owner_cb, a_net);
+        if (dap_worker_get_current() != l_owner_worker)
+            return dap_worker_exec_callback_on_ex(l_owner_worker, s_net_states_proc_owner_cb, a_net, NULL);
+        s_net_states_proc_run_inline(a_net);
         return 0;
     }
     return dap_proc_thread_callback_add(NULL, s_net_states_proc, a_net);
@@ -4669,11 +4695,10 @@ static void s_net_control_event_emit_async(dap_chain_net_t *a_net, dap_chain_net
     l_arg->net_id = a_net->pub.id;
     l_arg->event = a_event;
     l_arg->links_count = a_links_count;
-    dap_worker_t *l_owner_worker = PVT(a_net)->sync_context.owner_worker;
-    if (l_owner_worker)
-        dap_worker_exec_callback_on(l_owner_worker, s_net_control_event_owner_cb, l_arg);
-    else if (dap_proc_thread_callback_add(NULL, s_net_control_event_proc_cb, l_arg)) {
-        log_it(L_CRITICAL, "Can't schedule net control event %d for net %s, drop event", a_event, a_net->pub.name);
+    if (s_sync_dispatch_to_owner(a_net, l_arg, s_net_control_event_owner_cb, s_net_control_event_proc_cb)) {
+        log_it(L_CRITICAL, "Can't schedule net control event %d for net %s", a_event, a_net->pub.name);
+        if (a_event == DAP_CHAIN_NET_CONTROL_EVENT_SYNC_CONTEXT_RESET)
+            s_sync_session_advance(PVT(a_net));
         DAP_DELETE(l_arg);
     }
 }
@@ -4895,10 +4920,8 @@ static DAP_INLINE int s_sync_dispatch_to_owner(dap_chain_net_t *a_net, void *a_a
 {
     dap_return_val_if_pass(!a_net || !a_arg || !a_owner_cb || !a_proc_cb, -1);
     dap_worker_t *l_owner_worker = PVT(a_net)->sync_context.owner_worker;
-    if (l_owner_worker) {
-        dap_worker_exec_callback_on(l_owner_worker, a_owner_cb, a_arg);
-        return 0;
-    }
+    if (l_owner_worker)
+        return dap_worker_exec_callback_on_ex(l_owner_worker, a_owner_cb, a_arg, free);
     return dap_proc_thread_callback_add(NULL, a_proc_cb, a_arg);
 }
 
@@ -4994,7 +5017,11 @@ static void s_sync_process_start_request_owner_cb(void *a_arg)
                                 NODE_ADDR_FP_ARGS_S(l_net_pvt->sync_context.current_link),
                                 l_net->pub.name, l_chain->name,
                                 dap_hash_fast_to_str_static(&l_arg->request.hash_from), l_arg->last_num);
-                s_sync_send_chain_req(l_net, l_net_pvt, l_chain, l_cell_id, &l_arg->request, "CHAIN_REQ");
+                if (!s_sync_send_chain_req(l_net, l_net_pvt, l_chain, l_cell_id, &l_arg->request, "CHAIN_REQ")
+                        && l_arg->sync_from_zero) {
+                    l_net_pvt->sync_context.sync_from_zero = false;
+                    s_sync_diag_counter_inc(&l_net_pvt->sync_context.diag_sync_from_zero_count);
+                }
                 break;
             }
             case SYNC_START_REQ_PREPARE_ERROR:
@@ -5381,7 +5408,9 @@ static int s_restart_sync_chains(dap_chain_net_t *a_net, dap_chain_net_sync_rest
     atomic_store_explicit(&l_net_pvt->sync_context.miss_rewind_in_progress, false, memory_order_release);
     atomic_store_explicit(&l_net_pvt->sync_context.start_req_in_progress, false, memory_order_release);
     l_net_pvt->sync_context.req_send_retry_count = 0;
-    l_net_pvt->sync_context.sync_from_zero = dap_chain_net_get_flag_sync_from_zero(a_net);
+    // A restart may follow a failed enqueue or send. Keep the pending
+    // from-zero request until the owner actually submits it to the stream.
+    l_net_pvt->sync_context.sync_from_zero |= dap_chain_net_get_flag_sync_from_zero(a_net);
     dap_chain_net_set_flag_sync_from_zero(a_net, false);
     dap_time_t l_now = dap_time_now();
     l_net_pvt->sync_context.stage_last_activity = l_now;
@@ -5548,10 +5577,6 @@ static void s_sync_timer_callback(void *a_arg)
                                        l_net->pub.name, l_net_pvt->sync_context.cur_chain->name);
         return;
     }
-    bool l_sync_from_zero = l_net_pvt->sync_context.sync_from_zero;
-    l_net_pvt->sync_context.sync_from_zero = false;
-    if (l_sync_from_zero)
-        s_sync_diag_counter_inc(&l_net_pvt->sync_context.diag_sync_from_zero_count);
     l_net_pvt->sync_context.cur_chain->state = CHAIN_SYNC_STATE_WAITING;
     uint64_t l_session_id = s_sync_session_get(l_net_pvt);
     sync_start_req_arg_t *l_start_req_arg = DAP_NEW_Z(sync_start_req_arg_t);
@@ -5565,7 +5590,7 @@ static void s_sync_timer_callback(void *a_arg)
     l_start_req_arg->session_id = l_session_id;
     l_start_req_arg->chain_id = l_net_pvt->sync_context.cur_chain->id;
     l_start_req_arg->cell_id = l_net_pvt->sync_context.cur_cell ? l_net_pvt->sync_context.cur_cell->id : c_dap_chain_cell_id_null;
-    l_start_req_arg->sync_from_zero = l_sync_from_zero;
+    l_start_req_arg->sync_from_zero = l_net_pvt->sync_context.sync_from_zero;
     if (dap_proc_thread_callback_add(NULL, s_sync_process_start_request_cb, l_start_req_arg)) {
         log_it(L_CRITICAL, "Can't offload start CHAIN_REQ processing for net %s chain %s",
                            l_net->pub.name, l_net_pvt->sync_context.cur_chain->name);
@@ -5635,9 +5660,9 @@ int dap_chain_net_state_go_to(dap_chain_net_t *a_net, dap_chain_net_state_t a_ne
     if (PVT(a_net)->state_target == a_new_state) {
         log_it(L_NOTICE, "Network %s already %s state %s", a_net->pub.name,
                                 PVT(a_net)->state == a_new_state ? "have" : "going to", dap_chain_net_state_to_str(a_new_state));
-        return 0;
+        // A previous enqueue may have failed after publishing the target.
+        return PVT(a_net)->state == a_new_state ? 0 : s_net_states_proc_schedule(a_net);
     }
-    //PVT(a_net)->flags |= F_DAP_CHAIN_NET_SYNC_FROM_ZERO;  // TODO set this flag according to -mode argument from command line
     PVT(a_net)->state_target = a_new_state;
     if (a_new_state == NET_STATE_OFFLINE) {
         char l_err_str[] = "ERROR_NET_IS_OFFLINE";

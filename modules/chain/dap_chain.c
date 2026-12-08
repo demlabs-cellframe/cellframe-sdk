@@ -410,8 +410,12 @@ dap_chain_t *dap_chain_load_from_cfg(const char *a_chain_net_name, dap_chain_net
     } else
         log_it (L_INFO, "Not set file storage path, will not stored in files");
 
-    if (!l_chain->cells)
-        dap_chain_cell_create_fill( l_chain, (dap_chain_cell_id_t){ .uint64 = 0 } );
+    if (DAP_CHAIN_PVT(l_chain)->file_storage_dir && !l_chain->cells
+            && !dap_chain_cell_create_fill(l_chain, (dap_chain_cell_id_t){ .uint64 = 0 })) {
+        // A configured canonical cell that cannot be opened is not an empty chain.
+        dap_chain_delete(l_chain);
+        return NULL;
+    }
     l_chain->config = a_cfg;
     l_chain->load_priority = dap_config_get_item_uint16_default(a_cfg, "chain", "load_priority", 100);
 

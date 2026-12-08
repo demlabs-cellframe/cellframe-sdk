@@ -148,7 +148,7 @@ void dap_chain_net_test_set_state(dap_chain_net_t *a_net, dap_chain_net_state_t 
 
 DAP_STATIC_INLINE uint64_t dap_chain_net_get_cur_addr_int(dap_chain_net_t *a_net) { return g_node_addr.uint64; }
 
-void dap_chain_net_load_all();
+int dap_chain_net_load_all(void);
 void dap_chain_net_try_online_all();
 
 int dap_chain_net_state_go_to(dap_chain_net_t * a_net, dap_chain_net_state_t a_new_state);
