@@ -142,6 +142,10 @@ char *dap_chain_mempool_tx_coll_fee_create(dap_chain_cs_blocks_t *a_blocks, dap_
                                            uint256_t a_value_fee, const char *a_hash_out_type);
 char *dap_chain_mempool_tx_reward_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t *a_sign_key, dap_chain_addr_t *a_addr_to, dap_list_t *a_block_list,
                                          uint256_t a_value_fee, const char *a_hash_out_type);
+// Automatic collection applies the count and value thresholds to actual available inputs.
+char *dap_chain_mempool_tx_collect_auto(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t *a_sign_key,
+        const dap_chain_addr_t *a_addr_to, dap_list_t *a_block_list, uint256_t a_value_fee,
+        bool a_fees, size_t a_min_blocks, uint256_t a_min_value);
 bool dap_chain_mempool_out_is_used(dap_chain_net_t *a_net, dap_hash_fast_t *a_out_hash, uint32_t a_out_idx);
 
 // Monotonic version of the spent-outs index: bumps whenever a mempool tx is

@@ -587,7 +587,7 @@ uint64_t dap_ledger_hal_scope_get(void);
 bool dap_ledger_cache_enabled(dap_ledger_t *a_ledger);
 void dap_ledger_set_cache_tx_check_callback(dap_ledger_t *a_ledger, dap_ledger_cache_tx_check_callback_t a_callback);
 dap_chain_tx_out_cond_t* dap_chain_ledger_get_tx_out_cond_linked_to_tx_in_cond(dap_ledger_t *a_ledger, dap_chain_tx_in_cond_t *a_in_cond);
-void dap_ledger_load_end(dap_ledger_t *a_ledger);
+int dap_ledger_load_end(dap_ledger_t *a_ledger);
 dap_time_t dap_ledger_get_blockchain_time(dap_ledger_t *a_ledger);
 // True when the strict girdled-mint rules are in force at the ledger's current blockchain time
 bool dap_ledger_stake_strict_mint_in_force(dap_ledger_t *a_ledger);

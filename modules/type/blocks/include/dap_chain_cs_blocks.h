@@ -138,6 +138,10 @@ int dap_chain_cs_blocks_replay_retry(dap_chain_t *a_chain);
 int dap_chain_cs_blocks_compact_forks(dap_chain_t *a_chain, char *a_out, size_t a_out_size);
 // Runs at chain load start when `block compact` left a request next to the data.
 void dap_chain_cs_blocks_compact_on_request(dap_chain_t *a_chain);
+// Before applying a ledger snapshot, validate the sidecar against its anchor
+// and retain the unpublished block cache for the cell loader to consume.
+int dap_chain_cs_blocks_stage_sidecar(dap_chain_t *a_chain, uint64_t a_anchor,
+        const dap_chain_hash_fast_t *a_anchor_hash, char *a_reason, size_t a_reason_size);
 // Datum bytes by location (block hash + ordinal), without a chain scan. Returns
 // 0 and a pointer valid for the block cache lifetime; -2 when the block is not
 // in the cache/index (the caller may fall back to reading the cell file).

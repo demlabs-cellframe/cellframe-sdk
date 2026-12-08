@@ -20,6 +20,8 @@
     You should have received a copy of the GNU General Public License
     along with any DAP SDK based project.  If not, see <http://www.gnu.org/licenses/>.
 */
+#include <dirent.h>
+#include <stdlib.h>
 #include <pthread.h>
 #include <errno.h>
 #include "dap_common.h"
@@ -116,6 +118,9 @@ typedef struct dap_chain_cs_blocks_pvt {
     // snapshot is absent, so the ledger cache and the chain cache stay independent.
     dap_chain_state_t *state;
     bool state_loaded;
+    struct s_blocks_restore_ctx *staged_sidecar;
+    dap_chain_state_result_t sidecar_result;
+    dap_chain_state_scan_t sidecar_scan;
     // Set when the block index was restored from the sidecar instead of a cell
     // walk: the ledger then knows it must rebuild the datum index from its own
     // snapshot atom links (the tail's few entries are not enough).
@@ -305,6 +310,7 @@ static dap_chain_datum_t *s_chain_callback_datum_iter_get_prev(dap_chain_datum_i
 static size_t s_callback_add_datums(dap_chain_t * a_chain, dap_chain_datum_t ** a_datums, size_t a_datums_count);
 
 static void s_callback_cs_blocks_purge(dap_chain_t *a_chain);
+static void s_blocks_discard_staged(dap_chain_cs_blocks_t *a_blocks);
 
 static dap_chain_block_t *s_new_block_move(dap_chain_cs_blocks_t *a_blocks, size_t *a_new_block_size);
 static dap_chain_block_t *s_block_create(dap_chain_cs_blocks_t *a_blocks, size_t *a_new_block_size);
@@ -717,48 +723,35 @@ static void s_print_autocollect_table(dap_chain_net_t *a_net, json_object *a_jso
     size_t l_objs_count = 0;
     char *l_group = dap_strcmp(a_table_name, a_version == 1 ? "Fees" : "fees") ? dap_chain_cs_blocks_get_reward_group(a_net->pub.name)
                                                      : dap_chain_cs_blocks_get_fee_group(a_net->pub.name);
-    dap_global_db_obj_t *l_objs = dap_global_db_get_all_sync(l_group, &l_objs_count);
+    dap_global_db_obj_t *l_objs = l_group ? dap_global_db_get_all_sync(l_group, &l_objs_count) : NULL;
     DAP_DELETE(l_group);
-    uint256_t l_total_value = uint256_0;
-    json_object* json_arr_out = json_object_new_array();
-    for (size_t i = 0; i < l_objs_count; i++) {
-        json_object* json_obj_t = json_object_new_object();
+    bool l_read_failed = !l_objs && l_objs_count;
+    size_t l_valid = 0;
+    json_object *json_arr_out = json_object_new_array();
+    for (size_t i = 0; l_objs && i < l_objs_count; i++) {
         dap_global_db_obj_t *l_obj_cur = l_objs + i;
-        uint256_t l_cur_value = *(uint256_t*)l_obj_cur->value;
+        dap_hash_fast_t l_hash;
+        if (!l_obj_cur->key || !l_obj_cur->value || l_obj_cur->value_len != sizeof(uint256_t) ||
+            dap_chain_hash_fast_from_hex_str(l_obj_cur->key, &l_hash))
+            continue;
+        uint256_t l_cur_value;
+        memcpy(&l_cur_value, l_obj_cur->value, sizeof(l_cur_value));
         const char *l_value_str; dap_uint256_to_char(l_cur_value, &l_value_str);
+        json_object *json_obj_t = json_object_new_object();
         json_object_object_add(json_obj_t, "obj_key", json_object_new_string(l_obj_cur->key));
         json_object_object_add(json_obj_t, "obj_val", json_object_new_string(l_value_str));
         json_object_array_add(json_arr_out, json_obj_t);
-        SUM_256_256(l_total_value, l_cur_value, &l_total_value);
+        l_valid++;
     }
+    dap_global_db_objs_delete(l_objs, l_objs_count);
     char *l_val = dap_strdup_printf("Autocollect tables content for === %s ===", a_table_name);
     json_object_object_add(a_json_obj_out, l_val, json_arr_out);
     DAP_DEL_Z(l_val);
-    if (l_objs_count) {
-        dap_global_db_objs_delete(l_objs, l_objs_count);
-        uint256_t l_collect_fee = dap_chain_esbocs_get_fee(a_net->pub.id);
-        SUM_256_256(l_collect_fee, a_net->pub.fee_value, &l_collect_fee);
-        uint256_t l_collect_tax = {}, l_collect_value = {};
-        if (compare256(l_total_value, l_collect_fee) == 1) {
-            SUBTRACT_256_256(l_total_value, l_collect_fee, &l_collect_value);
-            dap_pkey_t *l_my_sign_pkey = dap_chain_esbocs_get_sign_pkey(a_net->pub.id);
-            dap_hash_t l_my_sign_pkey_hash;
-            dap_hash_fast(l_my_sign_pkey->pkey, l_my_sign_pkey->header.size, &l_my_sign_pkey_hash);
-            dap_chain_net_srv_stake_item_t *l_key_item = dap_chain_net_srv_stake_check_pkey_hash(a_net->pub.id, &l_my_sign_pkey_hash);
-            if (l_key_item && !IS_ZERO_256(l_key_item->sovereign_tax) &&
-                    !dap_chain_addr_is_blank(&l_key_item->sovereign_addr)) {
-                MULT_256_COIN(l_collect_value, l_key_item->sovereign_tax, &l_collect_tax);
-                SUBTRACT_256_256(l_collect_value, l_collect_tax, &l_collect_value);
-            }
-        }
-        char *l_total_str = dap_chain_balance_to_coins(l_total_value);
-        char *l_profit_str = dap_chain_balance_to_coins(l_collect_value);
-        char *l_tax_str = dap_chain_balance_to_coins(l_collect_tax);
-        char *l_fee_str = dap_chain_balance_to_coins(l_collect_fee);
-        l_val = dap_strdup_printf("Total prepared value: %s %s, where profit is %s, tax is %s, fee is %s\n",
-                                 l_total_str, a_net->pub.native_ticker, l_profit_str, l_tax_str, l_fee_str);
-        DAP_DEL_MULTY(l_total_str, l_profit_str, l_tax_str, l_fee_str);
-    }
+    if (l_read_failed)
+        l_val = dap_strdup("Unable to read candidate records");
+    else if (l_objs_count)
+        l_val = dap_strdup_printf("%zu candidate records (%zu invalid); values are historical, not available balances",
+                                  l_valid, l_objs_count - l_valid);
     char *l_key = NULL;
     if (a_version == 1) {
         l_key = dap_strdup_printf("%s status", a_table_name);
@@ -1805,7 +1798,6 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
                 dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR, "Command 'block %s collect' requires parameter '-addr'", l_subcmd_str);
                 return DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR;
             }
-            l_addr = dap_chain_addr_from_str(l_addr_str);
             if(!l_cert_name) {
                 dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR, "Command 'block %s collect' requires parameter '-cert'", l_subcmd_str);
                 return DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR;
@@ -1831,20 +1823,33 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
             }
 
             if (!l_hash_str) {
-                dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR, "Command 'block fee collect' requires parameter '-hashes'");
+                dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR,
+                                       "Command 'block %s collect' requires parameter '-hashes'", l_subcmd_str);
                 return DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR;
             }
-            // NOTE: This call will modify source string
-            l_block_list = s_block_parse_str_list((char *)l_hash_str, &l_hashes_count, l_chain);            
+            l_addr = dap_chain_addr_from_str(l_addr_str);
+            if (!l_addr || dap_chain_addr_is_blank(l_addr) || l_addr->net_id.uint64 != l_net->pub.id.uint64) {
+                DAP_DELETE(l_addr);
+                dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR,
+                                       "Collection requires a valid payout address on the selected network");
+                return DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR;
+            }
+            char *l_hashes = dap_strdup(l_hash_str);
+            if (l_hashes)
+                l_block_list = s_block_parse_str_list(l_hashes, &l_hashes_count, l_chain);
+            DAP_DELETE(l_hashes);
             if (!l_block_list || !l_hashes_count) {
+                DAP_DELETE(l_addr);
                 dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_HASH_ERR,
-                                            "Block fee collection requires at least one hash to create a transaction");
+                                       "Block %s collection requires at least one valid block hash", l_subcmd_str);
                 return DAP_CHAIN_NODE_CLI_COM_BLOCK_HASH_ERR;
             }
 
             char *l_hash_tx = l_subcmd == SUBCMD_FEE
                 ? dap_chain_mempool_tx_coll_fee_create(l_blocks, l_cert->enc_key, l_addr, l_block_list, l_fee_value, l_hash_out_type)
                 : dap_chain_mempool_tx_reward_create(l_blocks, l_cert->enc_key, l_addr, l_block_list, l_fee_value, l_hash_out_type);
+            dap_list_free_full(l_block_list, NULL);
+            DAP_DELETE(l_addr);
             if (l_hash_tx) {
                 json_object* json_obj_out = json_object_new_object();
                 char *l_val = dap_strdup_printf("TX for %s collection created successfully, hash = %s\n", l_subcmd_str, l_hash_tx);
@@ -1857,14 +1862,16 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
                                             "Can't create %s collect TX\n", l_subcmd_str);
                 return DAP_CHAIN_NODE_CLI_COM_BLOCK_HASH_ERR;
             }
-            dap_list_free_full(l_block_list, NULL);
         }break;
 
         case SUBCMD_AUTOCOLLECT: {
             const char *l_cert_name = NULL, *l_addr_str = NULL;
-            dap_hash_fast_t l_pkey_hash = {};
-            size_t l_block_count = 0;
-            if (dap_cli_server_cmd_check_option(a_argv, arg_index,a_argc, "renew") > 0) {
+            if (dap_cli_server_cmd_check_option(a_argv, arg_index, a_argc, "renew") >= 0) {
+                if (dap_strcmp(dap_chain_get_cs_type(l_chain), DAP_CHAIN_ESBOCS_CS_TYPE_STR)) {
+                    dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_CHAIN_TYPE_ERR,
+                                           "Autocollect renew requires an ESBOCS chain");
+                    return DAP_CHAIN_NODE_CLI_COM_BLOCK_CHAIN_TYPE_ERR;
+                }
                 dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-cert", &l_cert_name);
                 if(!l_cert_name) {
                     dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR,
@@ -1877,28 +1884,30 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
                                             "Can't find \"%s\" certificate", l_cert_name);
                     return DAP_CHAIN_NODE_CLI_COM_BLOCK_CERT_ERR;
                 }
-                dap_pkey_t *l_pub_key = dap_pkey_from_enc_key(l_cert->enc_key);
-                if (!l_pub_key) {
-                    dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_PUB_KEY_ERR,
-                                            "Corrupted certificate \"%s\" have no public key data", l_cert_name);
-                    return DAP_CHAIN_NODE_CLI_COM_BLOCK_PUB_KEY_ERR;
+                if (!l_cert->enc_key || !l_cert->enc_key->priv_key_data || !l_cert->enc_key->priv_key_data_size) {
+                    dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_PVT_KEY_ERR,
+                                           "Certificate \"%s\" does not contain a private key", l_cert_name);
+                    return DAP_CHAIN_NODE_CLI_COM_BLOCK_PVT_KEY_ERR;
                 }
                 dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-addr", &l_addr_str);
                 if (!l_addr_str) {
                     dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR,
-                                            "Command 'block autocollect renew' requires parameter '-addr'", l_subcmd_str);
+                                           "Command 'block autocollect renew' requires parameter '-addr'");
                     return DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR;
                 }
                 dap_chain_addr_t *l_addr = dap_chain_addr_from_str(l_addr_str);
-                if (!l_addr) {
-                    dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_CONVERT_ERR,
-                                            "Can't convert sring %s to wallet address", l_addr_str);
-                    return DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR;
-                }
-                if (l_addr->net_id.uint64 != l_net->pub.id.uint64) {
+                if (!l_addr || dap_chain_addr_is_blank(l_addr) || l_addr->net_id.uint64 != l_net->pub.id.uint64) {
+                    DAP_DELETE(l_addr);
                     dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_NET_ERR,
-                                            "Wallet address should be from the collecting network");
+                                           "Renew requires a valid payout address on the selected network");
                     return DAP_CHAIN_NODE_CLI_COM_BLOCK_NET_ERR;
+                }
+                dap_pkey_t *l_pub_key = dap_pkey_from_enc_key(l_cert->enc_key);
+                if (!l_pub_key) {
+                    DAP_DELETE(l_addr);
+                    dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_PUB_KEY_ERR,
+                                           "Certificate \"%s\" has no usable public key", l_cert_name);
+                    return DAP_CHAIN_NODE_CLI_COM_BLOCK_PUB_KEY_ERR;
                 }
                 dap_chain_esbocs_block_collect_t l_block_collect_params = (dap_chain_esbocs_block_collect_t){
                         .collecting_level = dap_chain_esbocs_get_collecting_level(l_chain),
@@ -1908,86 +1917,57 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
                         .block_sign_pkey = l_pub_key,
                         .collecting_addr = l_addr
                 };
-                //Clear gdb
-                char *l_group_fee = dap_chain_cs_blocks_get_fee_group(l_net->pub.name);
-                dap_global_db_erase_table_sync(l_group_fee);
-                DAP_DELETE(l_group_fee);
-                char *l_group_reward = dap_chain_cs_blocks_get_reward_group(l_net->pub.name);
-                dap_global_db_erase_table_sync(l_group_reward);
-                DAP_DELETE(l_group_reward);
-
-                json_object* json_arr_bl_out = json_object_new_array();
-
-                for (dap_chain_block_cache_t *l_block_cache = PVT(l_blocks)->blocks; l_block_cache; l_block_cache = l_block_cache->hh.next) {
-                    // Thin index-restored entries carry no body/signatures yet.
-                    if (!l_block_cache->parsed && dap_chain_block_cache_ensure(l_block_cache))
-                        continue;
-                    dap_time_t l_ts = l_block_cache->block->hdr.ts_created;
-                    dap_sign_t *l_sign = dap_chain_block_sign_get(l_block_cache->block, l_block_cache->block_size, 0);
-                    if (!l_pub_key) {
-                        dap_hash_fast_t l_sign_pkey_hash;
-                        dap_sign_get_pkey_hash(l_sign, &l_sign_pkey_hash);
-                        if (!dap_hash_fast_compare(&l_pkey_hash, &l_sign_pkey_hash))
-                            continue;
-                    } else if (!dap_pkey_compare_with_sign(l_pub_key, l_sign))
-                        continue;
-                    for (size_t i = 0; i < l_block_cache->datum_count; i++) {
-                        if (l_block_cache->datum[i]->header.type_id != DAP_CHAIN_DATUM_TX)
-                            continue;
-                        dap_chain_datum_tx_t *l_tx = (dap_chain_datum_tx_t *)l_block_cache->datum[i]->data;
-                        int l_out_idx_tmp = 0;
-                        if (NULL == dap_chain_datum_tx_out_cond_get(l_tx, DAP_CHAIN_TX_OUT_COND_SUBTYPE_FEE, &l_out_idx_tmp))
-                            continue;
-                        if (!dap_ledger_tx_hash_is_used_out_item(l_net->pub.ledger, l_block_cache->datum_hash + i, l_out_idx_tmp, NULL)) {
-                            dap_chain_esbocs_add_block_collect(l_block_cache, &l_block_collect_params, DAP_CHAIN_BLOCK_COLLECT_FEES);
-                            char l_buf[DAP_TIME_STR_SIZE];
-                            json_object* json_obj_bl = json_object_new_object();
-                            dap_time_to_str_rfc822(l_buf, DAP_TIME_STR_SIZE, l_ts);
-                            char *l_val = dap_strdup_printf("fee - \t%s: ts_create=%s", l_block_cache->block_hash_str, l_buf);
-                            json_object_object_add(json_obj_bl, "block", json_object_new_string(l_val));
-                            DAP_DELETE(l_val);
-                            json_object_array_add(json_arr_bl_out, json_obj_bl);
-                            l_block_count++;
-                            break;
-                        }
-                    } 
-                    if (l_ts < DAP_REWARD_INIT_TIMESTAMP)
-                            continue;
-                    
-                    if (!l_pub_key) {
-                        bool l_found = false;
-                        for (size_t i = 0; i < l_block_cache->sign_count ; i++) {
-                            dap_sign_t *l_sign = dap_chain_block_sign_get(l_block_cache->block, l_block_cache->block_size, i);
-                            dap_hash_fast_t l_sign_pkey_hash;
-                            dap_sign_get_pkey_hash(l_sign, &l_sign_pkey_hash);
-                            if (dap_hash_fast_compare(&l_pkey_hash, &l_sign_pkey_hash)) {
-                                l_found = true;
-                                break;
-                            }
-                        }
-                        if (!l_found)
-                            continue;
-                    } else if (!dap_chain_block_sign_match_pkey(l_block_cache->block, l_block_cache->block_size, l_pub_key))
-                        continue;
-                    if (dap_ledger_is_used_reward(l_net->pub.ledger, &l_block_cache->block_hash, &l_pkey_hash))
-                        continue;
-                    dap_chain_esbocs_add_block_collect(l_block_cache, &l_block_collect_params, DAP_CHAIN_BLOCK_COLLECT_REWARDS);
-                    char l_buf[DAP_TIME_STR_SIZE];
-                    json_object* json_obj_bl = json_object_new_object();
-                    dap_time_to_str_rfc822(l_buf, DAP_TIME_STR_SIZE, l_ts);
-                    char *l_val = dap_strdup_printf("rewards - \t%s: ts_create=%s\n", l_block_cache->block_hash_str, l_buf);
-                    json_object_object_add(json_obj_bl, "block", json_object_new_string(l_val));
-                    DAP_DELETE(l_val);
-                    json_object_array_add(json_arr_bl_out, json_obj_bl);
-                    l_block_count++;
+                // Snapshot only the canonical hashes; don't hold the block lock across
+                // ledger reads, local database writes, or transaction construction.
+                s_blocks_rdlock(PVT(l_blocks));
+                size_t l_count = HASH_COUNT(PVT(l_blocks)->blocks), l_pos = 0;
+                dap_hash_fast_t *l_hashes = l_count ? DAP_NEW_Z_COUNT(dap_hash_fast_t, l_count) : NULL;
+                if (l_hashes)
+                    for (dap_chain_block_cache_t *it = PVT(l_blocks)->blocks; it; it = it->hh.next)
+                        l_hashes[l_pos++] = it->block_hash;
+                s_blocks_unlock(PVT(l_blocks));
+                if (l_count && !l_hashes) {
+                    DAP_DEL_MULTY(l_pub_key, l_addr);
+                    dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_MEMORY_ERR,
+                                           "Can't allocate block hashes for collection renew");
+                    return DAP_CHAIN_NODE_CLI_COM_BLOCK_MEMORY_ERR;
                 }
-                dap_cli_cmd_reply_add(a_json_arr_reply, json_arr_bl_out);
-                json_object* json_obj_out = json_object_new_object();
-                char *l_val = dap_strdup_printf("%s.%s: Have %zu blocks\n",
-                                     l_net->pub.name, l_chain->name, l_block_count);
-                json_object_object_add(json_obj_out, "status", json_object_new_string(l_val));
-                DAP_DELETE(l_val);
-                dap_cli_cmd_reply_add(a_json_arr_reply, json_obj_out);
+
+                json_object *l_rows = json_object_new_array();
+                size_t l_stored = 0, l_failed = 0;
+                for (size_t i = 0; i < l_pos; i++) {
+                    dap_chain_block_cache_t *l_block = dap_chain_block_cache_get_by_hash(l_blocks, l_hashes + i);
+                    int l_types = dap_chain_esbocs_add_block_collect(l_block, &l_block_collect_params, DAP_CHAIN_BLOCK_COLLECT_BOTH);
+                    if (l_types < 0) {
+                        l_failed++;
+                        continue;
+                    }
+                    if (!l_types)
+                        continue;
+                    char l_hash_str[DAP_HASH_FAST_STR_SIZE];
+                    dap_hash_fast_to_str(l_hashes + i, l_hash_str, sizeof(l_hash_str));
+                    for (int l_type = DAP_CHAIN_BLOCK_COLLECT_FEES; l_type <= DAP_CHAIN_BLOCK_COLLECT_REWARDS; l_type++) {
+                        if (!(l_types & l_type))
+                            continue;
+                        json_object *l_row = json_object_new_object();
+                        char *l_value = dap_strdup_printf("%s - \t%s", l_type == DAP_CHAIN_BLOCK_COLLECT_FEES ? "fee" : "rewards", l_hash_str);
+                        json_object_object_add(l_row, "block", json_object_new_string(l_value));
+                        DAP_DELETE(l_value);
+                        json_object_array_add(l_rows, l_row);
+                        l_stored++;
+                    }
+                }
+                dap_chain_esbocs_run_block_collect(&l_block_collect_params);
+                DAP_DEL_MULTY(l_hashes, l_pub_key, l_addr);
+                dap_cli_cmd_reply_add(a_json_arr_reply, l_rows);
+                json_object *l_reply = json_object_new_object();
+                char *l_status = dap_strdup_printf("%s.%s: Stored %zu fee/reward candidates; %zu blocks could not be fully renewed",
+                                                     l_net->pub.name, l_chain->name, l_stored, l_failed);
+                json_object_object_add(l_reply, "status", json_object_new_string(l_status));
+                DAP_DELETE(l_status);
+                dap_cli_cmd_reply_add(a_json_arr_reply, l_reply);
+                if (l_failed)
+                    ret = DAP_CHAIN_NODE_CLI_COM_BLOCK_VERIF_ERR;
             } else {
                 if (dap_cli_server_cmd_check_option(a_argv, arg_index, a_argc, "status") == -1) {
                     dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_PARAM_ERR,
@@ -2074,8 +2054,6 @@ static void s_callback_delete(dap_chain_t * a_chain)
     if(l_blocks->callback_delete )
         l_blocks->callback_delete(l_blocks);
     s_blocks_unlock(PVT(l_blocks));
-    dap_chain_state_destroy(PVT(l_blocks)->state);
-    PVT(l_blocks)->state = NULL;
     pthread_rwlock_destroy(&PVT(l_blocks)->rwlock);
     pthread_rwlock_destroy(&PVT(l_blocks)->datums_rwlock);
     pthread_rwlock_destroy(&PVT(l_blocks)->forked_branches_rwlock);
@@ -2110,11 +2088,14 @@ static void s_callback_cs_blocks_purge(dap_chain_t *a_chain)
         // Body ownership (copied or mmap-backed) is tracked per cache entry.
         dap_chain_block_cache_delete(l_block);
     }
-    // The linear index no longer describes this chain: drop it (the next start
-    // falls back to a scan and rebuilds it).
-    if (PVT(l_blocks)->state)
-        dap_chain_state_drop(PVT(l_blocks)->state);
+    // Close the sidecar with the in-memory cache, preserving it for restart.
+    // Explicit cell replacement/compaction uses the separate state-drop path.
+    s_blocks_discard_staged(l_blocks);
+    dap_chain_state_destroy(PVT(l_blocks)->state);
+    PVT(l_blocks)->state = NULL;
     PVT(l_blocks)->state_loaded = false;
+    PVT(l_blocks)->index_restored = false;
+    PVT(l_blocks)->sidecar_scan = (dap_chain_state_scan_t){};
     // Every block-derived reply is stale now; drop the classes once instead of
     // re-clearing them per removed block.
     dap_rpc_cache_invalidate_name("block_dump");
@@ -2123,9 +2104,6 @@ static void s_callback_cs_blocks_purge(dap_chain_t *a_chain)
     PVT(l_blocks)->blocks_count = 0;
     HASH_CLEAR(hh2, PVT(l_blocks)->blocks_num);
     s_blocks_unlock(PVT(l_blocks));
-    
-    if (PVT(l_blocks)->state)
-        dap_chain_state_datums_clear(PVT(l_blocks)->state);
     dap_chain_cell_delete_all(a_chain);
 }
 
@@ -2664,13 +2642,8 @@ static bool s_select_longest_branch(dap_chain_cs_blocks_t * a_blocks, dap_chain_
 }
 
 // ---- Chain-state sidecar ---------------------------------------------------
-// "<cell file>.state" records the highest block this node has durably walked.
-// On a load it arms the verification skip (the same zone the ledger snapshot
-// arms) even when the ledger snapshot is missing: the two persistence layers
-// remain independent. The anchor is only ever a LOWER bound of what the cell
-// file holds - writes are throttled - so blocks above it still take the full
-// verified path, and the skip's continuity check catches an anchor from
-// another branch.
+// The cell remains canonical. The derived index is validated once per startup,
+// either while staging a snapshot restore or before replaying the cell.
 static dap_chain_state_t *s_chain_state_get(dap_chain_cs_blocks_t *a_blocks)
 {
     dap_chain_cs_blocks_pvt_t *l_pvt = PVT(a_blocks);
@@ -2679,68 +2652,16 @@ static dap_chain_state_t *s_chain_state_get(dap_chain_cs_blocks_t *a_blocks)
     return l_pvt->state;
 }
 
-// Called once per chain on the first atom: validate the sidecar and arm the
-// load-time skip from it when the ledger snapshot did not arm one itself.
-static void s_chain_state_maybe_arm(dap_chain_cs_blocks_t *a_blocks)
-{
-    dap_chain_cs_blocks_pvt_t *l_pvt = PVT(a_blocks);
-    if (l_pvt->state_loaded)
-        return;
-    dap_chain_net_t *l_net = dap_chain_net_by_id(a_blocks->chain->net_id);
-    dap_ledger_t *l_ledger = l_net ? l_net->pub.ledger : NULL;
-    // Not a loading pass (or the ledger does not exist yet): retry on the next
-    // atom instead of burning the one-shot flag.
-    if (!l_ledger)
-        return;
-    if (!dap_chain_net_get_load_mode(l_net)) {
-        static bool s_not_loading_logged;
-        if (!s_not_loading_logged) {
-            s_not_loading_logged = true;
-            log_it(L_NOTICE, "Chain state: sidecar is read on the next loading pass (%s is not loading)",
-                   l_net ? l_net->pub.name : "?");
-        }
-        return;
-    }
-    dap_chain_state_t *l_state = s_chain_state_get(a_blocks);
-    if (!l_state)
-        return;
-    l_pvt->state_loaded = true;
-    dap_chain_state_hdr_t l_hdr = {};
-    int l_rc = dap_chain_state_read(l_state, &l_hdr);
-    char *l_path = dap_chain_state_path(l_state);
-    if (l_rc)
-        log_it(L_NOTICE, "Chain state: sidecar %s rejected (code %d)", l_path ? l_path : "-", l_rc);
-    if (!l_rc) {
-        uint64_t l_skip_num = 0;
-        dap_chain_hash_fast_t l_skip_hash = {};
-        // The sidecar may only arm the scan skip when the ledger has no snapshot
-        // mode at all (the GlobalDB-cache era): with snapshots the ledger
-        // snapshot is the ONLY authority for the scan position. A stale or
-        // tainted sidecar used to arm the skip here the moment the ledger
-        // anchor was absent - including right after the loader consumed the
-        // snapshot anchor on an index refusal - and that armed skip stopped the
-        // walk at the sidecar's last block (3-master: a 1.4 MB remnant armed
-        // 13,577 and the walk "completed" 616k blocks short of the tip).
-        if (!dap_ledger_snapshot_skip_get(l_ledger, &l_skip_num, &l_skip_hash)
-                && !dap_ledger_snapshot_mode(l_ledger)) {
-            dap_ledger_snapshot_skip_set(l_ledger, l_hdr.last_block_num, &l_hdr.last_block_hash);
-            log_it(L_NOTICE, "Chain state: verification skip armed up to block %" DAP_UINT64_FORMAT_U
-                   " (no ledger snapshot anchor)", l_hdr.last_block_num);
-        }
-        log_it(L_NOTICE, "Chain state: index of %" DAP_UINT64_FORMAT_U " blocks verified (%s)",
-               l_hdr.records_count, l_path ? l_path : "-");
-    }
-    DAP_DELETE(l_path);
-}
-
-// A fork switch makes the linear index meaningless: drop the sidecar and stop
-// writing it for the rest of this process; the next start rebuilds it by scan.
-static void s_chain_state_reset(dap_chain_cs_blocks_t *a_blocks)
+// A fork whose prefix cannot be kept invalidates the writer. An explicit CLI
+// drop may remove the file even when automatic recovery had to leave it alone.
+static void s_chain_state_reset(dap_chain_cs_blocks_t *a_blocks, bool a_force)
 {
     dap_chain_cs_blocks_pvt_t *l_pvt = PVT(a_blocks);
     if (l_pvt->state)
-        dap_chain_state_drop(l_pvt->state);
+        dap_chain_state_drop(l_pvt->state, a_force);
     l_pvt->state_loaded = true;
+    l_pvt->sidecar_result = DAP_CHAIN_STATE_ABSENT;
+    l_pvt->sidecar_scan = (dap_chain_state_scan_t){};
 }
 
 // Absolute file offset of the BODY of an atom the caller holds a pointer to.
@@ -2825,47 +2746,76 @@ static char *s_chain_cell_path(dap_chain_t *a_chain)
 }
 
 typedef struct s_blocks_restore_ctx {
-    dap_chain_cs_blocks_t *blocks;
+    dap_chain_block_cache_t *blocks, *blocks_num;
     dap_chain_cell_t *cell;
-    uint64_t last_num;
-    uint64_t count;
-    uint64_t anchor_num;
-    uint64_t resume_offset; // first record above the anchor (8-byte prefix position)
-    bool have_resume;
-    uint64_t file_size;
+    dap_chain_state_scan_t scan;
+    dap_chain_state_rec_t previous;
+    uint64_t anchor_num, file_size, resume_offset;
+    dap_chain_state_result_t result;
 } s_blocks_restore_ctx_t;
+
+static bool s_blocks_quarantine_sidecar(dap_chain_t *a_chain, const char *a_path, const char *a_reason);
+
+static void s_blocks_restore_ctx_clear(s_blocks_restore_ctx_t *a_ctx)
+{
+    HASH_CLEAR(hh2, a_ctx->blocks_num);
+    dap_chain_block_cache_t *l_bc, *l_tmp;
+    HASH_ITER(hh, a_ctx->blocks, l_bc, l_tmp) {
+        HASH_DEL(a_ctx->blocks, l_bc);
+        dap_chain_block_cache_delete(l_bc);
+    }
+}
+
+static void s_blocks_discard_staged(dap_chain_cs_blocks_t *a_blocks)
+{
+    s_blocks_restore_ctx_t *l_ctx = PVT(a_blocks)->staged_sidecar;
+    if (l_ctx) {
+        s_blocks_restore_ctx_clear(l_ctx);
+        DAP_DEL_Z(PVT(a_blocks)->staged_sidecar);
+    }
+}
 
 static bool s_blocks_restore_rec_cb(void *a_arg, const dap_chain_state_rec_t *a_rec)
 {
-    s_blocks_restore_ctx_t *l_ctx = (s_blocks_restore_ctx_t *)a_arg;
-    if (a_rec->num > l_ctx->anchor_num) {
-        // Blocks above the ledger anchor are not in the snapshot: they must go
-        // through the normal add path (datums applied), so the loader resumes
-        // right here.
-        l_ctx->resume_offset = a_rec->offset >= sizeof(uint64_t) ? a_rec->offset - sizeof(uint64_t) : 0;
-        l_ctx->have_resume = true;
+    s_blocks_restore_ctx_t *l_ctx = a_arg;
+    if (a_rec->offset < dap_chain_cell_first_atom_offset() || a_rec->offset > l_ctx->file_size
+            || (!l_ctx->previous.num && a_rec->offset != dap_chain_cell_first_atom_offset())
+            || a_rec->size > l_ctx->file_size - a_rec->offset || a_rec->size > DAP_CHAIN_ATOM_MAX_SIZE
+            || (l_ctx->previous.num && (a_rec->offset - sizeof(uint64_t)
+                    < l_ctx->previous.offset + l_ctx->previous.size
+                || !dap_hash_fast_compare(&a_rec->prev_hash, &l_ctx->previous.hash)))) {
+        l_ctx->result = DAP_CHAIN_STATE_INCOMPATIBLE;
         return false;
     }
-    dap_chain_block_cache_t *l_bc = DAP_NEW_Z(dap_chain_block_cache_t);
-    if (!l_bc)
+    l_ctx->previous = *a_rec;
+    if (a_rec->num > l_ctx->anchor_num)
+        return true;
+    // Resume at the anchor body end, not at the first indexed tail record:
+    // intervening atoms (including fork atoms) still need normal replay.
+    if (a_rec->num == l_ctx->anchor_num)
+        l_ctx->resume_offset = a_rec->offset + a_rec->size;
+    dap_chain_block_cache_t *l_bc = NULL;
+    HASH_FIND(hh, l_ctx->blocks, &a_rec->hash, sizeof(a_rec->hash), l_bc);
+    if (l_bc) {
+        l_ctx->result = DAP_CHAIN_STATE_INCOMPATIBLE;
         return false;
+    }
+    if (!(l_bc = DAP_NEW_Z(dap_chain_block_cache_t))) {
+        l_ctx->result = DAP_CHAIN_STATE_RESOURCE;
+        return false;
+    }
     l_bc->block_hash = a_rec->hash;
     dap_chain_hash_fast_to_str(&a_rec->hash, l_bc->block_hash_str, sizeof(l_bc->block_hash_str));
     l_bc->block_size = a_rec->size;
     l_bc->block_number = a_rec->num;
     l_bc->ts_created = (time_t)a_rec->ts;
     l_bc->prev_hash = a_rec->prev_hash;
-    // No body parse and no datum parse: dap_chain_block_cache_ensure() reads the
-    // body from the cell file and parses datums on first use.
-    l_bc->block = NULL;
     l_bc->file_offset = a_rec->offset;
     l_bc->cell = l_ctx->cell;
     l_bc->datum_count = a_rec->datum_count;
-    HASH_ADD(hh, PVT(l_ctx->blocks)->blocks, block_hash, sizeof(l_bc->block_hash), l_bc);
-    HASH_ADD_BYHASHVALUE(hh2, PVT(l_ctx->blocks)->blocks_num, block_number,
+    HASH_ADD(hh, l_ctx->blocks, block_hash, sizeof(l_bc->block_hash), l_bc);
+    HASH_ADD_BYHASHVALUE(hh2, l_ctx->blocks_num, block_number,
                          sizeof(l_bc->block_number), l_bc->block_number, l_bc);
-    l_ctx->last_num = a_rec->num;
-    ++l_ctx->count;
     return true;
 }
 
@@ -2924,104 +2874,126 @@ void dap_chain_cs_blocks_tx_count_set(dap_chain_t *a_chain, uint64_t a_count)
         dap_chain_state_tx_count_set(l_state, a_count);
 }
 
-typedef struct s_blocks_first_rec_ctx {
-    dap_chain_state_rec_t rec;
-    bool got;
-} s_blocks_first_rec_ctx_t;
-
-static bool s_blocks_first_rec_cb(void *a_arg, const dap_chain_state_rec_t *a_rec)
+static bool s_blocks_cell_size(dap_chain_cell_t *a_cell, uint64_t *a_size)
 {
-    s_blocks_first_rec_ctx_t *l_ctx = (s_blocks_first_rec_ctx_t *)a_arg;
-    l_ctx->rec = *a_rec;
-    l_ctx->got = true;
-    return false;   // only the first record is needed
+    struct stat l_stat;
+    if (!a_cell || !a_cell->file_storage || fstat(fileno(a_cell->file_storage), &l_stat)
+            || !S_ISREG(l_stat.st_mode) || l_stat.st_size < (off_t)dap_chain_cell_file_header_size())
+        return false;
+    *a_size = (uint64_t)l_stat.st_size;
+    return true;
 }
 
-static int64_t s_restore_index_sidecar(dap_chain_t *a_chain, uint64_t *a_resume_offset)
+static dap_chain_state_result_t s_blocks_anchor_matches(const s_blocks_restore_ctx_t *a_ctx)
 {
-    if (!a_chain || !a_resume_offset || !s_is_blocks_chain(a_chain))
-        return -1;
+    const dap_chain_state_rec_t *l_anchor = &a_ctx->scan.anchor;
+    int l_rc = dap_chain_cell_check_atom(a_ctx->cell, l_anchor->offset, l_anchor->size, &l_anchor->hash);
+    return l_rc < 0 ? DAP_CHAIN_STATE_IO : l_rc ? DAP_CHAIN_STATE_INCOMPATIBLE : DAP_CHAIN_STATE_OK;
+}
+
+static dap_chain_state_result_t s_blocks_scan_sidecar(dap_chain_cs_blocks_t *a_blocks,
+        s_blocks_restore_ctx_t *a_ctx, const dap_chain_hash_fast_t *a_anchor_hash,
+        char *a_reason, size_t a_reason_size)
+{
+    dap_chain_state_t *l_state = s_chain_state_get(a_blocks);
+    dap_chain_state_result_t l_result = dap_chain_state_scan(l_state, a_ctx->anchor_num,
+            a_ctx->anchor_num ? s_blocks_restore_rec_cb : NULL, a_ctx, &a_ctx->scan,
+            a_reason, a_reason_size);
+    if (!l_result && a_ctx->anchor_num) {
+        const char *l_why = NULL;
+        if (a_ctx->result) {
+            l_result = a_ctx->result;
+            l_why = l_result == DAP_CHAIN_STATE_RESOURCE ? "cannot stage block cache"
+                    : "record offsets, tail boundary or block links disagree with the cell";
+        } else if (a_ctx->scan.first.num != 1 || !a_ctx->scan.anchor_count
+                || !dap_hash_fast_compare(&a_ctx->scan.anchor.hash, a_anchor_hash)) {
+            l_result = DAP_CHAIN_STATE_INCOMPATIBLE;
+            l_why = "sidecar does not reach the snapshot anchor on the same chain";
+        } else if ((l_result = s_blocks_anchor_matches(a_ctx))) {
+            l_why = l_result == DAP_CHAIN_STATE_INCOMPATIBLE ? "anchor body disagrees with sidecar"
+                    : "cannot read anchor body in the canonical cell";
+        }
+        if (l_why && a_reason && a_reason_size)
+            snprintf(a_reason, a_reason_size, "%s", l_why);
+    }
+    dap_chain_cs_blocks_pvt_t *l_pvt = PVT(a_blocks);
+    l_pvt->sidecar_result = l_result;
+    if (l_result == DAP_CHAIN_STATE_INVALID
+            || (l_result == DAP_CHAIN_STATE_INCOMPATIBLE && !a_ctx->scan.header.records_count)) {
+        // The file itself was rejected, including a foreign net/cell. A valid
+        // prefix that merely disagrees with the ledger anchor is not corrupt.
+        char *l_path = dap_chain_state_path(l_state);
+        if (l_path && s_blocks_quarantine_sidecar(a_blocks->chain, l_path, a_reason))
+            l_pvt->sidecar_result = DAP_CHAIN_STATE_ABSENT;
+        else {
+            l_pvt->sidecar_result = DAP_CHAIN_STATE_IO;
+            dap_chain_state_disable_writes(l_state);
+        }
+        DAP_DELETE(l_path);
+    } else if (l_result == DAP_CHAIN_STATE_IO || l_result == DAP_CHAIN_STATE_RESOURCE)
+        dap_chain_state_disable_writes(l_state);
+    if (a_ctx->scan.header.records_count)
+        l_pvt->sidecar_scan = a_ctx->scan;
+    l_pvt->state_loaded = true;
+    return l_result;
+}
+
+int dap_chain_cs_blocks_stage_sidecar(dap_chain_t *a_chain, uint64_t a_anchor,
+        const dap_chain_hash_fast_t *a_anchor_hash, char *a_reason, size_t a_reason_size)
+{
+    if (!s_is_blocks_chain(a_chain) || !a_anchor || !a_anchor_hash)
+        return DAP_CHAIN_STATE_RESOURCE;
     dap_chain_cs_blocks_t *l_blocks = DAP_CHAIN_CS_BLOCKS(a_chain);
-    dap_chain_state_t *l_state = s_chain_state_get(l_blocks);
-    if (!l_state)
-        return -2;
-    dap_chain_cell_t *l_cell = dap_chain_cell_find_by_id(a_chain, a_chain->active_cell_id);
-    if (!l_cell || !l_cell->file_storage)
-        return -3;
-    // The index must describe the file exactly, and its tip must not be ahead of
-    // the ledger snapshot anchor (a ledger behind the index is fine: blocks above
-    // the anchor are applied by the normal live/catch-up path).
-    dap_chain_state_hdr_t l_hdr = {};
-    int l_hdr_rc = dap_chain_state_read(l_state, &l_hdr);
-    if (l_hdr_rc || !l_hdr.records_count)
-        return l_hdr_rc ? l_hdr_rc : -4;
-    dap_chain_state_rec_t l_last = {};
-    if (!dap_chain_state_last_record(l_state, &l_last))
-        return -5;
-    // A file longer than the index is the normal tail (live blocks accepted after
-    // the last indexed one): resume there. A file SHORTER than the index means the
-    // index is ahead of the chain (rollback/truncation) - fall back to the scan.
-    if (fseeko(l_cell->file_storage, 0, SEEK_END) || ftello(l_cell->file_storage) < (off_t)(l_last.offset + l_last.size))
-        return -6;
-    dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
-    dap_ledger_t *l_ledger = l_net ? l_net->pub.ledger : NULL;
-    // The block index alone is not a no-scan state: without a COMPLETE ledger
-    // snapshot (and the explicit opt-in) the scan must run - it is what fills the
-    // ledger and replays the service side of the restored transactions.
-    if (!l_ledger || !dap_ledger_snapshot_full_apply_enabled(l_ledger))
-        return -9;
-    uint64_t l_anchor_num = 0;
-    dap_chain_hash_fast_t l_anchor_hash = {};
-    if (!dap_ledger_snapshot_skip_get(l_ledger, &l_anchor_num, &l_anchor_hash) || !l_anchor_num)
-        return -11;   // the ledger snapshot carries no anchor to restore up to
-    if (l_anchor_num > l_last.num) {
-        log_it(L_WARNING, "Chain state: the index ends at block %" DAP_UINT64_FORMAT_U
-               " but the ledger anchor is %" DAP_UINT64_FORMAT_U " - the index is behind the snapshot",
-               l_last.num, l_anchor_num);
-        return -12;
+    dap_chain_cs_blocks_pvt_t *l_pvt = PVT(l_blocks);
+    if (l_pvt->state_loaded) {
+        s_blocks_restore_ctx_t *l_staged = l_pvt->staged_sidecar;
+        if (l_staged && l_staged->anchor_num == a_anchor
+                && dap_hash_fast_compare(&l_staged->scan.anchor.hash, a_anchor_hash))
+            return 0;
+        if (a_reason && a_reason_size)
+            snprintf(a_reason, a_reason_size, "sidecar was already rejected or does not match this anchor");
+        return l_pvt->sidecar_result ? l_pvt->sidecar_result : DAP_CHAIN_STATE_INCOMPATIBLE;
     }
-    if (l_anchor_num == l_last.num && !dap_hash_fast_compare(&l_anchor_hash, &l_last.hash))
-        return -13;   // same height, different chain
-    // A truncated/rewritten index can start ABOVE the anchor (its first record is
-    // newer than the snapshot position): it does not cover the restored state.
-    // The records must also be CONTIGUOUS - last.num - first.num + 1 == records in
-    // the index, otherwise a tail-only index (e.g. after the old truncation bug)
-    // would silently "restore" a handful of blocks behind a fully restored ledger.
-    // The record count comes from the index header (validated against the index
-    // file size by dap_chain_state_read); the cell file size is not a record count.
-    uint64_t l_file_recs = l_hdr.records_count;
-    s_blocks_first_rec_ctx_t l_first = {};
-    bool l_first_ok = dap_chain_state_for_each_record(l_state, s_blocks_first_rec_cb, &l_first) == -4
-            && l_first.got;
-    if (l_first_ok && (l_first.rec.num > l_anchor_num
-            || l_last.num < l_first.rec.num
-            || l_last.num - l_first.rec.num + 1 != l_file_recs)) {
-        log_it(L_WARNING, "Chain state: the index is not contiguous (first block %" DAP_UINT64_FORMAT_U
-               ", last %" DAP_UINT64_FORMAT_U ", %" DAP_UINT64_FORMAT_U " records in the file, anchor %"
-               DAP_UINT64_FORMAT_U ") - rebuilding it by scan",
-               l_first.rec.num, l_last.num, l_file_recs, l_anchor_num);
-        return -14;
+    s_blocks_restore_ctx_t *l_ctx = DAP_NEW_Z(s_blocks_restore_ctx_t);
+    if (!l_ctx)
+        return DAP_CHAIN_STATE_RESOURCE;
+    l_ctx->cell = dap_chain_cell_find_by_id(a_chain, a_chain->active_cell_id);
+    l_ctx->anchor_num = a_anchor;
+    if (!s_blocks_cell_size(l_ctx->cell, &l_ctx->file_size)) {
+        if (a_reason && a_reason_size)
+            snprintf(a_reason, a_reason_size, "canonical cell is unavailable");
+        DAP_DELETE(l_ctx);
+        return DAP_CHAIN_STATE_IO;
     }
-    s_blocks_restore_ctx_t l_ctx = { .blocks = l_blocks, .cell = l_cell,
-            .anchor_num = l_anchor_num, .file_size = (uint64_t)(l_last.offset + l_last.size) };
-    // The chain-wide TX counter describes the whole chain, not only the ledger's
-    // items, so it comes from the index header (the tail adds its own below).
-    dap_chain_state_tx_count_set(l_state, l_hdr.tx_count);
-    s_blocks_wrlock(PVT(l_blocks));
-    int l_rc = dap_chain_state_for_each_record(l_state, s_blocks_restore_rec_cb, &l_ctx);
-    // A callback stop above the anchor is the normal tail case, not an error.
-    if (!l_rc || (l_rc == -4 && l_ctx.have_resume)) {
-        atomic_store(&PVT(l_blocks)->blocks_count, l_anchor_num);
-        a_chain->atom_num_last = l_anchor_num;
-        PVT(l_blocks)->index_restored = true;
-        *a_resume_offset = l_ctx.have_resume ? l_ctx.resume_offset : l_ctx.file_size;
-        l_rc = 0;
-        // Keep appending to the restored index instead of truncating it when the
-        // first live block arrives.
-        dap_chain_state_adopt_file(l_state, l_anchor_num);
+    dap_chain_state_result_t l_result = s_blocks_scan_sidecar(l_blocks, l_ctx, a_anchor_hash, a_reason, a_reason_size);
+    if (l_result) {
+        s_blocks_restore_ctx_clear(l_ctx);
+        DAP_DELETE(l_ctx);
+    } else
+        l_pvt->staged_sidecar = l_ctx;
+    return l_result;
+}
+
+static int64_t s_blocks_publish_restore(dap_chain_t *a_chain, s_blocks_restore_ctx_t *a_ctx,
+        uint64_t *a_resume_offset)
+{
+    dap_chain_cs_blocks_pvt_t *l_pvt = PVT(DAP_CHAIN_CS_BLOCKS(a_chain));
+    if (!a_ctx->blocks || !a_ctx->resume_offset)
+        return DAP_CHAIN_STATE_RESOURCE;
+    s_blocks_wrlock(l_pvt);
+    if (l_pvt->blocks) {
+        s_blocks_unlock(l_pvt);
+        return DAP_CHAIN_STATE_INCOMPATIBLE;
     }
-    s_blocks_unlock(PVT(l_blocks));
-    return l_rc ? -8 : (int64_t)l_ctx.count;
+    l_pvt->blocks = a_ctx->blocks;
+    l_pvt->blocks_num = a_ctx->blocks_num;
+    a_ctx->blocks = a_ctx->blocks_num = NULL;
+    atomic_store(&l_pvt->blocks_count, a_ctx->anchor_num);
+    a_chain->atom_num_last = a_ctx->anchor_num;
+    l_pvt->index_restored = true;
+    *a_resume_offset = a_ctx->resume_offset;
+    s_blocks_unlock(l_pvt);
+    return (int64_t)a_ctx->anchor_num;
 }
 
 // The records the ledger snapshot's blocks_index section carried are taken from
@@ -3096,81 +3068,41 @@ int64_t dap_chain_cs_blocks_restore_index_from_records(dap_chain_t *a_chain,
     if (!dap_ledger_snapshot_skip_get(l_ledger, &l_anchor_num, &l_anchor_hash) || !l_anchor_num)
         return -24;   // the ledger snapshot carries no anchor to restore up to
 
+    s_blocks_restore_ctx_t l_ctx = { .cell = l_cell, .anchor_num = l_anchor_num };
+    if (a_count != l_anchor_num || !s_blocks_cell_size(l_cell, &l_ctx.file_size))
+        return -25;
     dap_chain_cs_blocks_index_rec_t *l_records = a_records;
     qsort(l_records, a_count, sizeof(*l_records), s_blocks_index_rec_cmp);
-    dap_chain_cs_blocks_index_rec_t *l_last = &l_records[a_count - 1];
-    dap_chain_hash_fast_t l_last_hash = {};
-    memcpy(&l_last_hash, l_last->hash, sizeof(l_last_hash));
-    // Consecutive from block N to the anchor; the last record must BE the
-    // anchor (the section is written anchored at the tip).
-    for (size_t i = 0; i < a_count; ++i) {
-        if (!l_records[i].num || !l_records[i].size || !l_records[i].offset) {
-            log_it(L_WARNING, "Chain state: the snapshot's block index has an empty record "
-                   "at position %zu - refusing it", i);
-            return -25;
-        }
-        if (i && l_records[i].num != l_records[i - 1].num + 1) {
-            log_it(L_WARNING, "Chain state: the snapshot's block index is not contiguous "
-                   "at position %zu (block %" DAP_UINT64_FORMAT_U " after %" DAP_UINT64_FORMAT_U ")"
-                   " - refusing it", i, l_records[i].num, l_records[i - 1].num);
-            return -26;
-        }
-    }
-    if (l_last->num != l_anchor_num || !dap_hash_fast_compare(&l_last_hash, &l_anchor_hash)) {
-        log_it(L_WARNING, "Chain state: the snapshot's block index ends at block %"
-               DAP_UINT64_FORMAT_U " but the ledger anchor is %" DAP_UINT64_FORMAT_U
-               " - refusing it", l_last->num, l_anchor_num);
-        return -27;
-    }
-    if (fseeko(l_cell->file_storage, 0, SEEK_END)
-            || ftello(l_cell->file_storage) < (off_t)(l_last->offset + l_last->size))
-        return -28;   // the cell file is shorter than the index describes
-
-    s_blocks_wrlock(PVT(l_blocks));
     for (size_t i = 0; i < a_count; ++i) {
         const dap_chain_cs_blocks_index_rec_t *l_rec = &l_records[i];
-        dap_chain_block_cache_t *l_bc = DAP_NEW_Z(dap_chain_block_cache_t);
-        if (!l_bc)
-            break;
-        memcpy(&l_bc->block_hash, l_rec->hash, sizeof(l_bc->block_hash));
-        dap_chain_hash_fast_to_str(&l_bc->block_hash, l_bc->block_hash_str, sizeof(l_bc->block_hash_str));
-        memcpy(&l_bc->prev_hash, l_rec->prev_hash, sizeof(l_bc->prev_hash));
-        l_bc->block_number = l_rec->num;
-        l_bc->block_size = l_rec->size;
-        l_bc->ts_created = (time_t)l_rec->ts;
-        l_bc->datum_count = l_rec->datum_count;
-        // No body parse and no datum parse: dap_chain_block_cache_ensure() reads
-        // the body from the cell file and parses datums on first use.
-        l_bc->block = NULL;
-        l_bc->file_offset = l_rec->offset;
-        l_bc->cell = l_cell;
-        HASH_ADD(hh, PVT(l_blocks)->blocks, block_hash, sizeof(l_bc->block_hash), l_bc);
-        HASH_ADD_BYHASHVALUE(hh2, PVT(l_blocks)->blocks_num, block_number,
-                             sizeof(l_bc->block_number), l_bc->block_number, l_bc);
+        dap_chain_state_rec_t l_item = { .num = l_rec->num, .ts = l_rec->ts,
+            .size = l_rec->size, .offset = l_rec->offset, .datum_count = l_rec->datum_count };
+        memcpy(&l_item.hash, l_rec->hash, sizeof(l_item.hash));
+        memcpy(&l_item.prev_hash, l_rec->prev_hash, sizeof(l_item.prev_hash));
+        if (l_item.num != i + 1 || !l_item.size || dap_hash_fast_is_blank(&l_item.hash)
+                || !s_blocks_restore_rec_cb(&l_ctx, &l_item)) {
+            s_blocks_restore_ctx_clear(&l_ctx);
+            return l_ctx.result ? l_ctx.result : DAP_CHAIN_STATE_INCOMPATIBLE;
+        }
+        l_ctx.scan.anchor = l_item;
     }
-    atomic_store(&PVT(l_blocks)->blocks_count, l_anchor_num);
-    a_chain->atom_num_last = l_anchor_num;
-    PVT(l_blocks)->index_restored = true;
-    s_blocks_unlock(PVT(l_blocks));
-
-    // The section ends at the anchor; whatever the file holds above it is the
-    // regular tail the loader reads and applies from here. When the file holds
-    // nothing above the anchor, consume the skip right away: the whole chain the
-    // snapshot covers is indexed, and the ledger must not read a silent
-    // "the scan ended below the anchor" into that.
-    *a_resume_offset = l_last->offset + l_last->size;
-    if (fseeko(l_cell->file_storage, 0, SEEK_END) == 0
-            && (uint64_t)ftello(l_cell->file_storage) <= *a_resume_offset)
+    int64_t l_rc = DAP_CHAIN_STATE_INCOMPATIBLE;
+    if (dap_hash_fast_compare(&l_ctx.scan.anchor.hash, &l_anchor_hash)
+            && !(l_rc = s_blocks_anchor_matches(&l_ctx)))
+        l_rc = s_blocks_publish_restore(a_chain, &l_ctx, a_resume_offset);
+    s_blocks_restore_ctx_clear(&l_ctx);
+    if (l_rc < 0)
+        return l_rc;
+    if (*a_resume_offset == l_ctx.file_size)
         dap_ledger_snapshot_skip_consume(l_ledger);
 
-    // Self-heal the sidecar: a fork switch drops it (dap_chain_state_drop), and
-    // a snapshot-armed skip would prevent the rebuild-by-scan its removal
-    // assumes. Re-index the restored records into a fresh sidecar so the next
-    // start has both sources again. The ledger state file is buffered stdio;
-    // the header catches up on its periodic flush and on shutdown.
+    // Rebuild only an absent/rejected index, never one whose I/O failed.
+    dap_chain_cs_blocks_pvt_t *l_pvt = PVT(l_blocks);
     dap_chain_state_t *l_state = s_chain_state_get(l_blocks);
-    dap_chain_state_hdr_t l_hdr = {};
-    if (l_state && dap_chain_state_read(l_state, &l_hdr)) {
+    if (l_state && (l_pvt->sidecar_result == DAP_CHAIN_STATE_ABSENT
+            || l_pvt->sidecar_result == DAP_CHAIN_STATE_INCOMPATIBLE)) {
+        if (l_pvt->sidecar_result == DAP_CHAIN_STATE_INCOMPATIBLE)
+            dap_chain_state_prepare_rebuild(l_state, &l_pvt->sidecar_scan);
         for (size_t i = 0; i < a_count; ++i) {
             const dap_chain_cs_blocks_index_rec_t *l_rec = &l_records[i];
             dap_chain_hash_fast_t l_hash = {}, l_prev = {};
@@ -3180,39 +3112,83 @@ int64_t dap_chain_cs_blocks_restore_index_from_records(dap_chain_t *a_chain,
                     (time_t)l_rec->ts, l_rec->size, l_rec->offset,
                     &l_hash, &l_prev, true, l_rec->datum_count);
         }
-        dap_chain_state_tx_count_set(l_state, 0);
-        log_it(L_NOTICE, "Chain state: the sidecar was missing, re-indexed %zu restored "
-               "records into it from the ledger snapshot's block index", a_count);
+        if (!dap_chain_state_flush(l_state, true))
+            log_it(L_NOTICE, "Chain state: re-indexed %zu restored records into the sidecar "
+                   "from the ledger snapshot's block index", a_count);
     }
     return (int64_t)a_count;
 }
 
 int64_t dap_chain_cs_blocks_restore_index(dap_chain_t *a_chain, uint64_t *a_resume_offset)
 {
-    int64_t l_rc = s_restore_index_sidecar(a_chain, a_resume_offset);
+    if (!a_resume_offset || !s_is_blocks_chain(a_chain))
+        return DAP_CHAIN_STATE_RESOURCE;
+    dap_chain_cs_blocks_t *l_blocks = DAP_CHAIN_CS_BLOCKS(a_chain);
+    dap_chain_cs_blocks_pvt_t *l_pvt = PVT(l_blocks);
     dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
     dap_ledger_t *l_ledger = l_net ? l_net->pub.ledger : NULL;
+    dap_chain_state_t *l_state = s_chain_state_get(l_blocks);
+    uint64_t l_anchor = 0;
+    dap_chain_hash_fast_t l_hash = {};
+    char l_reason[160] = {};
+    bool l_have_anchor = dap_ledger_snapshot_skip_get(l_ledger, &l_anchor, &l_hash);
+    if (!dap_ledger_snapshot_full_apply_enabled(l_ledger) || !l_have_anchor) {
+        s_blocks_discard_staged(l_blocks);
+        if (!l_pvt->state_loaded) {
+            s_blocks_restore_ctx_t l_ctx = {};
+            s_blocks_scan_sidecar(l_blocks, &l_ctx, NULL, l_reason, sizeof(l_reason));
+        }
+        if (l_pvt->sidecar_scan.header.records_count && l_pvt->sidecar_result != DAP_CHAIN_STATE_IO
+                && l_pvt->sidecar_result != DAP_CHAIN_STATE_RESOURCE)
+            dap_chain_state_prepare_rebuild(l_state, &l_pvt->sidecar_scan);
+        if (l_pvt->sidecar_result == DAP_CHAIN_STATE_IO)
+            log_it(L_WARNING, "Chain %s: sidecar left untouched after I/O failure%s%s",
+                   a_chain->name, *l_reason ? ": " : "", l_reason);
+        // With legacy GlobalDB ledger caching, retain verification skip, but
+        // only if the legacy ledger is present and the cell agrees with its index.
+        if (l_ledger && dap_ledger_cache_enabled(l_ledger) && !dap_ledger_snapshot_mode(l_ledger)
+                && !l_pvt->sidecar_result && l_pvt->sidecar_scan.first.num == 1) {
+            s_blocks_restore_ctx_t l_ctx = { .cell = dap_chain_cell_find_by_id(a_chain, a_chain->active_cell_id) };
+            l_ctx.scan.anchor = l_pvt->sidecar_scan.last;
+            const dap_chain_state_rec_t *l_tip = &l_ctx.scan.anchor;
+            if (s_blocks_cell_size(l_ctx.cell, &l_ctx.file_size)
+                    && l_tip->offset >= dap_chain_cell_first_atom_offset() && l_tip->offset <= l_ctx.file_size
+                    && l_tip->size <= l_ctx.file_size - l_tip->offset && !s_blocks_anchor_matches(&l_ctx))
+                dap_ledger_snapshot_skip_set(l_ledger, l_tip->num, &l_tip->hash);
+        }
+        if (l_have_anchor)
+            dap_ledger_snapshot_skip_consume(l_ledger);
+        return -9;   // no complete anchored snapshot; replay canonical cells
+    }
+
+    int64_t l_rc = dap_chain_cs_blocks_stage_sidecar(a_chain, l_anchor, &l_hash, l_reason, sizeof(l_reason));
     dap_chain_cs_blocks_index_rec_t *l_records = NULL;
-    size_t l_count = l_ledger ? dap_ledger_snapshot_blocks_index_take(l_ledger, &l_records) : 0;
-    if (l_rc >= 0) {
-        DAP_DEL_Z(l_records);   // the sidecar won; the section is redundant this start
-        return l_rc;
+    size_t l_count = dap_ledger_snapshot_blocks_index_take(l_ledger, &l_records);
+    s_blocks_restore_ctx_t *l_ctx = l_pvt->staged_sidecar;
+    if (!l_rc && l_ctx) {
+        l_rc = s_blocks_publish_restore(a_chain, l_ctx, a_resume_offset);
+        if (l_rc >= 0) {
+            dap_chain_state_tx_count_set(l_state, l_ctx->scan.header.tx_count);
+            if (dap_chain_state_adopt_file(l_state, &l_ctx->scan))
+                log_it(L_WARNING, "Chain %s: validated sidecar is not writable; keeping it untouched", a_chain->name);
+            if (*a_resume_offset == l_ctx->file_size)
+                dap_ledger_snapshot_skip_consume(l_ledger);
+        }
     }
-    // The sidecar is missing or disagrees. The snapshot's own block index is
-    // the second source: without it a snapshot-armed scan skip would leave the
-    // restored ledger items without datums (reproduced on 0-rpc: a fork switch
-    // dropped the sidecar, every start then rejected weeks of collector
-    // transactions with "previous transaction not found").
-    int64_t l_rc_snap = dap_chain_cs_blocks_restore_index_from_records(a_chain,
-            l_records, l_count, a_resume_offset);
-    DAP_DEL_Z(l_records);
-    if (l_rc_snap >= 0) {
-        log_it(L_NOTICE, "Chain %s: the sidecar index was refused (code %lld), restored "
-               "%lld atoms from the ledger snapshot's block index instead",
-               a_chain->name, (long long)l_rc, (long long)l_rc_snap);
-        return l_rc_snap;
+    s_blocks_discard_staged(l_blocks);
+    if (l_rc < 0) {
+        int64_t l_rc_snap = dap_chain_cs_blocks_restore_index_from_records(a_chain,
+                l_records, l_count, a_resume_offset);
+        if (l_rc_snap >= 0)
+            l_rc = l_rc_snap;
+        else {
+            log_it(L_ERROR, "Chain %s: loaded snapshot has no usable block index (sidecar %lld, embedded %lld): %s",
+                   a_chain->name, (long long)l_rc, (long long)l_rc_snap, l_reason);
+            l_rc = DAP_CHAIN_RESTORE_INDEX_FAILED;
+        }
     }
-    return l_rc;   // the sidecar's own refusal code is the more specific one
+    DAP_DELETE(l_records);
+    return l_rc;
 }
 
 uint64_t dap_chain_cs_blocks_number_by_hash(dap_chain_t *a_chain, const dap_hash_fast_t *a_block_hash)
@@ -3608,13 +3584,75 @@ int dap_chain_cs_blocks_compact_forks(dap_chain_t *a_chain, char *a_out, size_t 
     return (int)l_dropped;
 }
 
-// Runs at chain load start: `block compact` wrote a request next to the data.
+// Called only after the shared reader conclusively rejects the derived file.
+static bool s_blocks_quarantine_sidecar(dap_chain_t *a_chain, const char *a_path, const char *a_reason)
+{
+    const char *l_base = strrchr(a_path, '/');
+    if (!l_base)
+        return false;
+    size_t l_len = (size_t)(l_base++ - a_path);
+    char *l_dir = dap_strdup_printf("%.*s", (int)l_len, a_path);
+    char *l_q = dap_strdup_printf("%s.quarantined-%" DAP_UINT64_FORMAT_U, a_path, (uint64_t)dap_nanotime_now());
+    const char *l_reason = a_reason && *a_reason ? a_reason : "invalid index";
+    if (!l_dir || !l_q || rename(a_path, l_q)) {
+        log_it(L_ERROR, "Chain %s: block index %s is unusable (%s) and can't be set aside: %s",
+               a_chain->name, a_path, l_reason, dap_strerror(errno));
+        DAP_DELETE(l_dir);
+        DAP_DELETE(l_q);
+        return false;
+    }
+    log_it(L_WARNING, "Chain %s: block index %s is unusable (%s) - set aside as %s",
+           a_chain->name, a_path, l_reason, l_q);
+    // Keep the three newest quarantined files, drop older ones.
+    {
+        typedef struct { char *path; uint64_t ts; } q_rec_t;
+        q_rec_t l_qs[64];
+        size_t l_qn = 0, l_base_len = strlen(l_base);
+        const char l_suffix[] = ".quarantined-";
+        DIR *l_d = opendir(l_dir[0] ? l_dir : "/");
+        struct dirent *l_e = NULL;
+        while (l_d && (l_e = readdir(l_d)) && l_qn < 64) {
+            if (strncmp(l_e->d_name, l_base, l_base_len)
+                    || strncmp(l_e->d_name + l_base_len, l_suffix, sizeof(l_suffix) - 1))
+                continue;
+            const char *l_ts = l_e->d_name + l_base_len + sizeof(l_suffix) - 1;
+            char *l_end;
+            l_qs[l_qn].ts = strtoull(l_ts, &l_end, 10);
+            if (l_end == l_ts || *l_end)
+                continue;
+            l_qs[l_qn].path = dap_strdup_printf("%s/%s", l_dir, l_e->d_name);
+            if (l_qs[l_qn].path)
+                ++l_qn;
+        }
+        if (l_d)
+            closedir(l_d);
+        // Newest first.
+        for (size_t i = 0; i < l_qn; ++i)
+            for (size_t j = i + 1; j < l_qn; ++j)
+                if (l_qs[j].ts > l_qs[i].ts) {
+                    q_rec_t l_t = l_qs[i]; l_qs[i] = l_qs[j]; l_qs[j] = l_t;
+                }
+        for (size_t i = 3; i < l_qn; ++i) {
+            unlink(l_qs[i].path);
+            log_it(L_NOTICE, "Chain %s: dropped an old quarantined block index %s", a_chain->name, l_qs[i].path);
+        }
+        for (size_t i = 0; i < l_qn; ++i)
+            DAP_DELETE(l_qs[i].path);
+    }
+    DAP_DELETE(l_q);
+    DAP_DELETE(l_dir);
+    return true;
+}
+
 void dap_chain_cs_blocks_compact_on_request(dap_chain_t *a_chain)
 {
     if (!a_chain || !s_is_blocks_chain(a_chain))
         return;
-    // The cell's file path is only filled when the load opens the file - later
-    // than this hook - so take the storage directory from the chain config.
+    // Compaction runs after ledger snapshot init. Do not rewrite the cell
+    // underneath an already accepted no-scan restore; the request stays queued.
+    dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
+    uint64_t l_anchor;
+    dap_chain_hash_fast_t l_hash;
     const char *l_storage = DAP_CHAIN_PVT(a_chain)->file_storage_dir;
     if (!l_storage || !*l_storage)
         return;
@@ -3625,6 +3663,12 @@ void dap_chain_cs_blocks_compact_on_request(dap_chain_t *a_chain)
         l_dir[--l_len] = '\0';
     char *l_req = dap_strdup_printf("%s/compact.request", l_dir);
     if (!l_req || access(l_req, F_OK)) {
+        DAP_DELETE(l_req);
+        return;
+    }
+    if (l_net && dap_ledger_snapshot_skip_get(l_net->pub.ledger, &l_anchor, &l_hash)) {
+        log_it(L_NOTICE, "Chain %s: compaction deferred; restart without snapshot cache to apply the request",
+               a_chain->name);
         DAP_DELETE(l_req);
         return;
     }
@@ -3823,14 +3867,16 @@ int dap_chain_cs_blocks_state_verify(dap_chain_t *a_chain, char *a_buf, size_t a
         return -1;
     dap_chain_cs_blocks_t *l_blocks = DAP_CHAIN_CS_BLOCKS(a_chain);
     dap_chain_state_t *l_state = l_blocks ? s_chain_state_get(l_blocks) : NULL;
-    dap_chain_state_hdr_t l_hdr = {};
-    int l_rc = l_state ? dap_chain_state_read(l_state, &l_hdr) : -1;
+    dap_chain_state_scan_t l_scan;
+    char l_reason[96] = {};
+    int l_rc = dap_chain_state_scan(l_state, 0, NULL, NULL, &l_scan, l_reason, sizeof(l_reason));
     if (l_rc) {
         char *l_path = l_state ? dap_chain_state_path(l_state) : NULL;
-        snprintf(a_buf, a_buf_size, "sidecar %s: invalid (code %d)", l_path ? l_path : "-", l_rc);
+        snprintf(a_buf, a_buf_size, "sidecar %s: %s (code %d)", l_path ? l_path : "-", l_reason, l_rc);
         DAP_DELETE(l_path);
         return l_rc;
     }
+    const dap_chain_state_hdr_t l_hdr = l_scan.header;
     uint64_t l_tip = 0;
     dap_hash_fast_t l_tip_hash = {};
     bool l_has_tip = dap_chain_cs_blocks_get_tip(a_chain, &l_tip, &l_tip_hash);
@@ -3849,7 +3895,7 @@ int dap_chain_cs_blocks_state_verify(dap_chain_t *a_chain, char *a_buf, size_t a
     FILE *l_cell = l_cell_path ? fopen(l_cell_path, "rb") : NULL;
     off_t l_cell_size = -1;
     if (l_cell) {
-        if (fseek(l_cell, 0, SEEK_END) == 0)
+        if (fseeko(l_cell, 0, SEEK_END) == 0)
             l_cell_size = ftello(l_cell);
         fclose(l_cell);
     }
@@ -3860,11 +3906,9 @@ int dap_chain_cs_blocks_state_verify(dap_chain_t *a_chain, char *a_buf, size_t a
     }
     // The last indexed record must point inside the cell file: this catches a
     // sidecar left over from another/rebuilt chain of the same id.
-    dap_chain_state_rec_t l_last = {};
-    // offset is the body position (already past the 8-byte length prefix), so the
-    // last body ends exactly at offset + size.
-    if (dap_chain_state_last_record(l_state, &l_last) && l_last.offset
-            && l_last.offset + l_last.size > (uint64_t)l_cell_size) {
+    dap_chain_state_rec_t l_last = l_scan.last;
+    if (l_last.offset < dap_chain_cell_first_atom_offset() || l_last.offset > (uint64_t)l_cell_size
+            || l_last.size > (uint64_t)l_cell_size - l_last.offset) {
         snprintf(a_buf, a_buf_size,
                  "mismatch: last record (block %" DAP_UINT64_FORMAT_U ", offset %" DAP_UINT64_FORMAT_U
                  ", size %" DAP_UINT64_FORMAT_U ") is past the cell file (%" DAP_UINT64_FORMAT_U " bytes)",
@@ -3904,7 +3948,9 @@ int dap_chain_cs_blocks_state_drop(dap_chain_t *a_chain)
     dap_chain_cs_blocks_t *l_blocks = a_chain ? DAP_CHAIN_CS_BLOCKS(a_chain) : NULL;
     if (!l_blocks)
         return -1;
-    s_chain_state_reset(l_blocks);
+    s_blocks_discard_staged(l_blocks);
+    s_chain_state_get(l_blocks);
+    s_chain_state_reset(l_blocks, true);
     return 0;
 }
 
@@ -3986,8 +4032,6 @@ static dap_chain_atom_verify_res_t s_callback_atom_add(dap_chain_t * a_chain, da
 {
     dap_chain_cs_blocks_t * l_blocks = DAP_CHAIN_CS_BLOCKS(a_chain);
     dap_chain_block_t * l_block = (dap_chain_block_t *) a_atom;
-
-    s_chain_state_maybe_arm(l_blocks);
 
     dap_chain_hash_fast_t l_block_hash = *a_atom_hash;
 
@@ -4168,7 +4212,7 @@ static dap_chain_atom_verify_res_t s_callback_atom_add(dap_chain_t * a_chain, da
                                         l_ancestor->block_number) == 0;
                         }
                         if (!l_state_kept)
-                            s_chain_state_reset(l_blocks);
+                            s_chain_state_reset(l_blocks, false);
                         s_fork_resolved_notify(l_blocks->chain, l_fork_notify.block_before_fork_hash,
                                                l_fork_notify.reverted_blocks_list, l_fork_notify.reverted_blocks_cnt,
                                                l_fork_notify.main_blocks_cnt);

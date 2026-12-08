@@ -59,6 +59,10 @@ enum s_esbocs_session_state {
 #define ESBOCS_SESSION_DRAIN_WAIT_US 1000U
 #define ESBOCS_SESSION_DRAIN_WAIT_ATTEMPTS 30000U
 #define ESBOCS_ROUND_SKIP_TIMEOUT_CAP_DEFAULT 30U
+#define ESBOCS_STATE_TICK_MS 1000U
+#define ESBOCS_TIMER_DELIVERY_RETRIES 3U
+
+static atomic_uint_fast64_t s_timer_generation;
 
 static dap_list_t *s_validator_check(dap_chain_addr_t *a_addr, dap_list_t *a_validators);
 static void s_session_proc_state(void *a_arg);
@@ -69,11 +73,8 @@ static void s_session_round_clear(dap_chain_esbocs_session_t *a_session);
 static void s_session_send_startsync(void *a_arg);
 static void s_session_check_sync_complete(dap_chain_esbocs_session_t *a_session);
 static uint64_t s_session_calc_current_round_id(dap_chain_esbocs_session_t *a_session);
-static void s_session_proc_state_timer(void *a_arg);
-static bool s_session_proc_state_timer_schedule(dap_chain_esbocs_session_t *a_session, uint64_t a_timeout_ms);
-static bool s_session_round_new(void *a_session);
-static bool s_session_round_new_queued(void *a_arg);
-static bool s_session_round_new_schedule(dap_chain_esbocs_session_t *a_session);
+static int s_session_timer_start(dap_chain_esbocs_session_t *a_session);
+static void s_session_round_new(dap_chain_esbocs_session_t *a_session);
 static bool s_session_candidate_to_chain(
             dap_chain_esbocs_session_t *a_session, dap_chain_hash_fast_t *a_candidate_hash,
                             dap_chain_block_t *a_candidate, size_t a_candidate_size);
@@ -633,10 +634,8 @@ DAP_STATIC_INLINE void s_session_sync_backoff_reset(dap_chain_esbocs_session_t *
 
 DAP_STATIC_INLINE void s_session_try_round_new(dap_chain_esbocs_session_t *a_session)
 {
-    if (a_session && !a_session->new_round_enqueued) {
-        a_session->new_round_enqueued = true;
+    if (a_session)
         s_session_round_new(a_session);
-    }
 }
 
 int dap_chain_cs_esbocs_init()
@@ -1112,111 +1111,104 @@ static int s_callback_new(dap_chain_t *a_chain, dap_config_t *a_chain_cfg)
     }
 }
 
-static void s_check_db_collect_callback(dap_global_db_instance_t UNUSED_ARG *a_dbi,
-                                        int a_rc, const char *a_group, const char *a_key, const void *a_value,
-                                        const size_t a_value_size, dap_nanotime_t UNUSED_ARG a_value_ts,
-                                        bool UNUSED_ARG a_is_pinned, void *a_arg)
+static bool s_store_block_collect(dap_chain_t *a_chain, const char *a_hash, uint256_t a_value, bool a_fees)
 {
-    static pthread_rwlock_t s_collecting_lock = PTHREAD_RWLOCK_INITIALIZER;
-    bool l_fee_collect = strstr(a_group, "fee");
-    if (a_rc != DAP_GLOBAL_DB_RC_SUCCESS) {
-        log_it(L_ERROR, "Can't add block with hash %s to autocollect %s list", a_key, l_fee_collect ? "fee" : "reward");
-        return;
-    }
-    log_it(L_NOTICE, "The block %s was successfully added to autocollect %s list", a_key, l_fee_collect ? "fee" : "reward");
-    assert(a_value_size == sizeof(uint256_t));
-    dap_chain_esbocs_block_collect_t *l_block_collect_params = a_arg;
-    bool l_level_reached = false;
-    uint256_t l_value_total = uint256_0;
-    size_t l_objs_count = 0;
-    pthread_rwlock_wrlock(&s_collecting_lock);
-    dap_global_db_obj_t *l_objs = dap_global_db_get_all_sync(a_group, &l_objs_count);
-    if (l_objs_count >= 10) {
-        for (size_t i = 0; i < l_objs_count; i++) {
-            if (l_objs[i].value_len != sizeof(uint256_t)) {
-                log_it(L_ERROR, "Autocollect record %s is corrupt, len %zu clear it", l_objs[i].key, l_objs[i].value_len);
-                dap_global_db_del_sync(a_group, l_objs[i].key);
-                continue;
-            }
-            SUM_256_256(l_value_total, *(uint256_t *)l_objs[i].value, &l_value_total);
-            if (compare256(l_value_total, l_block_collect_params->collecting_level) >= 0) {
-                l_level_reached = true;
-                break;
-            }
-        }
-    }
-    if (l_level_reached) {
-        dap_list_t *l_block_list = NULL;
-        for (size_t i = 0; i < l_objs_count; i++) {
-            dap_hash_fast_t block_hash;
-            dap_chain_hash_fast_from_hex_str(l_objs[i].key, &block_hash);
-            l_block_list = dap_list_append(l_block_list, DAP_DUP(&block_hash));
-        }
-        dap_chain_cs_blocks_t *l_blocks = DAP_CHAIN_CS_BLOCKS(l_block_collect_params->chain);
-        char *l_tx_hash_str = l_fee_collect ?
-                    dap_chain_mempool_tx_coll_fee_create(l_blocks, l_block_collect_params->blocks_sign_key,
-                                     l_block_collect_params->collecting_addr, l_block_list, l_block_collect_params->minimum_fee, "hex")
-                  :
-                    dap_chain_mempool_tx_reward_create(l_blocks, l_block_collect_params->blocks_sign_key,
-                                     l_block_collect_params->collecting_addr, l_block_list, l_block_collect_params->minimum_fee, "hex");
-        if (l_tx_hash_str) {
-            log_it(L_NOTICE, "%s collect transaction successfully created, hash = %s",
-                            l_fee_collect ? "Fee" : "Reward", l_tx_hash_str);
-            DAP_DELETE(l_tx_hash_str);
-        } else
-            log_it(L_ERROR, "%s collect transaction creation error", l_fee_collect ? "Fee" : "Reward");
-        for (size_t i = 0; i < l_objs_count; i++)
-            dap_global_db_del_sync(a_group, l_objs[i].key);
-    }
-    pthread_rwlock_unlock(&s_collecting_lock);
-    DAP_DELETE(l_block_collect_params);
-    dap_global_db_objs_delete(l_objs, l_objs_count);
+    char *l_group = a_fees ? dap_chain_cs_blocks_get_fee_group(a_chain->net_name)
+                           : dap_chain_cs_blocks_get_reward_group(a_chain->net_name);
+    int l_rc = l_group ? dap_global_db_set_sync(l_group, a_hash, &a_value, sizeof(a_value), false)
+                       : DAP_GLOBAL_DB_RC_ERROR;
+    DAP_DELETE(l_group);
+    if (l_rc != DAP_GLOBAL_DB_RC_SUCCESS)
+        log_it(L_WARNING, "Can't store %s candidate %s (code %d)", a_fees ? "fee" : "reward", a_hash, l_rc);
+    return l_rc == DAP_GLOBAL_DB_RC_SUCCESS;
 }
 
-void dap_chain_esbocs_add_block_collect(dap_chain_block_cache_t *a_block_cache,
-                                        dap_chain_esbocs_block_collect_t *a_block_collect_params,
-                                        dap_chain_block_autocollect_type_t a_type)
+int dap_chain_esbocs_add_block_collect(dap_chain_block_cache_t *a_block_cache,
+                                       dap_chain_esbocs_block_collect_t *a_params,
+                                       dap_chain_block_autocollect_type_t a_type)
 {
-    dap_return_if_fail(a_block_cache && a_block_collect_params);
-    // Thin index-restored entry: signatures are parsed only after ensure().
-    if (!a_block_cache->parsed && dap_chain_block_cache_ensure(a_block_cache))
-        return;
-    dap_chain_t *l_chain = a_block_collect_params->chain;
+    if (!a_block_cache || !a_params || !a_params->block_sign_pkey ||
+        (!a_block_cache->parsed && dap_chain_block_cache_ensure(a_block_cache)))
+        return -1;
+    dap_chain_t *l_chain = a_params->chain;
+    dap_chain_net_t *l_net = dap_chain_net_by_id(l_chain->net_id);
+    if (!l_net || !l_net->pub.ledger)
+        return -1;
+
+    int l_stored = 0;
+    bool l_ok = true;
     if (a_type == DAP_CHAIN_BLOCK_COLLECT_BOTH || a_type == DAP_CHAIN_BLOCK_COLLECT_FEES) {
         dap_sign_t *l_sign = dap_chain_block_sign_get(a_block_cache->block, a_block_cache->block_size, 0);
-        if (dap_pkey_compare_with_sign(a_block_collect_params->block_sign_pkey, l_sign)) {
-            dap_chain_net_t *l_net = dap_chain_net_by_id(l_chain->net_id);
-            assert(l_net);
-            uint256_t l_value_fee = uint256_0;
-            dap_list_t *l_list_used_out = dap_chain_block_get_list_tx_cond_outs_with_val(
-                                            l_net->pub.ledger, a_block_cache, &l_value_fee);
-            if (!IS_ZERO_256(l_value_fee)) {
-                char *l_fee_group = dap_chain_cs_blocks_get_fee_group(l_chain->net_name);
-                dap_global_db_set(l_fee_group, a_block_cache->block_hash_str, &l_value_fee, sizeof(l_value_fee),
-                                    false, s_check_db_collect_callback, DAP_DUP(a_block_collect_params));
-                DAP_DELETE(l_fee_group);
+        if (l_sign && dap_pkey_compare_with_sign(a_params->block_sign_pkey, l_sign)) {
+            uint256_t l_value = uint256_0;
+            dap_list_t *l_outs = dap_chain_block_get_list_tx_cond_outs_with_val(l_net->pub.ledger, a_block_cache, &l_value);
+            if (!IS_ZERO_256(l_value)) {
+                if (s_store_block_collect(l_chain, a_block_cache->block_hash_str, l_value, true))
+                    l_stored |= DAP_CHAIN_BLOCK_COLLECT_FEES;
+                else
+                    l_ok = false;
             }
-            dap_list_free_full(l_list_used_out, NULL);
+            dap_list_free_full(l_outs, NULL);
         }
     }
-    if (a_type != DAP_CHAIN_BLOCK_COLLECT_BOTH && a_type != DAP_CHAIN_BLOCK_COLLECT_REWARDS)
+    dap_hash_fast_t l_signer;
+    if ((a_type == DAP_CHAIN_BLOCK_COLLECT_BOTH || a_type == DAP_CHAIN_BLOCK_COLLECT_REWARDS) &&
+        l_chain->callback_calc_reward && dap_pkey_get_hash(a_params->block_sign_pkey, &l_signer) &&
+        dap_chain_block_sign_match_pkey(a_block_cache->block, a_block_cache->block_size, a_params->block_sign_pkey) &&
+        !dap_ledger_is_used_reward(l_net->pub.ledger, &a_block_cache->block_hash, &l_signer)) {
+        uint256_t l_value = l_chain->callback_calc_reward(l_chain, &a_block_cache->block_hash, a_params->block_sign_pkey);
+        if (!IS_ZERO_256(l_value)) {
+            if (s_store_block_collect(l_chain, a_block_cache->block_hash_str, l_value, false))
+                l_stored |= DAP_CHAIN_BLOCK_COLLECT_REWARDS;
+            else
+                l_ok = false;
+        }
+    }
+    return l_ok ? l_stored : -1;
+}
+
+static void s_run_block_collect(dap_chain_esbocs_block_collect_t *a_params, bool a_fees)
+{
+    char *l_group = a_fees ? dap_chain_cs_blocks_get_fee_group(a_params->chain->net_name)
+                           : dap_chain_cs_blocks_get_reward_group(a_params->chain->net_name);
+    if (!l_group)
         return;
-    if (dap_chain_block_sign_match_pkey(a_block_cache->block, a_block_cache->block_size,
-                                        a_block_collect_params->block_sign_pkey)) {
-        dap_chain_net_t *l_net = dap_chain_net_by_id(l_chain->net_id);
-        assert(l_net);
-        if (!dap_ledger_is_used_reward(l_net->pub.ledger, &a_block_cache->block_hash,
-                                        &a_block_collect_params->collecting_addr->data.hash_fast)) {
-            uint256_t l_value_reward = l_chain->callback_calc_reward(l_chain, &a_block_cache->block_hash,
-                                                                     a_block_collect_params->block_sign_pkey);
-            if (!IS_ZERO_256(l_value_reward)) {
-                char *l_reward_group = dap_chain_cs_blocks_get_reward_group(l_chain->net_name);
-                dap_global_db_set(l_reward_group, a_block_cache->block_hash_str, &l_value_reward, sizeof(l_value_reward),
-                                    false, s_check_db_collect_callback, DAP_DUP(a_block_collect_params));
-                DAP_DELETE(l_reward_group);
+    size_t l_count = 0;
+    dap_global_db_obj_t *l_objs = dap_global_db_get_all_sync(l_group, &l_count);
+    DAP_DELETE(l_group);
+    // Rows are only candidates. Keep them across enqueue, partial batches and
+    // failures: the ledger and mempool decide what can actually be collected.
+    if (l_objs && l_count >= 10) {
+        dap_hash_fast_t *l_hashes = DAP_NEW_Z_COUNT(dap_hash_fast_t, l_count);
+        dap_list_t *l_nodes = DAP_NEW_Z_COUNT(dap_list_t, l_count), *l_list = NULL;
+        if (l_hashes && l_nodes) {
+            size_t l_valid = 0;
+            for (size_t i = 0; i < l_count; i++) {
+                if (!l_objs[i].value || l_objs[i].value_len != sizeof(uint256_t) || !l_objs[i].key ||
+                    dap_chain_hash_fast_from_hex_str(l_objs[i].key, l_hashes + l_valid))
+                    continue;
+                l_nodes[l_valid].data = l_hashes + l_valid;
+                DL_APPEND(l_list, l_nodes + l_valid);
+                l_valid++;
+            }
+            if (l_valid >= 10) {
+                char *l_tx = dap_chain_mempool_tx_collect_auto(DAP_CHAIN_CS_BLOCKS(a_params->chain),
+                        a_params->blocks_sign_key, a_params->collecting_addr, l_list, a_params->minimum_fee,
+                        a_fees, 10, a_params->collecting_level);
+                if (l_tx)
+                    log_it(L_NOTICE, "%s collect transaction submitted, hash = %s", a_fees ? "Fee" : "Reward", l_tx);
+                DAP_DELETE(l_tx);
             }
         }
+        DAP_DEL_MULTY(l_hashes, l_nodes);
     }
+    dap_global_db_objs_delete(l_objs, l_count);
+}
+
+void dap_chain_esbocs_run_block_collect(dap_chain_esbocs_block_collect_t *a_params)
+{
+    s_run_block_collect(a_params, true);
+    s_run_block_collect(a_params, false);
 }
 
 static void s_new_atom_notifier(void *a_arg, dap_chain_t *a_chain, dap_chain_cell_id_t a_id,
@@ -1234,7 +1226,7 @@ static void s_new_atom_notifier(void *a_arg, dap_chain_t *a_chain, dap_chain_cel
             s_session_mempool_cleanup_by_block(l_session, (dap_chain_block_t *)a_atom, a_atom_size);
         s_session_try_round_new(l_session);
     }
-    if (!PVT(l_session->esbocs)->collecting_addr) {
+    if (!PVT(l_session->esbocs)->collecting_addr || !PVT(l_session->esbocs)->block_sign_pkey) {
         s_session_release_after_callback(l_session);
         return;
     }
@@ -1248,7 +1240,13 @@ static void s_new_atom_notifier(void *a_arg, dap_chain_t *a_chain, dap_chain_cel
             .cell_id = a_id
     };
     dap_chain_block_cache_t *l_block_cache = dap_chain_block_cache_get_by_hash(DAP_CHAIN_CS_BLOCKS(a_chain), a_atom_hash);
-    dap_chain_esbocs_add_block_collect(l_block_cache, &l_block_collect_params, DAP_CHAIN_BLOCK_COLLECT_BOTH);
+    int l_stored = dap_chain_esbocs_add_block_collect(l_block_cache, &l_block_collect_params, DAP_CHAIN_BLOCK_COLLECT_BOTH);
+    if (l_stored > 0) {
+        if (l_stored & DAP_CHAIN_BLOCK_COLLECT_FEES)
+            s_run_block_collect(&l_block_collect_params, true);
+        if (l_stored & DAP_CHAIN_BLOCK_COLLECT_REWARDS)
+            s_run_block_collect(&l_block_collect_params, false);
+    }
     s_session_release_after_callback(l_session);
 }
 
@@ -1261,7 +1259,8 @@ static bool s_session_mempool_wakeup_queued(void *a_arg)
         return false;
     }
     uint32_t l_pending = atomic_load_explicit(&l_session->pending_mempool_count, memory_order_acquire);
-    if (l_pending && l_session->state == DAP_CHAIN_ESBOCS_SESSION_STATE_WAIT_START) {
+    if (l_pending && l_session->state == DAP_CHAIN_ESBOCS_SESSION_STATE_WAIT_START &&
+            !l_session->committee_retry_at && l_session->cur_round.round_start_ts) {
         if (!l_session->sync_backoff_level && !l_session->cur_round.sync_sent) {
             debug_if(PVT(l_session->esbocs)->debug, L_MSG,
                      "net:%s, chain:%s, round:%"DAP_UINT64_FORMAT_U" send START_SYNC immediately because mempool has %u pending datums",
@@ -1354,6 +1353,8 @@ static int s_callback_created(dap_chain_t *a_chain, dap_config_t *a_chain_net_cf
     l_session->atom_notifier_ctx = l_atom_notifier_ctx;
     l_session->mempool_notifier_ctx = l_mempool_notifier_ctx;
     atomic_init(&l_session->stopping, false);
+    atomic_init(&l_session->timer_eligible, false);
+    atomic_init(&l_session->timer_generation, 0);
     atomic_init(&l_session->inflight_callbacks, 0);
     atomic_init(&l_session->pending_mempool_count, 0);
     atomic_init(&l_session->mempool_wakeup_enqueued, false);
@@ -1486,14 +1487,8 @@ static int s_callback_created(dap_chain_t *a_chain, dap_config_t *a_chain_net_cf
              "net:%s, chain:%s bootstrap pending mempool count=%u",
              l_session->chain->net_name, l_session->chain->name,
              (unsigned)atomic_load_explicit(&l_session->pending_mempool_count, memory_order_acquire));
-    //s_session_round_new(l_session);
-    s_session_round_new_schedule(l_session);
-
-    l_session->cs_timer = s_session_proc_state_timer_schedule(l_session, 1000);
-    debug_if(l_esbocs_pvt->debug && l_session->cs_timer, L_MSG, "Consensus main timer is started");
-
-    DAP_CHAIN_PVT(a_chain)->cs_started = true;
-    return 0;
+    atomic_store_explicit(&l_session->timer_eligible, true, memory_order_release);
+    return s_session_timer_start(l_session);
 }
 
 bool dap_chain_esbocs_started(dap_chain_net_id_t a_net_id)
@@ -1502,7 +1497,7 @@ bool dap_chain_esbocs_started(dap_chain_net_id_t a_net_id)
     pthread_rwlock_rdlock(&s_session_items_lock);
     dap_chain_esbocs_session_t *l_session = s_session_items_find_by_net_id_unsafe(a_net_id);
     if (l_session)
-        l_ret = DAP_CHAIN_PVT(l_session->chain)->cs_started;
+        l_ret = (atomic_load_explicit(&l_session->timer_generation, memory_order_acquire) & 1) != 0;
     pthread_rwlock_unlock(&s_session_items_lock);
     return l_ret;
 }
@@ -1533,10 +1528,8 @@ void dap_chain_esbocs_stop_timer(dap_chain_net_id_t a_net_id)
 {
     pthread_rwlock_rdlock(&s_session_items_lock);
     dap_chain_esbocs_session_t *l_session = s_session_items_find_by_net_id_unsafe(a_net_id);
-    if (l_session && l_session->cs_timer) {
-        log_it(L_INFO, "Stop consensus timer for net: %s, chain: %s", dap_chain_net_by_id(a_net_id)->pub.name, l_session->chain->name);
-        l_session->cs_timer = false;
-    }
+    if (l_session && atomic_exchange_explicit(&l_session->timer_generation, 0, memory_order_acq_rel))
+        log_it(L_INFO, "Stop consensus timer for net: %s, chain: %s", l_session->chain->net_name, l_session->chain->name);
     pthread_rwlock_unlock(&s_session_items_lock);
 }
 
@@ -1544,14 +1537,8 @@ void dap_chain_esbocs_start_timer(dap_chain_net_id_t a_net_id)
 {
     pthread_rwlock_rdlock(&s_session_items_lock);
     dap_chain_esbocs_session_t *l_session = s_session_items_find_by_net_id_unsafe(a_net_id);
-    if (l_session && !l_session->cs_timer) {
-        log_it(L_INFO, "Start consensus timer for net: %s, chain: %s", dap_chain_net_by_id(a_net_id)->pub.name, l_session->chain->name);
-        l_session->cs_timer = true;
-        if (!s_session_proc_state_timer_schedule(l_session, 1000)) {
-            l_session->cs_timer = false;
-            log_it(L_WARNING, "Can't start consensus timer for net:%s, chain:%s", l_session->chain->net_name, l_session->chain->name);
-        }
-    }
+    if (l_session && atomic_load_explicit(&l_session->timer_eligible, memory_order_acquire))
+        s_session_timer_start(l_session);
     pthread_rwlock_unlock(&s_session_items_lock);
 }
 
@@ -2057,8 +2044,8 @@ static void s_callback_delete(dap_chain_cs_blocks_t *a_blocks)
         DAP_DEL_MULTY(PVT(l_esbocs)->block_sign_pkey, PVT(l_esbocs)->collecting_addr, l_esbocs->_pvt, a_blocks->_inheritor);
         return;
     }
-    l_session->cs_timer = false;
     atomic_store_explicit(&l_session->stopping, true, memory_order_release);
+    atomic_store_explicit(&l_session->timer_generation, 0, memory_order_release);
     s_esbocs_atom_notifier_ctx_t *l_atom_notifier_ctx = l_session->atom_notifier_ctx;
     s_esbocs_mempool_notifier_ctx_t *l_mempool_notifier_ctx = l_session->mempool_notifier_ctx;
     s_atom_notifier_session_set(l_atom_notifier_ctx, NULL);
@@ -2454,7 +2441,7 @@ static void s_session_send_startsync(void *a_arg)
 
 static void s_session_check_sync_complete(dap_chain_esbocs_session_t *a_session)
 {
-    if (a_session->state != DAP_CHAIN_ESBOCS_SESSION_STATE_WAIT_START)
+    if (a_session->state != DAP_CHAIN_ESBOCS_SESSION_STATE_WAIT_START || a_session->committee_retry_at)
         return;
     uint16_t l_decided = a_session->cur_round.validators_synced_count
                        + a_session->cur_round.validators_rejected_count;
@@ -2506,26 +2493,116 @@ static void s_session_check_sync_complete(dap_chain_esbocs_session_t *a_session)
     }
 }
 
-static void s_session_proc_state_timer(void *a_arg)
+typedef struct s_esbocs_tick {
+    dap_chain_esbocs_session_t *session;
+    uint_fast64_t generation;
+    unsigned retries;
+} s_esbocs_tick_t;
+
+static int s_session_timer_arm(s_esbocs_tick_t *a_tick);
+
+static void s_session_timer_release(s_esbocs_tick_t *a_tick)
 {
-    dap_chain_esbocs_session_t *l_session = a_arg;
-    if (!atomic_load_explicit(&l_session->stopping, memory_order_acquire))
-        s_session_proc_state(l_session);
-    if (!atomic_load_explicit(&l_session->stopping, memory_order_acquire) && l_session->cs_timer)
-        s_session_proc_state_timer_schedule(l_session, 1000);
-    s_session_release_after_callback(l_session);
+    s_session_release_after_callback(a_tick->session);
+    DAP_DELETE(a_tick);
 }
 
-static bool s_session_proc_state_timer_schedule(dap_chain_esbocs_session_t *a_session, uint64_t a_timeout_ms)
+static bool s_session_timer_is_current(s_esbocs_tick_t *a_tick)
 {
-    dap_return_val_if_pass(!a_session || !a_timeout_ms, false);
-    if (!s_session_try_acquire_for_callback(a_session))
-        return false;
-    if (!dap_proc_thread_timer_add_pri(a_session->proc_thread, s_session_proc_state_timer, a_session,
-                                       a_timeout_ms, true, DAP_QUEUE_MSG_PRIORITY_NORMAL))
-        return true;
-    s_session_release_after_callback(a_session);
-    return false;
+    return !atomic_load_explicit(&a_tick->session->stopping, memory_order_acquire) &&
+            atomic_load_explicit(&a_tick->session->timer_generation, memory_order_acquire) == a_tick->generation;
+}
+
+static void s_session_timer_failed(s_esbocs_tick_t *a_tick, int a_error)
+{
+    dap_chain_esbocs_session_t *l_session = a_tick->session;
+    uint_fast64_t l_expected = a_tick->generation;
+    if (atomic_compare_exchange_strong_explicit(&l_session->timer_generation, &l_expected, 0,
+                                                memory_order_acq_rel, memory_order_acquire))
+        log_it(L_WARNING, "Consensus timer delivery failed for net:%s chain:%s (error %d)",
+               l_session->chain->net_name, l_session->chain->name, a_error);
+    s_session_timer_release(a_tick);
+}
+
+static void s_session_timer_dropped(void *a_arg)
+{
+    s_esbocs_tick_t *l_tick = a_arg;
+    int l_ret = ECANCELED;
+    if (s_session_timer_is_current(l_tick) && l_tick->retries++ < ESBOCS_TIMER_DELIVERY_RETRIES &&
+            !(l_ret = s_session_timer_arm(l_tick)))
+        return;
+    s_session_timer_failed(l_tick, l_ret);
+}
+
+static void s_session_proc_state_timer(void *a_arg)
+{
+    s_esbocs_tick_t *l_tick = a_arg;
+    dap_chain_esbocs_session_t *l_session = l_tick->session;
+    if (!s_session_timer_is_current(l_tick)) {
+        s_session_timer_release(l_tick);
+        return;
+    }
+    if (!(l_tick->generation & 1)) {
+        uint_fast64_t l_expected = l_tick->generation;
+        if (!atomic_compare_exchange_strong_explicit(&l_session->timer_generation, &l_expected, l_expected | 1,
+                                                     memory_order_acq_rel, memory_order_acquire)) {
+            s_session_timer_release(l_tick);
+            return;
+        }
+        l_tick->generation |= 1;
+        // If another owner-thread entry already set up a round, keep it.
+        if (!l_session->cur_round.round_start_ts)
+            s_session_try_round_new(l_session);
+    }
+    s_session_proc_state(l_session);
+    if (s_session_timer_is_current(l_tick)) {
+        l_tick->retries = 0;
+        int l_ret = s_session_timer_arm(l_tick);
+        if (l_ret)
+            s_session_timer_dropped(l_tick);
+    } else
+        s_session_timer_release(l_tick);
+}
+
+static int s_session_timer_arm(s_esbocs_tick_t *a_tick)
+{
+    return dap_proc_thread_timer_add_pri_ex(a_tick->session->proc_thread, s_session_proc_state_timer, a_tick,
+                                            ESBOCS_STATE_TICK_MS, true, DAP_QUEUE_MSG_PRIORITY_NORMAL,
+                                            s_session_timer_dropped);
+}
+
+static int s_session_timer_start(dap_chain_esbocs_session_t *a_session)
+{
+    if (atomic_load_explicit(&a_session->timer_generation, memory_order_acquire))
+        return 0;
+    s_esbocs_tick_t *l_tick = DAP_NEW_Z(s_esbocs_tick_t);
+    if (!l_tick)
+        return ENOMEM;
+    if (!s_session_try_acquire_for_callback(a_session)) {
+        DAP_DELETE(l_tick);
+        return ECANCELED;
+    }
+    l_tick->session = a_session;
+    l_tick->generation = atomic_fetch_add_explicit(&s_timer_generation, 2, memory_order_relaxed) + 2;
+    uint_fast64_t l_expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&a_session->timer_generation, &l_expected, l_tick->generation,
+                                                 memory_order_acq_rel, memory_order_acquire)) {
+        s_session_timer_release(l_tick);
+        return 0;
+    }
+    // Submit initial setup through the same timer -> proc handoff as later
+    // ticks. If it is not delivered, the session is not reported as started.
+    int l_ret;
+    for (unsigned l_try = 0; ; ++l_try) {
+        l_ret = s_session_timer_arm(l_tick);
+        if (!l_ret)
+            return 0;
+        if ((l_ret != ENOMEM && l_ret != EAGAIN) || l_try == ESBOCS_TIMER_DELIVERY_RETRIES ||
+                !s_session_timer_is_current(l_tick))
+            break;
+    }
+    s_session_timer_failed(l_tick, l_ret);
+    return l_ret;
 }
 
 static void s_session_update_penalty(dap_chain_esbocs_session_t *a_session)
@@ -2581,33 +2658,45 @@ static void s_session_round_clear(dap_chain_esbocs_session_t *a_session)
     a_session->is_actual_hash = false;
 }
 
-static bool s_session_round_new(void *a_arg)
+static void s_session_round_new(dap_chain_esbocs_session_t *a_session)
 {
-    dap_chain_esbocs_session_t *a_session = (dap_chain_esbocs_session_t*)a_arg;
-    if (atomic_load_explicit(&a_session->stopping, memory_order_acquire))
-        return false;
-    if (!a_session->round_fast_forward)
-        s_session_update_penalty(a_session);
-    dap_time_t l_prev_round_start_ts = a_session->cur_round.round_start_ts;
-    s_session_round_clear(a_session);
-    a_session->cur_round.id++;
-    a_session->cur_round.sync_attempt++;
-    a_session->cur_round.prev_round_start_ts = l_prev_round_start_ts;
-    a_session->cur_round.round_start_ts = dap_time_now();
-    a_session->state = DAP_CHAIN_ESBOCS_SESSION_STATE_WAIT_START;
-    a_session->ts_round_sync_start = 0;
-    a_session->ts_fast_path_ready = 0;
-    a_session->ts_stage_entry = a_session->cur_round.round_start_ts;
-
+    // All entries are on the proc owner. This guard is only for reentrant
+    // packet processing during setup; it does not represent queued delivery.
+    if (atomic_load_explicit(&a_session->stopping, memory_order_acquire) ||
+            !atomic_load_explicit(&a_session->timer_eligible, memory_order_acquire) || a_session->round_setup_in_progress)
+        return;
     dap_hash_fast_t l_last_block_hash;
     dap_chain_get_atom_last_hash(a_session->chain, c_dap_chain_cell_id_null, &l_last_block_hash);
-    if (!dap_hash_fast_compare(&l_last_block_hash, &a_session->cur_round.last_block_hash) ||
-            (!dap_hash_fast_is_blank(&l_last_block_hash) &&
-                dap_hash_fast_is_blank(&a_session->cur_round.last_block_hash))) {
-        a_session->cur_round.last_block_hash = l_last_block_hash;
+    bool l_same_tip = dap_hash_fast_compare(&l_last_block_hash, &a_session->cur_round.last_block_hash);
+    dap_time_t l_time = dap_time_now();
+    // For an absent committee, retry the same round/attempt, not a second
+    // transition. A new tip or an existing peer fast-forward is still a new
+    // round and takes the ordinary setup path.
+    bool l_retry = a_session->committee_retry_at && l_same_tip && !a_session->round_fast_forward;
+    if (l_retry && l_time < a_session->committee_retry_at)
+        return;
+    bool l_round_fast_forward = a_session->round_fast_forward ||
+            (l_retry && a_session->committee_retry_fast_forward);
+    a_session->round_setup_in_progress = true;
+    if (!l_retry) {
         if (!a_session->round_fast_forward)
-            a_session->cur_round.sync_attempt = 1;
+            s_session_update_penalty(a_session);
+        dap_time_t l_prev_round_start_ts = a_session->cur_round.round_start_ts;
+        s_session_round_clear(a_session);
+        a_session->cur_round.id++;
+        a_session->cur_round.sync_attempt++;
+        a_session->cur_round.prev_round_start_ts = l_prev_round_start_ts;
+        a_session->state = DAP_CHAIN_ESBOCS_SESSION_STATE_WAIT_START;
+        a_session->ts_fast_path_ready = 0;
+        if (!l_same_tip) {
+            a_session->cur_round.last_block_hash = l_last_block_hash;
+            if (!a_session->round_fast_forward)
+                a_session->cur_round.sync_attempt = 1;
+        }
     }
+    a_session->cur_round.round_start_ts = a_session->ts_stage_entry = l_time;
+    a_session->ts_round_sync_start = 0;
+    a_session->cur_round.sync_sent = false;
     if (!PVT(a_session->esbocs)->emergency_mode) {
         a_session->cur_round.validators_list = s_get_validators_list(a_session->esbocs,
                                                                      &a_session->cur_round.last_block_hash,
@@ -2615,12 +2704,19 @@ static bool s_session_round_new(void *a_arg)
                                                                      NULL, 0);
         if (!a_session->cur_round.validators_list) {
             log_it(L_WARNING, "Minimum active validators not found");
-            a_session->ts_round_sync_start = dap_time_now();
             s_session_sync_backoff_increase(a_session, "minimum_active_validators_not_found");
             a_session->sync_failed = true;
-            return false;
+            uint16_t l_retry_delay = s_session_sync_backoff_delay(a_session);
+            a_session->committee_retry_at = l_time + (l_retry_delay ? l_retry_delay : 1);
+            a_session->committee_retry_fast_forward = l_round_fast_forward;
+            a_session->round_fast_forward = false;
+            a_session->round_setup_in_progress = false;
+            return;
         }
     }
+    a_session->committee_retry_at = 0;
+    a_session->committee_retry_fast_forward = false;
+    a_session->round_fast_forward = l_round_fast_forward;
     dap_list_t *l_validators = dap_chain_net_srv_stake_get_validators(a_session->chain->net_id, false, NULL);
     a_session->cur_round.all_validators = dap_list_copy_deep(l_validators, s_callback_list_form, NULL);
     dap_list_free_full(l_validators, NULL);
@@ -2688,36 +2784,9 @@ static bool s_session_round_new(void *a_arg)
             s_session_send_startsync(a_session);
     }
     a_session->round_fast_forward = false;
-    a_session->new_round_enqueued = false;
+    a_session->round_setup_in_progress = false;
     a_session->sync_failed = false;
     a_session->listen_ensure = 1;
-    return false;
-}
-
-static bool s_session_round_new_queued(void *a_arg)
-{
-    dap_chain_esbocs_session_t *l_session = a_arg;
-    bool l_ret = s_session_round_new(l_session);
-    s_session_release_after_callback(l_session);
-    return l_ret;
-}
-
-static bool s_session_round_new_schedule(dap_chain_esbocs_session_t *a_session)
-{
-    if (!a_session)
-        return false;
-    if (!s_session_try_acquire_for_callback(a_session)) {
-        debug_if(PVT(a_session->esbocs)->debug_more, L_DEBUG,
-                 "Skip round enqueue net:%s chain:%s because callback acquire rejected",
-                 a_session->chain->net_name, a_session->chain->name);
-        return false;
-    }
-    if (!dap_proc_thread_callback_add(a_session->proc_thread, s_session_round_new_queued, a_session))
-        return true;
-    s_session_release_after_callback(a_session);
-    log_it(L_WARNING, "Can't enqueue new round callback for net:%s chain:%s",
-           a_session->chain->net_name, a_session->chain->name);
-    return false;
 }
 
 static void s_session_attempt_new(dap_chain_esbocs_session_t *a_session)
@@ -3051,13 +3120,16 @@ static void s_session_proc_state(void *a_arg)
     dap_chain_esbocs_session_t *l_session = a_arg;
     if (atomic_load_explicit(&l_session->stopping, memory_order_acquire))
         return;
-    if (!l_session->cs_timer)
-        return; // Timer is inactive
     bool l_cs_debug = PVT(l_session->esbocs)->debug;
     dap_time_t l_time = dap_time_now();
     switch (l_session->state) {
     case DAP_CHAIN_ESBOCS_SESSION_STATE_WAIT_START: {
         l_session->listen_ensure = 1;
+        if (l_session->committee_retry_at) {
+            if (l_time >= l_session->committee_retry_at)
+                s_session_try_round_new(l_session);
+            break; // No committee yet; not the ordinary non-member path.
+        }
         if (!l_session->cur_round.sync_sent && l_session->cur_round.round_start_ts && l_time >= l_session->cur_round.round_start_ts)
             s_session_send_startsync(l_session);
         if (l_session->ts_fast_path_ready

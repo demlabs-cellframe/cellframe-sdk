@@ -217,11 +217,10 @@ typedef struct dap_chain {
     dap_chain_callback_atom_t callback_atom_add;
     dap_chain_callback_atom_form_treshold_t callback_atom_add_from_treshold;
     dap_chain_callback_atom_verify_t callback_atom_verify;
-    // No-scan startup: build the consensus cache from the persisted state index
-    // instead of walking the cell body, and report the file position to resume
-    // from (the first block above the ledger anchor, at its 8-byte size prefix;
-    // the file size when the index does not go past the anchor). Returns the
-    // number of restored atoms, or <0 to refuse (the loader then scans the cell).
+    // No-scan startup: publish the validated consensus cache and report the
+    // first unread cell offset (the byte after the anchor body). Returns the
+    // number of restored atoms, or <0 to replay the cell, except that
+    // DAP_CHAIN_RESTORE_INDEX_FAILED means the load must fail closed.
     int64_t (*callback_restore_index)(dap_chain_t *a_chain, uint64_t *a_resume_offset);
 
     dap_chain_callback_add_datums_t callback_add_datums;

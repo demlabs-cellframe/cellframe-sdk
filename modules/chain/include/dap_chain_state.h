@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #include "dap_chain.h"
@@ -86,19 +87,37 @@ void dap_chain_state_destroy(dap_chain_state_t *a_state);
 // The sidecar path is generated on demand ("<storage dir>/<cell>.dchaincell.state").
 char *dap_chain_state_path(dap_chain_state_t *a_state);
 
-// Reads and validates the sidecar. Returns 0 and fills a_hdr on success, a
-// negative reason code otherwise (magic/version/id mismatch, header CRC, file
-// size vs records_count, last record vs the header tip).
+typedef enum dap_chain_state_result {
+    DAP_CHAIN_STATE_OK = 0,
+    DAP_CHAIN_STATE_ABSENT = -1,
+    DAP_CHAIN_STATE_IO = -2,
+    DAP_CHAIN_STATE_INVALID = -3,
+    DAP_CHAIN_STATE_INCOMPATIBLE = -4,
+    DAP_CHAIN_STATE_RESOURCE = -5
+} dap_chain_state_result_t;
+
+typedef struct dap_chain_state_scan {
+    dap_chain_state_hdr_t header;   // tip and record count adjusted to complete records on disk
+    dap_chain_state_rec_t first, last;
+    dap_chain_state_rec_t anchor;
+    uint64_t anchor_count, anchor_crc, records_crc;
+    struct stat identity;          // file inspected; checked again before adopting the writer
+} dap_chain_state_scan_t;
+
+// Validate the header and stream the complete records once. A visitor can stop
+// receiving records by returning false; validation still runs to completion.
+// Visitor results must not be published before the scan succeeds.
+dap_chain_state_result_t dap_chain_state_scan(dap_chain_state_t *a_state, uint64_t a_anchor,
+        bool (*a_visit)(void *, const dap_chain_state_rec_t *), void *a_arg,
+        dap_chain_state_scan_t *a_scan, char *a_reason, size_t a_reason_size);
 int dap_chain_state_read(dap_chain_state_t *a_state, dap_chain_state_hdr_t *a_hdr);
 
-// Last indexed block record (readiness checks: offset/size against the cell file).
-bool dap_chain_state_last_record(dap_chain_state_t *a_state, dap_chain_state_rec_t *a_out);
+// Preserve unreadable sidecars even if a cell replay could otherwise rewrite them.
+void dap_chain_state_disable_writes(dap_chain_state_t *a_state);
 
-// Walks the block index in file order (own read handle, no lock held while the
-// callback runs). The callback returns false to stop. Used by the no-scan block
-// cache restore.
-int dap_chain_state_for_each_record(dap_chain_state_t *a_state,
-        bool (*a_cb)(void *a_arg, const dap_chain_state_rec_t *a_rec), void *a_arg);
+// A full cell replay regenerates a structurally valid index in place. Require
+// the identity of the file we just validated before allowing replacement.
+void dap_chain_state_prepare_rebuild(dap_chain_state_t *a_state, const dap_chain_state_scan_t *a_scan);
 
 // Records one accepted block: the tip moves when a_num grows, and the block is
 // appended to the index when a_index_record is true (main branch only). The
@@ -110,14 +129,13 @@ void dap_chain_state_note_block(dap_chain_state_t *a_state, uint64_t a_num, uint
                                 const dap_chain_hash_fast_t *a_prev_hash, bool a_index_record,
                                 uint32_t a_datum_count);
 
-// Forces a header write (a_sync also fsyncs and trims). Returns 0 on success,
-// -2 when the chain has not opened its index yet.
+// Forces a header write (a_sync also syncs to disk). Returns 0 on success,
+// -2 when no writer is open or the write fails.
 int dap_chain_state_flush(dap_chain_state_t *a_state, bool a_sync);
 
-// Closes and removes the sidecar and stops writing it for the rest of the
-// process (an explicit 'chain cache drop state'; a fork switch truncates the
-// index instead - see dap_chain_state_truncate).
-void dap_chain_state_drop(dap_chain_state_t *a_state);
+// Stops writing and drops the derived index. Only an explicit operator request
+// may remove an index previously left untouched after a failed I/O operation.
+void dap_chain_state_drop(dap_chain_state_t *a_state, bool a_force);
 
 // Truncates the block index to the records at or below a_keep_num and keeps the
 // sidecar live (a fork switch invalidates only the part above the fork point).
@@ -174,7 +192,7 @@ int dap_chain_state_kv_load(const uint8_t *a_data, size_t a_size);
 // so the first live block appends instead of truncating the restored index.
 // Records above the anchor are dropped: the loader re-applies those blocks and
 // would otherwise append duplicate records for them.
-int dap_chain_state_adopt_file(dap_chain_state_t *a_state, uint64_t a_anchor_num);
+int dap_chain_state_adopt_file(dap_chain_state_t *a_state, const dap_chain_state_scan_t *a_scan);
 
 #ifdef __cplusplus
 }

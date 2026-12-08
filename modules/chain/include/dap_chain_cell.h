@@ -161,10 +161,17 @@ size_t dap_chain_cell_first_atom_offset(void);
 // offline repairs - starts reading length fields here, not at
 // dap_chain_cell_first_atom_offset() (which is one atom deeper).
 size_t dap_chain_cell_file_header_size(void);
+// Startup-only probe for the atom at an index's anchor offset. Returns 0 on
+// match, 1 on mismatch, or <0 on read/resource failure.
+int dap_chain_cell_check_atom(dap_chain_cell_t *a_cell, uint64_t a_offset, uint64_t a_size,
+        const dap_chain_hash_fast_t *a_hash);
 void dap_chain_cell_close(dap_chain_cell_t *a_cell);
 void dap_chain_cell_delete(dap_chain_cell_t *a_cell);
 void dap_chain_cell_delete_all_and_free_file(dap_chain_t *a_chain);
 void dap_chain_cell_delete_all(dap_chain_t *a_chain);
+// An already applied ledger snapshot lost its index. Replaying into that
+// ledger is not equivalent to a clean scan; fail the load instead.
+#define DAP_CHAIN_RESTORE_INDEX_FAILED (-100)
 int dap_chain_cell_load(dap_chain_t *a_chain, dap_chain_cell_t *a_cell);
 ssize_t dap_chain_cell_file_append(dap_chain_cell_t *a_cell,const void *a_atom, size_t a_atom_size);
 DAP_STATIC_INLINE ssize_t dap_chain_cell_file_update(dap_chain_cell_t *a_cell) {

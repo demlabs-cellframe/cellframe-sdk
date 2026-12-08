@@ -10289,125 +10289,221 @@ int cmd_gdb_export(int a_argc, char **a_argv, void **a_str_reply, UNUSED_ARG int
     return 0;
 }
 
-/**
- * @brief cmd_gdb_import
- * @param argc
- * @param argv
- * @param arg_func
- * @param a_str_reply
- * @return
- */
+// Use strict JSON parsing so the integer accessors never see clamped values.
+static json_object *s_gdb_import_read(const char *a_path)
+{
+    FILE *l_file = fopen(a_path, "rb");
+    if (!l_file)
+        return log_it(L_ERROR, "Cannot open GDB import file %s: %s", a_path, dap_strerror(errno)), NULL;
+    off_t l_size = fseeko(l_file, 0, SEEK_END) ? -1 : ftello(l_file);
+    json_object *l_json = NULL;
+    if (l_size <= 0 || l_size >= INT_MAX || fseeko(l_file, 0, SEEK_SET))
+        log_it(L_ERROR, "Invalid GDB import file size: %s", a_path);
+    else {
+        char *l_data = DAP_NEW_Z_SIZE(char, (size_t)l_size + 1);
+        json_tokener *l_tokener = json_tokener_new();
+        if (l_data && l_tokener && fread(l_data, 1, (size_t)l_size, l_file) == (size_t)l_size &&
+                fgetc(l_file) == EOF && !ferror(l_file) && !memchr(l_data, '\0', (size_t)l_size)) {
+            json_tokener_set_flags(l_tokener, JSON_TOKENER_STRICT);
+            l_json = json_tokener_parse_ex(l_tokener, l_data, (int)l_size + 1);
+            if (json_tokener_get_error(l_tokener) != json_tokener_success) {
+                log_it(L_ERROR, "Invalid GDB import JSON: %s",
+                       json_tokener_error_desc(json_tokener_get_error(l_tokener)));
+                json_object_put(l_json);
+                l_json = NULL;
+            }
+        } else
+            log_it(L_ERROR, "Cannot read GDB import JSON from %s", a_path);
+        if (l_tokener)
+            json_tokener_free(l_tokener);
+        DAP_DELETE(l_data);
+    }
+    fclose(l_file);
+    return l_json;
+}
+
+static bool s_gdb_import_uint(json_object *a_obj, uint64_t a_max, uint64_t *a_out)
+{
+    if (!json_object_is_type(a_obj, json_type_int) || json_object_get_int64(a_obj) < 0)
+        return false;
+    *a_out = json_object_get_uint64(a_obj);
+    return *a_out <= a_max;
+}
+
+static const char *s_gdb_import_name(json_object *a_obj, size_t a_max, unsigned char a_min_char)
+{
+    if (!json_object_is_type(a_obj, json_type_string))
+        return NULL;
+    size_t l_len = json_object_get_string_len(a_obj);
+    if (!l_len || l_len > a_max)
+        return NULL;
+    const char *l_name = json_object_get_string(a_obj);
+    for (size_t i = 0; i < l_len; ++i)
+        if ((unsigned char)l_name[i] < a_min_char || (unsigned char)l_name[i] > 0x7e)
+            return NULL;
+    return l_name;
+}
+
+// The shared decoder stops at the first non-alphabet character without reporting
+// an error. Check the entire standard-base64 string and its decoded size first.
+static bool s_gdb_import_b64_size(json_object *a_obj, size_t *a_size)
+{
+    if (!json_object_is_type(a_obj, json_type_string))
+        return false;
+    const char *l_str = json_object_get_string(a_obj);
+    size_t l_len = json_object_get_string_len(a_obj);
+    if (l_len % 4)
+        return false;
+    size_t l_end = l_len;
+    while (l_end && l_len - l_end < 2 && l_str[l_end - 1] == '=')
+        --l_end;
+    for (size_t i = 0; i < l_end; ++i) {
+        unsigned char c = l_str[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                c == '+' || c == '/'))
+            return false;
+    }
+    *a_size = l_len / 4 * 3 - (l_len - l_end);
+    return true;
+}
+
+static bool s_gdb_import_record(json_object *a_record, const char *a_group, dap_store_obj_t *a_obj)
+{
+    if (!json_object_is_type(a_record, json_type_object))
+        return false;
+    const char *l_key = s_gdb_import_name(json_object_object_get(a_record, "key"),
+                                        DAP_GLOBAL_DB_KEY_SIZE_MAX - 1, 0x20);
+    json_object *l_value = json_object_object_get(a_record, "value");
+    size_t l_value_size;
+    uint64_t l_value_len, l_ts;
+    if (!l_key || !s_gdb_import_b64_size(l_value, &l_value_size) ||
+            !s_gdb_import_uint(json_object_object_get(a_record, "value_len"), SIZE_MAX, &l_value_len) ||
+            l_value_len != l_value_size ||
+            !s_gdb_import_uint(json_object_object_get(a_record, "timestamp"), INT64_MAX, &l_ts) || !l_ts)
+        return false;
+
+    json_object *l_flags = NULL, *l_crc = NULL, *l_sign = NULL;
+    bool l_has_flags = json_object_object_get_ex(a_record, "flags", &l_flags);
+    bool l_has_crc = json_object_object_get_ex(a_record, "crc", &l_crc);
+    bool l_has_sign = json_object_object_get_ex(a_record, "sign", &l_sign);
+    bool l_signed_format = l_has_flags || l_has_crc || l_has_sign;
+    uint64_t l_flags_value = 0;
+    size_t l_sign_size = 0;
+    if (l_signed_format &&
+            (!s_gdb_import_uint(l_flags, UINT8_MAX, &l_flags_value) ||
+             (l_flags_value & ~(uint64_t)(DAP_GLOBAL_DB_RECORD_DEL | DAP_GLOBAL_DB_RECORD_PINNED)) ||
+             !s_gdb_import_uint(l_crc, UINT64_MAX, &a_obj->crc) || !a_obj->crc ||
+             !s_gdb_import_b64_size(l_sign, &l_sign_size) || l_sign_size <= sizeof(dap_sign_t)))
+        return false;
+
+    a_obj->group = dap_strdup(a_group);
+    a_obj->key = dap_strdup(l_key);
+    a_obj->timestamp = l_ts >> 32 ? l_ts : dap_nanotime_from_sec(l_ts); // legacy seconds
+    a_obj->flags = (uint8_t)l_flags_value;
+    if (!a_obj->group || !a_obj->key)
+        return false;
+    if (l_value_size) {
+        a_obj->value = DAP_NEW_SIZE(byte_t, l_value_size);
+        if (!a_obj->value || dap_enc_base64_decode(json_object_get_string(l_value), json_object_get_string_len(l_value),
+                                                   a_obj->value, DAP_ENC_DATA_TYPE_B64) != l_value_size)
+            return false;
+    }
+    a_obj->value_len = l_value_size;
+
+    if (l_signed_format) {
+        a_obj->sign = DAP_NEW_SIZE(dap_sign_t, l_sign_size);
+        return a_obj->sign &&
+               dap_enc_base64_decode(json_object_get_string(l_sign), json_object_get_string_len(l_sign),
+                                     a_obj->sign, DAP_ENC_DATA_TYPE_B64) == l_sign_size &&
+               !dap_sign_verify_size(a_obj->sign, l_sign_size) && dap_sign_get_size(a_obj->sign) == l_sign_size;
+    }
+    dap_cert_t *l_cert = dap_cert_find_by_name(DAP_STREAM_NODE_ADDR_CERT_NAME);
+    if (!l_cert || !l_cert->enc_key)
+        return log_it(L_ERROR, "Cannot sign legacy GDB import record: no node certificate"), false;
+    a_obj->sign = dap_store_obj_sign(a_obj, l_cert->enc_key, &a_obj->crc);
+    return a_obj->sign && a_obj->crc;
+}
+
+static bool s_gdb_import_group(json_object *a_group)
+{
+    if (!json_object_is_type(a_group, json_type_object))
+        return false;
+    const char *l_name = s_gdb_import_name(json_object_object_get(a_group, "group"),
+                                         DAP_GLOBAL_DB_GROUP_NAME_SIZE_MAX, 0x21);
+    json_object *l_records = json_object_object_get(a_group, "records");
+    // MDBX keeps its internal catalog in this reserved table, not a GDB group.
+    if (!l_name || !strcmp(l_name, "MDBX$MASTER") || !json_object_is_type(l_records, json_type_array))
+        return false;
+    size_t l_count = json_object_array_length(l_records);
+    if (!l_count)
+        return true;
+    if (l_count > SIZE_MAX / sizeof(dap_store_obj_t))
+        return false;
+    dap_store_obj_t *l_objs = DAP_NEW_Z_SIZE(dap_store_obj_t, l_count * sizeof(*l_objs));
+    if (!l_objs)
+        return log_it(L_ERROR, "%s", c_error_memory_alloc), false;
+    bool l_ok = true;
+    for (size_t i = 0; i < l_count; ++i) {
+        if (!s_gdb_import_record(json_object_array_get_idx(l_records, i), l_name, l_objs + i)) {
+            log_it(L_ERROR, "Invalid GDB import record %zu in group %s", i + 1, l_name);
+            l_ok = false;
+            break;
+        }
+    }
+    if (l_ok) {
+        int l_rc = dap_global_db_driver_apply_group_atomic(l_objs, l_count);
+        if (l_rc) {
+            log_it(L_ERROR, "GDB import failed for group %s (driver error %d)", l_name, l_rc);
+            l_ok = false;
+        } else
+            log_it(L_INFO, "Imported %zu records of group %s", l_count, l_name);
+    }
+    dap_store_obj_free(l_objs, l_count);
+    return l_ok;
+}
+
 int cmd_gdb_import(int a_argc, char **a_argv, void **a_str_reply, UNUSED_ARG int a_version)
 {
     json_object **a_json_arr_reply = (json_object **)a_str_reply;
-    int arg_index = 1;
     const char *l_filename = NULL;
-    dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "filename", &l_filename);
-    if (!l_filename) {
-        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_GDB_IMPORT_REQUIRES_PARAMETER_FILENAME, 
-                                                        "gdb_import requires parameter 'filename'");
+    dap_cli_server_cmd_find_option_val(a_argv, 1, a_argc, "filename", &l_filename);
+    if (!l_filename || !*l_filename || strpbrk(l_filename, "/\\:")) {
+        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_GDB_IMPORT_REQUIRES_PARAMETER_FILENAME,
+                              "gdb_import requires a filename without directory components");
         return -DAP_CHAIN_NODE_CLI_COM_GDB_IMPORT_REQUIRES_PARAMETER_FILENAME;
     }
     const char *l_gdb_path = dap_config_get_item_str(g_config, "global_db", "path");
     if (!l_gdb_path) {
-        log_it(L_ERROR, "Can't find gdb path in config file");
-        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_GDB_IMPORT_CANT_FIND_GDB_PATH_ERR, 
-                                                        "Can't find gdb path in the config file");
+        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_GDB_IMPORT_CANT_FIND_GDB_PATH_ERR,
+                              "Can't find gdb path in the config file");
         return -DAP_CHAIN_NODE_CLI_COM_GDB_IMPORT_CANT_FIND_GDB_PATH_ERR;
     }
     char l_path[MAX_PATH + 1];
-    snprintf(l_path, sizeof(l_path), "%s/%s.json", l_gdb_path, l_filename);
-    struct json_object *l_json = json_object_from_file(l_path);
-    if (!l_json) {
-#if JSON_C_MINOR_VERSION<15
-        log_it(L_CRITICAL, "Import error occured: code %d", errno);
-        dap_cli_server_cmd_set_reply_text(a_str_reply, "Import error occured: code %d",errno);
-#else
-        log_it(L_CRITICAL, "Import error occured: %s", json_util_get_last_err());
-        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_GENERAL_ERR, 
-                                                        "%s", json_util_get_last_err());
-#endif
+    int l_len = snprintf(l_path, sizeof(l_path), "%s/%s.json", l_gdb_path, l_filename);
+    if (l_len < 0 || (size_t)l_len >= sizeof(l_path)) {
+        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_GENERAL_ERR, "GDB import path is too long");
         return -1;
     }
+    json_object *l_json = s_gdb_import_read(l_path);
+    if (!json_object_is_type(l_json, json_type_array)) {
+        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_GENERAL_ERR,
+                              "GDB import requires a readable JSON array of groups");
+        json_object_put(l_json);
+        return -1;
+    }
+    bool l_import_failed = false;
     for (size_t i = 0, l_groups_count = json_object_array_length(l_json); i < l_groups_count; ++i) {
-        struct json_object *l_group_obj = json_object_array_get_idx(l_json, i);
-        if (!l_group_obj) {
-            continue;
+        if (!s_gdb_import_group(json_object_array_get_idx(l_json, i))) {
+            log_it(L_ERROR, "GDB import rejected group entry %zu", i + 1);
+            l_import_failed = true;
         }
-        struct json_object *l_json_group_name = json_object_object_get(l_group_obj, "group");
-        const char *l_group_name = json_object_get_string(l_json_group_name);
-        // proc group name
-        log_it(L_INFO, "Group %zu: %s", i, l_group_name);
-        struct json_object *l_json_records = json_object_object_get(l_group_obj, "records");
-        size_t l_records_count = json_object_array_length(l_json_records);
-        dap_store_obj_t *l_group_store = DAP_NEW_Z_SIZE(dap_store_obj_t, l_records_count * sizeof(dap_store_obj_t));
-        if(!l_group_store) {
-            log_it(L_CRITICAL, "%s", c_error_memory_alloc);
-            return -1;
-        }
-        for (size_t j = 0; j < l_records_count; ++j) {
-            struct json_object *l_record, *l_key, *l_value, *l_value_len, *l_ts;
-            l_record = json_object_array_get_idx(l_json_records, j);
-            l_key       = json_object_object_get(l_record, "key");
-            l_value     = json_object_object_get(l_record, "value");
-            size_t l_record_size = json_object_object_length(l_record);
-            l_value_len = json_object_object_get(l_record, "value_len");
-            l_ts        = json_object_object_get(l_record, "timestamp");
-            l_group_store[j].key    = dap_strdup(json_object_get_string(l_key));
-            if(!l_group_store[j].key) {
-                log_it(L_CRITICAL, "%s", c_error_memory_alloc);
-                l_records_count = j;
-                break;
-            }
-            l_group_store[j].group  = dap_strdup(l_group_name);
-            if(!l_group_store[j].group) {
-                log_it(L_CRITICAL, "%s", c_error_memory_alloc);
-                l_records_count = j;
-                break;
-            }
-            dap_nanotime_t l_temp = json_object_get_int64(l_ts);
-            l_group_store[j].timestamp = l_temp >> 32 ? l_temp : dap_nanotime_from_sec(l_temp);  // possibly legacy record
-            l_group_store[j].value_len = (uint64_t)json_object_get_int64(l_value_len);
-
-            const char *l_value_str = json_object_get_string(l_value);
-            char *l_val = DAP_NEW_Z_SIZE(char, l_group_store[j].value_len);
-            if(!l_val) {
-                log_it(L_CRITICAL, "%s", c_error_memory_alloc);
-                l_records_count = j;
-                break;
-            }
-            dap_enc_base64_decode(l_value_str, strlen(l_value_str), l_val, DAP_ENC_DATA_TYPE_B64);
-            l_group_store[j].value  = (uint8_t*)l_val;
-            if (l_record_size > 5) {
-                json_object *l_jobj_crc = json_object_object_get(l_record, "crc");
-                json_object *l_jobj_sign = json_object_object_get(l_record, "sign");
-                json_object *l_jobj_flags = json_object_object_get(l_record, "flags");
-                uint8_t l_flags = (uint8_t)json_object_get_uint64(l_jobj_flags);
-                uint64_t l_crc = json_object_get_uint64(l_jobj_crc);
-                const char *l_sign_str = json_object_get_string(l_jobj_sign);
-                int l_len = dap_strlen(l_sign_str);
-                dap_sign_t *l_sign = DAP_NEW_Z_SIZE(dap_sign_t, DAP_ENC_BASE64_DECODE_SIZE(l_len) + 1);
-                size_t l_sign_decree_size = dap_enc_base64_decode(l_sign_str, l_len, l_sign, DAP_ENC_DATA_TYPE_B64);
-                if (dap_sign_get_size(l_sign) != l_sign_decree_size) {
-                    log_it(L_ERROR, "Can't reade signature from record with key %s", l_group_store[j].key);
-                }
-                l_group_store[j].sign = l_sign;
-                l_group_store[j].flags = l_flags;
-                l_group_store[j].crc = l_crc;
-            } else {
-                //Loading old record
-                dap_cert_t *l_cert_record = dap_cert_find_by_name(DAP_STREAM_NODE_ADDR_CERT_NAME);
-                l_group_store[j].sign = dap_store_obj_sign(&l_group_store[j], l_cert_record->enc_key, &l_group_store[j].crc);
-            }
-        }
-        if (dap_global_db_driver_apply(l_group_store, l_records_count)) {
-            log_it(L_CRITICAL, "An error occured on importing group %s...", l_group_name);
-        } else {
-            log_it(L_INFO, "Imported %zu records of group %s", l_records_count, l_group_name);
-        }
-        dap_store_obj_free(l_group_store, l_records_count);
     }
     json_object_put(l_json);
+    if (l_import_failed) {
+        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_GENERAL_ERR,
+                              "GDB import finished with errors, see the node log");
+        return -1;
+    }
     return 0;
 }
 

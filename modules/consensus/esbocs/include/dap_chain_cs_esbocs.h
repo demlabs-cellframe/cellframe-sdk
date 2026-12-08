@@ -240,8 +240,12 @@ typedef struct dap_chain_esbocs_session {
     dap_chain_node_addr_t my_addr;
     uint8_t state, old_state;
     uint8_t sync_backoff_level;
-    bool cs_timer, round_fast_forward, sync_failed, new_round_enqueued, is_actual_hash;
-    atomic_bool stopping;
+    bool round_fast_forward, sync_failed, round_setup_in_progress, is_actual_hash;
+    bool committee_retry_fast_forward;
+    dap_time_t committee_retry_at;
+    // Zero is stopped; the low bit records first successful timer delivery.
+    atomic_uint_fast64_t timer_generation;
+    atomic_bool timer_eligible, stopping;
     atomic_uint_fast32_t inflight_callbacks;
     atomic_uint_fast32_t pending_mempool_count;
     atomic_bool mempool_wakeup_enqueued;
@@ -292,9 +296,9 @@ typedef enum s_com_esbocs_err{
 #define DAP_CHAIN_ESBOCS(a) ((dap_chain_esbocs_t *)(a)->_inheritor)
 
 typedef enum dap_chain_block_autocollect_type {
-    DAP_CHAIN_BLOCK_COLLECT_BOTH,
-    DAP_CHAIN_BLOCK_COLLECT_FEES,
-    DAP_CHAIN_BLOCK_COLLECT_REWARDS
+    DAP_CHAIN_BLOCK_COLLECT_BOTH = 0,
+    DAP_CHAIN_BLOCK_COLLECT_FEES = 1,
+    DAP_CHAIN_BLOCK_COLLECT_REWARDS = 2
 } dap_chain_block_autocollect_type_t;
 
 int dap_chain_cs_esbocs_init();
@@ -307,9 +311,11 @@ void dap_chain_esbocs_start_timer(dap_chain_net_id_t a_net_id);
 dap_pkey_t *dap_chain_esbocs_get_sign_pkey(dap_chain_net_id_t a_net_id);
 uint256_t dap_chain_esbocs_get_fee(dap_chain_net_id_t a_net_id);
 bool dap_chain_esbocs_get_autocollect_status(dap_chain_net_id_t a_net_id);
-void dap_chain_esbocs_add_block_collect(dap_chain_block_cache_t *a_block_cache,
-                                        dap_chain_esbocs_block_collect_t *a_block_collect_params,
-                                        dap_chain_block_autocollect_type_t a_type);
+// Store eligible candidates; return a mask of the stored FEE/REWARD types, or -1 on a storage/read failure.
+int dap_chain_esbocs_add_block_collect(dap_chain_block_cache_t *a_block_cache,
+                                       dap_chain_esbocs_block_collect_t *a_block_collect_params,
+                                       dap_chain_block_autocollect_type_t a_type);
+void dap_chain_esbocs_run_block_collect(dap_chain_esbocs_block_collect_t *a_block_collect_params);
 bool dap_chain_esbocs_add_validator_to_clusters(dap_chain_net_id_t a_net_id, dap_stream_node_addr_t *a_validator_addr);
 bool dap_chain_esbocs_remove_validator_from_clusters(dap_chain_net_id_t a_net_id, dap_stream_node_addr_t *a_validator_addr);
 
