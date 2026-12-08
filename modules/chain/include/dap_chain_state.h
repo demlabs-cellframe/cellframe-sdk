@@ -100,7 +100,7 @@ typedef struct dap_chain_state_scan {
     dap_chain_state_hdr_t header;   // tip and record count adjusted to complete records on disk
     dap_chain_state_rec_t first, last;
     dap_chain_state_rec_t anchor;
-    uint64_t anchor_count, anchor_crc;
+    uint64_t anchor_count, anchor_crc, records_crc;
     struct stat identity;          // file inspected; checked again before adopting the writer
 } dap_chain_state_scan_t;
 
@@ -129,8 +129,8 @@ void dap_chain_state_note_block(dap_chain_state_t *a_state, uint64_t a_num, uint
                                 const dap_chain_hash_fast_t *a_prev_hash, bool a_index_record,
                                 uint32_t a_datum_count);
 
-// Forces a header write (a_sync also fsyncs and trims). Returns 0 on success,
-// -2 when the chain has not opened its index yet.
+// Forces a header write (a_sync also syncs to disk). Returns 0 on success,
+// -2 when no writer is open or the write fails.
 int dap_chain_state_flush(dap_chain_state_t *a_state, bool a_sync);
 
 // Stops writing and drops the derived index. Only an explicit operator request

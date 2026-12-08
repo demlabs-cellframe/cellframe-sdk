@@ -405,17 +405,17 @@ dap_chain_t *dap_chain_load_from_cfg(const char *a_chain_net_name, dap_chain_net
     if ( dap_config_get_item_str_default(a_cfg, "files", "storage_dir", NULL) )
     {
         DAP_CHAIN_PVT(l_chain)->file_storage_dir = dap_config_get_item_path( a_cfg, "files", "storage_dir" );
-        if (!dap_dir_test(DAP_CHAIN_PVT(l_chain)->file_storage_dir))
-            dap_mkdir_with_parents(DAP_CHAIN_PVT(l_chain)->file_storage_dir);
+        const char *l_storage = DAP_CHAIN_PVT(l_chain)->file_storage_dir;
+        if (l_storage && !dap_dir_test(l_storage))
+            dap_mkdir_with_parents(l_storage);
+        if (!l_storage || !*l_storage || (!l_chain->cells
+                && !dap_chain_cell_create_fill(l_chain, l_chain->active_cell_id))) {
+            // A configured canonical cell that cannot be opened is not an empty chain.
+            dap_chain_delete(l_chain);
+            return NULL;
+        }
     } else
         log_it (L_INFO, "Not set file storage path, will not stored in files");
-
-    if (DAP_CHAIN_PVT(l_chain)->file_storage_dir && !l_chain->cells
-            && !dap_chain_cell_create_fill(l_chain, (dap_chain_cell_id_t){ .uint64 = 0 })) {
-        // A configured canonical cell that cannot be opened is not an empty chain.
-        dap_chain_delete(l_chain);
-        return NULL;
-    }
     l_chain->config = a_cfg;
     l_chain->load_priority = dap_config_get_item_uint16_default(a_cfg, "chain", "load_priority", 100);
 
@@ -575,13 +575,30 @@ int dap_chain_load_all(dap_chain_t *a_chain)
     for (struct dirent *l_dir_entry = readdir(l_dir); l_dir_entry != NULL; l_dir_entry = readdir(l_dir)) {
         const char * l_filename = l_dir_entry->d_name;
         const char l_suffix[] = ".dchaincell";
-        size_t l_suffix_len = strlen(l_suffix);
-        if (!strncmp(l_filename + strlen(l_filename) - l_suffix_len, l_suffix, l_suffix_len)) {
+        size_t l_suffix_len = sizeof(l_suffix) - 1, l_filename_len = strlen(l_filename);
+        if (l_filename_len > l_suffix_len && !strcmp(l_filename + l_filename_len - l_suffix_len, l_suffix)) {
             uint64_t l_cell_id_uint64 = 0;
-            sscanf(l_filename, "%"DAP_UINT64_FORMAT_x".dchaincell", &l_cell_id_uint64);
+            size_t l_id_len = l_filename_len - l_suffix_len;
+            for (size_t i = 0; i < l_id_len; ++i) {
+                const char l_digit = l_filename[i];
+                if (l_id_len > 16 || (!i && l_id_len > 1 && l_digit == '0')
+                        || !((l_digit >= '0' && l_digit <= '9') || (l_digit >= 'a' && l_digit <= 'f'))) {
+                    log_it(L_ERROR, "Invalid canonical cell name %s", l_filename);
+                    l_ret = -1;
+                    break;
+                }
+                l_cell_id_uint64 = (l_cell_id_uint64 << 4)
+                        | (unsigned)(l_digit <= '9' ? l_digit - '0' : l_digit - 'a' + 10);
+            }
+            if (l_ret)
+                break;
             dap_chain_cell_t *l_cell = dap_chain_cell_create_fill(a_chain, (dap_chain_cell_id_t){ .uint64 = l_cell_id_uint64 });
             dap_timerfd_t* l_download_notify_timer = dap_timerfd_start(5000, (dap_timerfd_callback_t)download_notify_callback, a_chain);
-            l_ret += dap_chain_cell_load(a_chain, l_cell);
+            l_ret = dap_chain_cell_load(a_chain, l_cell);
+            if (l_download_notify_timer)
+                dap_timerfd_delete_mt(l_download_notify_timer->worker, l_download_notify_timer->esocket_uuid);
+            if (l_ret)
+                break;  // never reorder or publish a cell that failed to load
             if ( DAP_CHAIN_PVT(a_chain)->need_reorder ) {
 #ifdef DAP_OS_WINDOWS
                 strcat(l_cell->file_storage_path, ".new");
@@ -600,7 +617,6 @@ int dap_chain_load_all(dap_chain_t *a_chain)
                 DAP_DELETE(l_filename_backup);
 #endif
             }
-            dap_timerfd_delete_mt(l_download_notify_timer->worker, l_download_notify_timer->esocket_uuid);
             download_notify_callback(a_chain);
         }
     }

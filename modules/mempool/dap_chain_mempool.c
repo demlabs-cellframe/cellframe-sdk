@@ -907,125 +907,225 @@ char *dap_chain_mempool_tx_create_extended(dap_chain_t *a_chain, dap_enc_key_t *
  *
  * return hash_tx Ok, NULL Error
  */
-char *dap_chain_mempool_tx_reward_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t *a_sign_key,
-                                         dap_chain_addr_t *a_addr_to, dap_list_t *a_block_list,
-                                         uint256_t a_value_fee, const char *a_hash_out_type)
+typedef struct s_collect_candidate {
+    dap_hash_fast_t hash;
+    bool pending;
+} s_collect_candidate_t;
+
+static int s_collect_candidate_cmp(const void *a_left, const void *a_right)
 {
-    dap_return_val_if_fail(a_blocks && a_sign_key && a_addr_to && a_block_list, NULL);
+    return memcmp(&((const s_collect_candidate_t *)a_left)->hash,
+                  &((const s_collect_candidate_t *)a_right)->hash, sizeof(dap_hash_fast_t));
+}
+
+// Read pending rewards from the existing mempool. A reward is identified by
+// (block hash, first transaction signer's pkey hash), not by its destination.
+static bool s_collect_mark_pending_rewards(dap_chain_t *a_chain, const dap_hash_fast_t *a_signer,
+        s_collect_candidate_t *a_candidates, size_t a_count)
+{
+    char *l_group = dap_chain_net_get_gdb_group_mempool_new(a_chain);
+    if (!l_group)
+        return false;
+    size_t l_count = 0;
+    dap_global_db_obj_t *l_objs = dap_global_db_get_all_sync(l_group, &l_count);
+    DAP_DELETE(l_group);
+    if (!l_objs && l_count)
+        return false;
+    for (size_t i = 0; i < l_count; i++) {
+        dap_chain_datum_t *l_datum = (dap_chain_datum_t *)l_objs[i].value;
+        if (!l_datum || l_objs[i].value_len < sizeof(*l_datum) + sizeof(dap_chain_datum_tx_t) ||
+            l_datum->header.type_id != DAP_CHAIN_DATUM_TX ||
+            l_datum->header.data_size != l_objs[i].value_len - sizeof(*l_datum))
+            continue;
+        dap_chain_datum_tx_t *l_tx = (dap_chain_datum_tx_t *)l_datum->data;
+        if (l_tx->header.tx_items_size != l_datum->header.data_size - sizeof(*l_tx))
+            continue;
+        size_t l_remaining = l_tx->header.tx_items_size;
+        bool l_matches = false, l_first_sign_seen = false;
+        dap_hash_fast_t l_signer = {};
+        for (byte_t *l_item = l_tx->tx_items; l_remaining; ) {
+            // The generic receipt parser needs its fixed header before it can read the size.
+            if ((*l_item == TX_ITEM_TYPE_RECEIPT && l_remaining < sizeof(dap_chain_datum_tx_receipt_t)) ||
+                (*l_item == TX_ITEM_TYPE_RECEIPT_OLD && l_remaining < sizeof(dap_chain_datum_tx_receipt_old_t)))
+                break;
+            size_t l_size = dap_chain_datum_item_tx_get_size(l_item, l_remaining);
+            if (!l_size)
+                break;
+            if (*l_item == TX_ITEM_TYPE_IN_REWARD) {
+                s_collect_candidate_t l_key = { .hash = ((dap_chain_tx_in_reward_t *)l_item)->block_hash };
+                if (bsearch(&l_key, a_candidates, a_count, sizeof(l_key), s_collect_candidate_cmp))
+                    l_matches = true;
+            } else if (*l_item == TX_ITEM_TYPE_SIG && !l_first_sign_seen) {
+                l_first_sign_seen = true;
+                dap_chain_tx_sig_t *l_sig_item = (dap_chain_tx_sig_t *)l_item;
+                if (!dap_sign_get_pkey_hash_sized(dap_chain_datum_tx_item_sign_get_sig(l_sig_item),
+                                                 &l_signer, l_sig_item->header.sig_size))
+                    break;
+            }
+            l_remaining -= l_size;
+            l_item += l_size;
+        }
+        if (l_remaining || !l_matches || !l_first_sign_seen ||
+            !dap_hash_fast_compare(&l_signer, a_signer) || dap_chain_datum_tx_verify_sign(l_tx, 0))
+            continue;
+        TX_ITEM_ITER_TX_SCOPED(l_item, l_size, l_tx) {
+            if (*l_item != TX_ITEM_TYPE_IN_REWARD)
+                continue;
+            s_collect_candidate_t l_key = { .hash = ((dap_chain_tx_in_reward_t *)l_item)->block_hash };
+            s_collect_candidate_t *l_candidate = bsearch(&l_key, a_candidates, a_count, sizeof(l_key), s_collect_candidate_cmp);
+            if (l_candidate)
+                l_candidate->pending = true;
+        }
+    }
+    dap_global_db_objs_delete(l_objs, l_count);
+    return true;
+}
+
+static bool s_collect_fee_inputs(dap_chain_datum_tx_t **a_tx, dap_ledger_t *a_ledger,
+        dap_chain_block_cache_t *a_block, dap_pkey_t *a_pkey, uint256_t *a_value)
+{
+    if (!a_block)
+        return true;
+    dap_sign_t *l_sign = dap_chain_block_sign_get(a_block->block, a_block->block_size, 0);
+    if (!l_sign || !dap_pkey_compare_with_sign(a_pkey, l_sign))
+        return true;
+    uint256_t l_block_value = {};
+    dap_list_t *l_outs = dap_chain_block_get_list_tx_cond_outs_with_val(a_ledger, a_block, &l_block_value);
+    bool l_ok = true;
+    for (dap_list_t *it = l_outs; it; it = it->next) {
+        dap_chain_tx_used_out_item_t *l_out = it->data;
+        if (dap_chain_mempool_out_is_used(a_ledger->net, &l_out->tx_hash_fast, l_out->num_idx_out))
+            continue;
+        if (dap_chain_datum_tx_add_in_cond_item(a_tx, &l_out->tx_hash_fast, l_out->num_idx_out, 0) != 1 ||
+            SUM_256_256(*a_value, l_out->value, a_value)) {
+            l_ok = false;
+            break;
+        }
+    }
+    dap_list_free_full(l_outs, NULL);
+    return l_ok;
+}
+
+static char *s_collect_tx_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t *a_key,
+        const dap_chain_addr_t *a_addr_to, dap_list_t *a_block_list, uint256_t a_value_fee,
+        const char *a_hash_out_type, bool a_fees, size_t a_min_blocks, uint256_t a_min_value)
+{
+    // Serialize local manual/automatic collectors through the pending check and insertion.
+    static pthread_mutex_t s_collect_lock = PTHREAD_MUTEX_INITIALIZER;
+    dap_return_val_if_fail(a_blocks && a_key && a_addr_to && a_block_list, NULL);
     dap_chain_t *l_chain = a_blocks->chain;
-    //add tx
-    dap_chain_datum_tx_t *l_tx = dap_chain_datum_tx_create();
-    if (!l_tx) {
-        log_it(L_ERROR, "Can't create datum tx");
+    dap_chain_net_t *l_net = dap_chain_net_by_id(l_chain->net_id);
+    if (!l_net || !l_net->pub.ledger || (!a_fees && !l_chain->callback_calc_reward) ||
+        a_addr_to->net_id.uint64 != l_chain->net_id.uint64 || dap_chain_addr_check_sum(a_addr_to) ||
+        dap_chain_addr_is_blank(a_addr_to))
         return NULL;
-    }
-    dap_pkey_t *l_sign_pkey = dap_pkey_from_enc_key(a_sign_key);
-    if (!l_sign_pkey) {
-        log_it(L_ERROR, "Can't serialize public key of sign certificate");
-        dap_chain_datum_tx_delete(l_tx);
+    size_t l_count = dap_list_length(a_block_list), l_unique = 0;
+    s_collect_candidate_t *l_candidates = DAP_NEW_Z_COUNT(s_collect_candidate_t, l_count);
+    if (!l_candidates)
         return NULL;
-    }
-    dap_hash_fast_t l_sign_pkey_hash;
-    dap_pkey_get_hash(l_sign_pkey, &l_sign_pkey_hash);
+    for (dap_list_t *it = a_block_list; it; it = it->next)
+        if (it->data)
+            l_candidates[l_unique++].hash = *(dap_hash_fast_t *)it->data;
+    qsort(l_candidates, l_unique, sizeof(*l_candidates), s_collect_candidate_cmp);
+    l_count = 0;
+    for (size_t i = 0; i < l_unique; i++)
+        if (!l_count || s_collect_candidate_cmp(l_candidates + i, l_candidates + l_count - 1))
+            l_candidates[l_count++] = l_candidates[i];
+    dap_pkey_t *l_pkey = dap_pkey_from_enc_key(a_key);
+    dap_hash_fast_t l_signer;
+    dap_chain_datum_tx_t *l_tx = NULL;
+    char *l_ret = NULL;
+    if (l_count < a_min_blocks || !dap_pkey_get_hash(l_pkey, &l_signer))
+        goto done;
+
+    pthread_mutex_lock(&s_collect_lock);
+    if (!a_fees && !s_collect_mark_pending_rewards(l_chain, &l_signer, l_candidates, l_count))
+        goto unlock;
+    if (!(l_tx = dap_chain_datum_tx_create()))
+        goto unlock;
+    dap_ledger_t *l_ledger = l_net->pub.ledger;
+    const char *l_ticker = l_net->pub.native_ticker;
     uint256_t l_value_out = uint256_0;
-    dap_ledger_t *l_ledger = dap_chain_net_by_id(l_chain->net_id)->pub.ledger;
-    for (dap_list_t *it = a_block_list; it; it = it->next) {
-        dap_hash_fast_t *l_block_hash = it->data;
-        uint256_t l_reward_value = l_chain->callback_calc_reward(l_chain, l_block_hash, l_sign_pkey);
-        if (IS_ZERO_256(l_reward_value)) {
-            char l_block_hash_str[DAP_HASH_FAST_STR_SIZE];
-            dap_hash_fast_to_str(l_block_hash, l_block_hash_str, DAP_HASH_FAST_STR_SIZE);
-            log_it(L_WARNING, "Block %s signatures does not match certificate key", l_block_hash_str);
-            continue;
+    size_t l_blocks_used = 0;
+    for (size_t i = 0; i < l_count; i++) {
+        dap_hash_fast_t *l_hash = &l_candidates[i].hash;
+        uint256_t l_value = uint256_0;
+        if (a_fees) {
+            if (!s_collect_fee_inputs(&l_tx, l_ledger, dap_chain_block_cache_get_by_hash(a_blocks, l_hash), l_pkey, &l_value))
+                goto unlock;
+        } else {
+            if (l_candidates[i].pending || dap_ledger_is_used_reward(l_ledger, l_hash, &l_signer))
+                continue;
+            l_value = l_chain->callback_calc_reward(l_chain, l_hash, l_pkey);
+            if (!IS_ZERO_256(l_value) && dap_chain_datum_tx_add_in_reward_item(&l_tx, l_hash) != 1)
+                goto unlock;
         }
-        if (dap_ledger_is_used_reward(l_ledger, l_block_hash, &l_sign_pkey_hash)) {
-            char l_block_hash_str[DAP_HASH_FAST_STR_SIZE];
-            dap_hash_fast_to_str(l_block_hash, l_block_hash_str, DAP_HASH_FAST_STR_SIZE);
-            char l_sign_pkey_hash_str[DAP_HASH_FAST_STR_SIZE];
-            dap_hash_fast_to_str(&l_sign_pkey_hash, l_sign_pkey_hash_str, DAP_HASH_FAST_STR_SIZE);
-            log_it(L_WARNING, "Block %s reward is already collected by signer %s", l_block_hash_str, l_sign_pkey_hash_str);
+        if (IS_ZERO_256(l_value))
             continue;
-        }
-        //add 'in_reward' items
-        if (dap_chain_datum_tx_add_in_reward_item(&l_tx, l_block_hash) != 1) {
-            log_it(L_ERROR, "Can't create in_reward item for reward collect TX");
-            continue;
-        }
-        SUM_256_256(l_value_out, l_reward_value, &l_value_out);
+        l_blocks_used++;
+        if (SUM_256_256(l_value_out, l_value, &l_value_out))
+            goto unlock;
     }
-    DAP_DELETE(l_sign_pkey);
+    if (l_blocks_used < a_min_blocks || compare256(l_value_out, a_min_value) < 0)
+        goto unlock;
 
-    if (dap_chain_datum_tx_get_size(l_tx) == sizeof(dap_chain_datum_tx_t)) {
-        // tx is empty, no valid inputs
-        dap_chain_datum_tx_delete(l_tx);
-        return NULL;
-    }
-
-    uint256_t l_net_fee = uint256_0, l_total_fee = uint256_0;
+    uint256_t l_net_fee = uint256_0, l_total_fee = a_value_fee;
     dap_chain_addr_t l_addr_fee = c_dap_chain_addr_blank;
-    bool l_net_fee_used = dap_chain_net_tx_get_fee(l_chain->net_id, &l_net_fee, &l_addr_fee);
-    // Network fee
-    if (l_net_fee_used) {
-        if (dap_chain_datum_tx_add_out_ext_item(&l_tx, &l_addr_fee, l_net_fee,l_ledger->net->pub.native_ticker) == 1)
-            SUM_256_256(l_total_fee, l_net_fee, &l_total_fee);
-        else {
-            log_it(L_WARNING, "Can't create network fee out item for reward collect TX");
-            dap_chain_datum_tx_delete(l_tx);
-            return NULL;
-        }
-    }
-    // Validator's fee
-    if (!IS_ZERO_256(a_value_fee)) {
-        if (dap_chain_datum_tx_add_fee_item(&l_tx, a_value_fee) == 1)
-            SUM_256_256(l_total_fee, a_value_fee, &l_total_fee);
-        else {
-            log_it(L_WARNING, "Can't create validator fee out item for reward collect TX");
-            dap_chain_datum_tx_delete(l_tx);
-            return NULL;
-        }
-    }
-    if (SUBTRACT_256_256(l_value_out, l_total_fee, &l_value_out)) {
-        log_it(L_WARNING, "The transaction fee is greater than the sum of the block sign rewards");
-        dap_chain_datum_tx_delete(l_tx);
-        return NULL;
-    }
-    // Check and apply sovereign tax for this key
-    uint256_t l_value_tax = {};
-    dap_chain_net_srv_stake_item_t *l_key_item = dap_chain_net_srv_stake_check_pkey_hash(l_chain->net_id, &l_sign_pkey_hash);
-    if (l_key_item && !IS_ZERO_256(l_key_item->sovereign_tax) &&
-                !dap_chain_addr_is_blank(&l_key_item->sovereign_addr)) {
+    if (dap_chain_net_tx_get_fee(l_chain->net_id, &l_net_fee, &l_addr_fee) &&
+        (SUM_256_256(l_total_fee, l_net_fee, &l_total_fee) ||
+         dap_chain_datum_tx_add_out_ext_item(&l_tx, &l_addr_fee, l_net_fee, l_ticker) != 1))
+        goto unlock;
+    if ((!IS_ZERO_256(a_value_fee) && dap_chain_datum_tx_add_fee_item(&l_tx, a_value_fee) != 1) ||
+        (a_fees && compare256(l_value_out, l_total_fee) <= 0) ||
+        SUBTRACT_256_256(l_value_out, l_total_fee, &l_value_out))
+        goto unlock;
+
+    uint256_t l_value_tax = uint256_0;
+    dap_chain_net_srv_stake_item_t *l_key_item = dap_chain_net_srv_stake_check_pkey_hash(l_chain->net_id, &l_signer);
+    if (l_key_item && !IS_ZERO_256(l_key_item->sovereign_tax) && !dap_chain_addr_is_blank(&l_key_item->sovereign_addr)) {
         MULT_256_COIN(l_value_out, l_key_item->sovereign_tax, &l_value_tax);
-        if (compare256(l_value_tax, l_value_out) < 1)
+        if (compare256(l_value_tax, l_value_out) <= 0)
             SUBTRACT_256_256(l_value_out, l_value_tax, &l_value_out);
     }
-    //add 'out' items
-    if (!IS_ZERO_256(l_value_out)) {
-        if (dap_chain_datum_tx_add_out_ext_item(&l_tx, a_addr_to, l_value_out, l_ledger->net->pub.native_ticker) != 1) {
-            dap_chain_datum_tx_delete(l_tx);
-            log_it(L_WARNING, "Can't create out item in transaction fee");
-            return NULL;
-        }
-    }
-    if (!IS_ZERO_256(l_value_tax)) {
-        if (dap_chain_datum_tx_add_out_ext_item(&l_tx, &l_key_item->sovereign_addr, l_value_tax, l_ledger->net->pub.native_ticker) != 1) {
-            dap_chain_datum_tx_delete(l_tx);
-            log_it(L_WARNING, "Can't create out item in transaction fee");
-            return NULL;
-        }
-    }
-    // add 'sign' item
-    if(dap_chain_datum_tx_add_sign_item(&l_tx, a_sign_key) != 1) {
-        dap_chain_datum_tx_delete(l_tx);
-        log_it(L_WARNING, "Can't sign item in transaction fee");
-        return NULL;
-    }
+    if ((!IS_ZERO_256(l_value_out) && dap_chain_datum_tx_add_out_ext_item(&l_tx, a_addr_to, l_value_out, l_ticker) != 1) ||
+        (!IS_ZERO_256(l_value_tax) && dap_chain_datum_tx_add_out_ext_item(&l_tx, &l_key_item->sovereign_addr, l_value_tax, l_ticker) != 1) ||
+        dap_chain_datum_tx_add_sign_item(&l_tx, a_key) != 1)
+        goto unlock;
 
     size_t l_tx_size = dap_chain_datum_tx_get_size(l_tx);
+    dap_hash_fast_t l_tx_hash;
+    dap_hash_fast(l_tx, l_tx_size, &l_tx_hash);
+    int l_check = dap_ledger_tx_add_check(l_ledger, l_tx, l_tx_size, &l_tx_hash);
+    if (l_check) {
+        log_it(L_WARNING, "%s collection not submitted: ledger check failed (%d)", a_fees ? "Fee" : "Reward", l_check);
+        goto unlock;
+    }
     dap_chain_datum_t *l_datum = dap_chain_datum_create(DAP_CHAIN_DATUM_TX, l_tx, l_tx_size);
-    DAP_DELETE(l_tx);
-    char *l_ret = dap_chain_mempool_datum_add(l_datum, l_chain, a_hash_out_type);
-    DAP_DELETE(l_datum);
+    if (l_datum) {
+        l_ret = dap_chain_mempool_datum_add(l_datum, l_chain, a_hash_out_type);
+        DAP_DELETE(l_datum);
+    }
+unlock:
+    pthread_mutex_unlock(&s_collect_lock);
+done:
+    dap_chain_datum_tx_delete(l_tx);
+    DAP_DEL_MULTY(l_pkey, l_candidates);
     return l_ret;
+}
+
+char *dap_chain_mempool_tx_reward_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t *a_sign_key,
+        dap_chain_addr_t *a_addr_to, dap_list_t *a_block_list, uint256_t a_value_fee, const char *a_hash_out_type)
+{
+    return s_collect_tx_create(a_blocks, a_sign_key, a_addr_to, a_block_list, a_value_fee,
+                               a_hash_out_type, false, 1, uint256_0);
+}
+
+char *dap_chain_mempool_tx_collect_auto(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t *a_sign_key,
+        const dap_chain_addr_t *a_addr_to, dap_list_t *a_block_list, uint256_t a_value_fee,
+        bool a_fees, size_t a_min_blocks, uint256_t a_min_value)
+{
+    return s_collect_tx_create(a_blocks, a_sign_key, a_addr_to, a_block_list, a_value_fee,
+                               "hex", a_fees, a_min_blocks, a_min_value);
 }
 
 /**

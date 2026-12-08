@@ -249,6 +249,15 @@ set_tests_properties(chain_state_kv_uaf PROPERTIES
     LABELS "unit;state;regression"
 )
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(chain_storage_unit_test chain_storage_unit_test.c)
+    target_include_directories(chain_storage_unit_test PRIVATE ${CELLFRAME_TEST_INCLUDES})
+    target_link_libraries(chain_storage_unit_test dap_test dap_core dap_crypto
+        dap_chain_common dap_chain -Wl,--start-group ${ORDER_SIGNATURE_ARCHIVES} -Wl,--end-group)
+    add_test(NAME chain_storage_unit COMMAND chain_storage_unit_test)
+    set_tests_properties(chain_storage_unit PROPERTIES TIMEOUT 60 LABELS "unit;state;regression")
+endif()
+
 # Stake delegation duplicate guard vs replay: the guard is a live-operation
 # check keyed off dap_chain_net_is_replay(); this test pins that it rejects
 # duplicates in ONLINE, yields in LOADING/SYNC_CHAINS, and that the hard

@@ -138,12 +138,10 @@ int dap_chain_cs_blocks_replay_retry(dap_chain_t *a_chain);
 int dap_chain_cs_blocks_compact_forks(dap_chain_t *a_chain, char *a_out, size_t a_out_size);
 // Runs at chain load start when `block compact` left a request next to the data.
 void dap_chain_cs_blocks_compact_on_request(dap_chain_t *a_chain);
-// Startup self-repair: a sidecar the file's own validation rejects (torn,
-// non-consecutive, foreign net/cell - the shape left behind by interrupted or
-// forked walks, which sends every later start into a walk that stops at the
-// damage boundary) is set aside as .quarantined-<ts> before the loaders start,
-// so the scan rebuilds the index. Healthy or absent sidecars are untouched.
-void dap_chain_cs_blocks_quarantine_bad_sidecar(dap_chain_t *a_chain);
+// Before applying a ledger snapshot, validate the sidecar against its anchor
+// and retain the unpublished block cache for the cell loader to consume.
+int dap_chain_cs_blocks_stage_sidecar(dap_chain_t *a_chain, uint64_t a_anchor,
+        const dap_chain_hash_fast_t *a_anchor_hash, char *a_reason, size_t a_reason_size);
 // Datum bytes by location (block hash + ordinal), without a chain scan. Returns
 // 0 and a pointer valid for the block cache lifetime; -2 when the block is not
 // in the cache/index (the caller may fall back to reading the cell file).

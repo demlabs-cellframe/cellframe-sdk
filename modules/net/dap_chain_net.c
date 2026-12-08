@@ -1081,12 +1081,6 @@ int dap_chain_net_load_all(void)
     for (dap_chain_net_t *l_cnet = s_nets_by_name; l_cnet; l_cnet = l_cnet->hh.next)
         for (dap_chain_t *l_cchain = l_cnet->pub.chains; l_cchain; l_cchain = l_cchain->next)
             dap_chain_cs_blocks_compact_on_request(l_cchain);
-    // Same pre-load window: a block index its own validation rejects (torn,
-    // non-consecutive, foreign) is set aside so this start rebuilds it instead
-    // of stopping the walk at the damage boundary. Healthy files are untouched.
-    for (dap_chain_net_t *l_cnet2 = s_nets_by_name; l_cnet2; l_cnet2 = l_cnet2->hh.next)
-        for (dap_chain_t *l_cchain2 = l_cnet2->pub.chains; l_cchain2; l_cchain2 = l_cchain2->next)
-            dap_chain_cs_blocks_quarantine_bad_sidecar(l_cchain2);
     pthread_t l_tids[l_nets_count];
     size_t l_started = 0;
     int l_ret = 0;
@@ -2571,8 +2565,10 @@ static void *s_net_load(void *a_arg)
     if (l_replay_ordered)
         for (dap_chain_t *l_retry_chain = l_net->pub.chains; l_retry_chain; l_retry_chain = l_retry_chain->next)
             dap_chain_cs_blocks_replay_retry(l_retry_chain);
-    dap_ledger_load_end(l_net->pub.ledger);
-    
+    l_err_code = dap_ledger_load_end(l_net->pub.ledger);
+    if (l_err_code)
+        goto ret;
+
     // Load fee_addr from main.cfg configuration
     // This ensures fee_addr persists across node restarts and is available for arbitrage transactions
     char l_main_cfg_path[MAX_PATH + 1] = { '\0' };
@@ -4552,6 +4548,15 @@ static void s_sync_timer_rebind_owner_on_owner_cb(void *a_arg)
     DAP_DELETE(l_arg);
 }
 
+static void s_sync_timer_rebind_owner_drop(void *a_arg)
+{
+    sync_owner_rebind_arg_t *l_arg = a_arg;
+    dap_chain_net_t *l_net = dap_chain_net_by_id(l_arg->net_id);
+    if (l_net)
+        s_sync_owner_rebind_clear(PVT(l_net));
+    DAP_DELETE(l_arg);
+}
+
 static bool s_sync_timer_rebind_owner_cb(void *a_arg)
 {
     sync_owner_rebind_arg_t *l_arg = a_arg;
@@ -4575,10 +4580,9 @@ static bool s_sync_timer_rebind_owner_cb(void *a_arg)
         return false;
     }
     l_arg->owner_worker = l_owner_worker;
-    if (dap_worker_exec_callback_on_ex(l_owner_worker, s_sync_timer_rebind_owner_on_owner_cb, l_arg, free)) {
-        s_sync_owner_rebind_clear(l_net_pvt);
-        DAP_DELETE(l_arg);
-    }
+    if (dap_worker_exec_callback_on_ex(l_owner_worker, s_sync_timer_rebind_owner_on_owner_cb, l_arg,
+                                       s_sync_timer_rebind_owner_drop))
+        s_sync_timer_rebind_owner_drop(l_arg);
     return false;
 }
 

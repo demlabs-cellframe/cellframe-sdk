@@ -125,6 +125,32 @@ size_t dap_chain_cell_file_header_size(void)
     return sizeof(dap_chain_cell_file_header_t);
 }
 
+int dap_chain_cell_check_atom(dap_chain_cell_t *a_cell, uint64_t a_offset, uint64_t a_size,
+        const dap_chain_hash_fast_t *a_hash)
+{
+    if (!a_cell || !a_cell->file_storage || !a_hash)
+        return -1;
+    if (a_offset < dap_chain_cell_first_atom_offset() || a_offset > INT64_MAX
+            || !a_size || a_size > DAP_CHAIN_ATOM_MAX_SIZE)
+        return 1;
+    FILE *l_file = a_cell->file_storage;
+    uint64_t l_len;
+    if (fseeko(l_file, (off_t)(a_offset - sizeof(l_len)), SEEK_SET)
+            || fread(&l_len, sizeof(l_len), 1, l_file) != 1)
+        return -1;
+    if (l_len != a_size)
+        return 1;
+    uint8_t *l_body = DAP_NEW_SIZE(uint8_t, (size_t)l_len);
+    if (!l_body)
+        return -1;
+    dap_hash_fast_t l_hash;
+    bool l_read = fread(l_body, 1, (size_t)l_len, l_file) == l_len;
+    if (l_read)
+        dap_hash_fast(l_body, (size_t)l_len, &l_hash);
+    DAP_DELETE(l_body);
+    return l_read ? !dap_hash_fast_compare(&l_hash, a_hash) : -1;
+}
+
 #ifdef DAP_OS_WINDOWS
 typedef NTSTATUS (*pfn_NtCreateSection)(
     OUT PHANDLE SectionHandle, IN ACCESS_MASK DesiredAccess,
@@ -654,14 +680,19 @@ dap_chain_cell_t * dap_chain_cell_create_fill(dap_chain_t * a_chain, dap_chain_c
         pthread_rwlock_unlock(&a_chain->cell_rwlock);
         return l_cell;
     }
-    char file_storage_path[MAX_PATH];
-    snprintf(file_storage_path, MAX_PATH, "%s/%0"DAP_UINT64_FORMAT_x".dchaincell",
-             DAP_CHAIN_PVT(a_chain)->file_storage_dir, a_cell_id.uint64);
+    const char *l_storage = dap_chain_get_path(a_chain);
+    char file_storage_path[MAX_PATH] = {};
+    int l_path_len = l_storage ? snprintf(file_storage_path, sizeof(file_storage_path),
+            "%s/%0"DAP_UINT64_FORMAT_x".dchaincell", l_storage, a_cell_id.uint64) : -1;
     FILE *l_file = NULL;
 #define CLEANUP_AND_RET return ({ if (l_file) fclose(l_file); \
     DAP_DELETE(l_cell); \
     pthread_rwlock_unlock(&a_chain->cell_rwlock); \
     NULL; })
+    if (l_path_len < 0 || (size_t)l_path_len >= sizeof(file_storage_path)) {
+        log_it(L_ERROR, "Canonical chain cell path is unset or too long");
+        CLEANUP_AND_RET;
+    }
     if ( !(l_file = fopen(file_storage_path, "a+b")) ) {
         log_it(L_ERROR, "Chain cell \"%s\" 0x%016"DAP_UINT64_FORMAT_X" cannot be opened, error %d",
                         file_storage_path, a_cell_id.uint64, errno);
@@ -677,18 +708,19 @@ dap_chain_cell_t * dap_chain_cell_create_fill(dap_chain_t * a_chain, dap_chain_c
         .read_map_mutex = PTHREAD_MUTEX_INITIALIZER,
         .storage_rwlock = PTHREAD_RWLOCK_INITIALIZER
     };
-    off_t l_size = !fseeko(l_file, 0, SEEK_END) ? ftello(l_file) : -1;
-    if (l_size < 0) {
-        log_it(L_ERROR, "Can't get size of chain cell \"%s\": %s", file_storage_path, dap_strerror(errno));
+    struct stat l_stat;
+    if (fstat(fileno(l_file), &l_stat) || !S_ISREG(l_stat.st_mode) || l_stat.st_size < 0) {
+        log_it(L_ERROR, "Can't inspect canonical chain cell \"%s\" as a regular file", file_storage_path);
         CLEANUP_AND_RET;
     }
+    off_t l_size = l_stat.st_size;
     if (l_size > 0 && l_size < (off_t)sizeof(dap_chain_cell_file_header_t)) {
         log_it(L_ERROR, "Canonical chain cell \"%s\" is shorter than its header (%lld bytes); "
                "leaving the file untouched and refusing to load it", file_storage_path, (long long)l_size);
         CLEANUP_AND_RET;
     }
     if (!l_size) {
-        if (s_cell_file_write_header(l_cell) < 0 || fflush(l_file)) {
+        if (s_cell_file_write_header(l_cell)) {
             log_it(L_ERROR, "Can't init file storage for cell 0x%016"DAP_UINT64_FORMAT_X" \"%s\", errno %d",
                              a_cell_id.uint64, file_storage_path, errno);
             CLEANUP_AND_RET;
@@ -852,7 +884,7 @@ void dap_chain_cell_delete_all(dap_chain_t *a_chain) {
  */
 int dap_chain_cell_load(dap_chain_t *a_chain, dap_chain_cell_t *a_cell)
 {
-    if (!a_cell)
+    if (!a_cell || !a_cell->file_storage)
         return -1;
     off_t l_full_size = !fseeko(a_cell->file_storage, 0, SEEK_END) ? ftello(a_cell->file_storage) : -1;
     if (l_full_size < 0)
@@ -861,73 +893,50 @@ int dap_chain_cell_load(dap_chain_t *a_chain, dap_chain_cell_t *a_cell)
         log_it(L_ERROR, "Canonical chain cell \"%s\" has a short header; refusing to load it", a_cell->file_storage_path);
         return -1;
     }
-    dap_chain_cell_file_header_t *l_hdr = NULL;
-    if (a_chain->is_mapped) {
-        l_hdr = (dap_chain_cell_file_header_t*)a_cell->map;
-    } else {
-        fseeko(a_cell->file_storage, 0, SEEK_SET);
-        l_hdr = DAP_NEW(dap_chain_cell_file_header_t);
-        if ( fread(l_hdr, 1, sizeof(*l_hdr), a_cell->file_storage) != sizeof(*l_hdr) ) {
-            log_it(L_ERROR,"Can't read chain header \"%s\"", a_cell->file_storage_path);
-            fclose(a_cell->file_storage);
-            DAP_DELETE(l_hdr);
-            return -2;
-        }
+    dap_chain_cell_file_header_t l_hdr;
+    if (fseeko(a_cell->file_storage, 0, SEEK_SET)
+            || fread(&l_hdr, sizeof(l_hdr), 1, a_cell->file_storage) != 1) {
+        log_it(L_ERROR, "Can't read chain header \"%s\"", a_cell->file_storage_path);
+        return -2;
     }
-    if (l_hdr->signature != DAP_CHAIN_CELL_FILE_SIGNATURE) {
+    if (l_hdr.signature != DAP_CHAIN_CELL_FILE_SIGNATURE) {
         log_it(L_ERROR, "Wrong signature in chain \"%s\", possible file corrupt", a_cell->file_storage_path);
-        fclose(a_cell->file_storage);
-        if (!a_chain->is_mapped) DAP_DELETE(l_hdr);
         return -3;
     }
-    if (l_hdr->version < DAP_CHAIN_CELL_FILE_VERSION ){
+    if (l_hdr.version < DAP_CHAIN_CELL_FILE_VERSION) {
         log_it(L_ERROR, "Too low chain version, backup files");
-        fclose(a_cell->file_storage);
-        if (!a_chain->is_mapped) DAP_DELETE(l_hdr);
         return -4;
     }
-    off_t l_pos = sizeof(*l_hdr);
-    if (a_chain->is_mapped)
-        a_cell->map_pos = a_cell->map + l_pos;
-    if (l_full_size == l_pos) {
-        return fseeko(a_cell->file_storage, l_pos, SEEK_SET);
-    }
+    off_t l_pos = sizeof(l_hdr);
+    if (a_chain->is_mapped && l_pos < l_full_size && dap_chain_cell_map_window(a_cell, (size_t)l_pos))
+        return -2;
 
-    // No-scan startup: the consensus layer rebuilds its cache from the persisted
-    // state index. It validates the index against the file size and the ledger
-    // anchor itself and refuses (<0) when anything disagrees - then the regular
-    // cell walk below runs. No cell-body reads happen on the accepted path.
-    if (a_chain->callback_restore_index) {
+    // The active cell owns the chain-wide sidecar and the snapshot anchor.
+    if (a_chain->callback_restore_index && a_cell->id.uint64 == a_chain->active_cell_id.uint64) {
         uint64_t l_resume = 0;
         int64_t l_restored = a_chain->callback_restore_index(a_chain, &l_resume);
+        if (l_restored == DAP_CHAIN_RESTORE_INDEX_FAILED)
+            return DAP_CHAIN_RESTORE_INDEX_FAILED;
         if (l_restored >= 0) {
+            if (l_resume < (uint64_t)l_pos || l_resume > (uint64_t)l_full_size
+                    || (a_chain->is_mapped && l_resume > SIZE_MAX))
+                return DAP_CHAIN_RESTORE_INDEX_FAILED;
             log_it(L_NOTICE, "Chain %s: restored %lld atoms from the state index, "
                    "resuming the cell at %" DAP_UINT64_FORMAT_U " (no rescan of covered blocks)",
                    a_chain->name, (long long)l_restored, l_resume);
             l_pos = (off_t)l_resume;
-            if (a_chain->is_mapped) {
-                if (dap_chain_cell_map_window(a_cell, (size_t)l_resume))
-                    l_pos = l_full_size; // nothing more to read; the loop will not run
-            } else if (fseeko(a_cell->file_storage, l_pos, SEEK_SET)) {
-                l_pos = l_full_size;
-            }
-            // Fall through: only the blocks above the ledger anchor are read and
-            // applied by the normal path below.
-        } else {
-            log_it(L_WARNING, "Chain %s: state index refused (code %lld), scanning the cell",
+            if (a_chain->is_mapped && dap_chain_cell_map_window(a_cell, (size_t)l_resume))
+                return DAP_CHAIN_RESTORE_INDEX_FAILED;
+        } else if (l_full_size > l_pos)
+            log_it(L_NOTICE, "Chain %s: state index not used (code %lld), scanning the cell",
                    a_chain->name, (long long)l_restored);
-            // The index that would have supplied the block cache is gone, so the
-            // ledger snapshot's scan skip must go with it: a skip-armed walk
-            // does not re-add the blocks the snapshot "covers" and needs that
-            // index to answer for them - without it the cache ends up with a
-            // hole under the anchor (observed as a walk that completes at a tip
-            // far below the snapshot position and a chain stuck in "sync in
-            // process" while its block numbering drops between restarts). The
-            // walk below then does the full verification, which rebuilds both
-            // the cache and the index.
-            dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
-            if (l_net && l_net->pub.ledger)
-                dap_ledger_snapshot_skip_consume(l_net->pub.ledger);
+    }
+    if (l_full_size == l_pos || !a_chain->is_mapped) {
+        if (fseeko(a_cell->file_storage, l_pos, SEEK_SET))
+            return -2;
+        if (l_full_size == l_pos) {
+            a_chain->load_progress = 100;
+            return 0;
         }
     }
 
@@ -938,18 +947,23 @@ int dap_chain_cell_load(dap_chain_t *a_chain, dap_chain_cell_t *a_cell)
     uint64_t l_n_acc = 0, l_n_fork = 0, l_n_rej = 0;
     if (a_chain->is_mapped) {
         dap_hash_fast_t l_atom_hash;
-        for ( off_t l_vol_rest = 0; l_pos + sizeof(uint64_t) < (size_t)l_full_size; ++q, l_pos += l_el_size + sizeof(uint64_t) ) {
-            l_vol_rest = (off_t)(a_cell->map_end - a_cell->map_pos) - sizeof(uint64_t);
-            if ( l_vol_rest <= 0 || (uint64_t)l_vol_rest < *(uint64_t*)a_cell->map_pos )
-                if ( s_cell_map_new_volume(a_cell, l_pos, true) ) {
-                    log_it(L_ERROR, "CELL LOAD DIAG: map volume switch failed at atom %llu, pos %lld", (unsigned long long)q, (long long)l_pos);
-                    l_ret = -2;
-                    break;
-                }
-            l_el_size = *(uint64_t*)a_cell->map_pos;
-            if ( !l_el_size || l_el_size > (size_t)(l_full_size - l_pos) ) {
-                log_it(L_ERROR, "CELL LOAD DIAG: bad element size %llu at atom %llu, pos %lld of %lld",
-                       (unsigned long long)l_el_size, (unsigned long long)q, (long long)l_pos, (long long)l_full_size);
+        for (; l_full_size - l_pos >= (off_t)sizeof(l_el_size); ++q, l_pos += l_el_size + sizeof(l_el_size)) {
+            if ((size_t)(a_cell->map_end - a_cell->map_pos) < sizeof(l_el_size)
+                    && s_cell_map_new_volume(a_cell, l_pos, true)) {
+                l_ret = -2;
+                break;
+            }
+            memcpy(&l_el_size, a_cell->map_pos, sizeof(l_el_size));
+            if (!l_el_size || l_el_size > DAP_CHAIN_ATOM_MAX_SIZE) {
+                l_ret = -4;
+                break;
+            }
+            if (l_el_size > (uint64_t)(l_full_size - l_pos) - sizeof(l_el_size))
+                break;  // interrupted final append
+            if (l_el_size > (size_t)(a_cell->map_end - a_cell->map_pos) - sizeof(l_el_size)
+                    && (s_cell_map_new_volume(a_cell, l_pos, true)
+                        || l_el_size > (size_t)(a_cell->map_end - a_cell->map_pos) - sizeof(l_el_size))) {
+                l_ret = -2;
                 break;
             }
             if ( q && (q % 50000) == 0 )
@@ -977,22 +991,25 @@ int dap_chain_cell_load(dap_chain_t *a_chain, dap_chain_cell_t *a_cell)
 #ifndef DAP_OS_WINDOWS
         s_cell_reclaim_cur_volume(a_cell);
 #endif
-    } else { 
-        DAP_DELETE(l_hdr);
-        size_t l_read = 0;
-        while ((l_read = fread(&l_el_size, 1, sizeof(l_el_size), a_cell->file_storage)) && !feof(a_cell->file_storage)) {
-            if (l_read != sizeof(l_el_size) || l_el_size == 0) {
-                log_it(L_ERROR, "Corrupted element size %" DAP_UINT64_FORMAT_U ", chain %s is damaged", l_el_size, a_cell->file_storage_path);
+    } else {
+        while (l_full_size - l_pos >= (off_t)sizeof(l_el_size)) {
+            if (fread(&l_el_size, sizeof(l_el_size), 1, a_cell->file_storage) != 1) {
+                l_ret = -2;  // the measured file promised these bytes
+                break;
+            }
+            if (!l_el_size || l_el_size > DAP_CHAIN_ATOM_MAX_SIZE) {
                 l_ret = -4;
                 break;
             }
+            if (l_el_size > (uint64_t)(l_full_size - l_pos) - sizeof(l_el_size))
+                break;  // interrupted final append
             dap_chain_atom_ptr_t l_element = DAP_NEW_SIZE(dap_chain_atom_ptr_t, l_el_size);
             if (!l_element) {
                 log_it(L_CRITICAL, "Memory allocation error");
                 l_ret = -5;
                 break;
             }
-            l_read = fread((void*)l_element, 1, l_el_size, a_cell->file_storage);
+            size_t l_read = fread((void*)l_element, 1, l_el_size, a_cell->file_storage);
             if (l_read != l_el_size) {
                 log_it(L_ERROR, "Read only %zu of %" DAP_UINT64_FORMAT_U " bytes, stop cell loading", l_read, l_el_size);
                 DAP_DELETE(l_element);
@@ -1029,28 +1046,35 @@ int dap_chain_cell_load(dap_chain_t *a_chain, dap_chain_cell_t *a_cell)
             ++q;
         }
     }
-    if ( l_pos < l_full_size ) {
-        log_it(L_ERROR, "Chain \"%s\" has incomplete tail, truncating %lld bytes",
+    if (l_ret) {
+        log_it(L_ERROR, "Cannot load canonical chain cell %s at offset %lld (code %d); leaving bytes untouched",
+               a_cell->file_storage_path, (long long)l_pos, l_ret);
+        return l_ret;
+    }
+    if (l_pos < l_full_size) {
+        log_it(L_WARNING, "Chain \"%s\" has incomplete tail, truncating %lld bytes",
                         a_cell->file_storage_path, (long long)(l_full_size - l_pos) );
-        // Truncation shrinks the file: a lazy-read window may now cover a range
-        // that no longer exists, and touching such a page would SIGBUS. Drop the
-        // windows before the file shrinks (the block cache is being rebuilt from
-        // the truncated tail at this point, so no body pointer outlives them).
-        dap_chain_cell_read_windows_drop(a_cell);
+        // Only the incomplete, unindexed append is removed. Keep mappings of
+        // the complete prefix: the ledger and block cache may already borrow
+        // atom/datum pointers from them, even on a snapshot+tail load.
 #ifdef DAP_OS_WINDOWS
         if (a_cell->chain->is_mapped) {
             LARGE_INTEGER SectionSize = (LARGE_INTEGER) { .QuadPart = l_pos };
             HANDLE hSection = (HANDLE)a_cell->map_range_bounds->data;
             NTSTATUS err = pfnNtExtendSection(hSection, &SectionSize);
-            if ( !NT_SUCCESS(err) ) {
+            if (!NT_SUCCESS(err)) {
                 log_it(L_ERROR, "NtExtendSection() failed, status %08X", (unsigned)err);
+                return -2;
             }
         } else
 #endif
-        if (ftruncate(fileno(a_cell->file_storage), l_pos) != 0)
+        if (ftruncate(fileno(a_cell->file_storage), l_pos)) {
             log_it(L_ERROR, "ftruncate failed for cell %s: %s", a_cell->file_storage_path, dap_strerror(errno));
+            return -2;
+        }
     }
-    fseeko(a_cell->file_storage, l_pos, SEEK_SET);
+    if (fseeko(a_cell->file_storage, l_pos, SEEK_SET))
+        return -2;
 #ifndef DAP_OS_WINDOWS
     // A scan walked the whole file, so every volume it mapped is resident.
     // Dropping the pages here is what keeps a 20 GB scan from leaving ~9 GB of
@@ -1064,10 +1088,11 @@ int dap_chain_cell_load(dap_chain_t *a_chain, dap_chain_cell_t *a_cell)
     // file size after this pass.
     dap_chain_cell_volumes_trim_upto(a_cell, (size_t)l_pos);
 #endif
+    a_chain->load_progress = 100;
     log_it(L_INFO, "Loaded %" DAP_UINT64_FORMAT_U " atoms in cell %s (accepted %" DAP_UINT64_FORMAT_U
            ", forks %" DAP_UINT64_FORMAT_U ", rejected %" DAP_UINT64_FORMAT_U ")",
            q, a_cell->file_storage_path, l_n_acc, l_n_fork, l_n_rej);
-    return l_ret;
+    return 0;
 }
 
 static int s_cell_file_atom_add(dap_chain_cell_t *a_cell, dap_chain_atom_ptr_t a_atom, uint64_t a_atom_size)
