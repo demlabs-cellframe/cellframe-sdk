@@ -32,6 +32,7 @@
 #include <ws2tcpip.h>
 #include <io.h>
 #include <time.h>
+#include <sys/stat.h> // fstat/S_ISREG for the snapshot anchor check
 #else
 #include <unistd.h>
 #include <sys/stat.h>

@@ -21,6 +21,7 @@
     along with any DAP SDK based project.  If not, see <http://www.gnu.org/licenses/>.
 */
 #include <dirent.h>
+#include <sys/stat.h> // fstat/S_ISREG for the sidecar-behind check
 #include <stdlib.h>
 #include <pthread.h>
 #include <errno.h>

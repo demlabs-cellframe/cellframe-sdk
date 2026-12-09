@@ -90,6 +90,7 @@ static inline void s_cell_load_hint_clear(void)
 #include "dap_file_utils.h"
 #ifdef DAP_OS_WINDOWS
 #include <winternl.h>
+#include <sys/stat.h> // fstat/S_ISREG for the cell file identity check
 #else
 #include <sys/mman.h>
 #include <sys/stat.h>
