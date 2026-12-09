@@ -33,7 +33,13 @@
 #ifdef DAP_TPS_TEST
 #define DAP_CHAIN_ATOM_MAX_SIZE (100 * 1024 * 1024)
 #else
-#define DAP_CHAIN_ATOM_MAX_SIZE (256 * 1024) // 256 KB
+// Sanity cap on an atom's declared size, both when the cell file is scanned and
+// when a snapshot's block index is validated. The chain routinely produces
+// blocks above the old 256 KB value (the scorpion cell holds a 1,094,446-byte
+// atom), so the smaller cap made valid cells and their snapshots look corrupt:
+// the scan stopped with "Cannot load canonical chain cell ... (code -4)" and the
+// anchor guard refused an otherwise consistent snapshot.
+#define DAP_CHAIN_ATOM_MAX_SIZE (16 * 1024 * 1024) // 16 MB
 #endif
 
 typedef struct dap_chain dap_chain_t;
