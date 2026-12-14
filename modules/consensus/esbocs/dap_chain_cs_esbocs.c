@@ -476,6 +476,18 @@ typedef struct s_esbocs_minval_era {
     uint16_t value;
 } DAP_ALIGN_PACKED s_esbocs_minval_era_t;
 
+// One transition of the consensus rules, as the decrees declared it. The scalar
+// fields below stay the live/latest value (CLI, one-boundary verdicts); this list
+// is what lets an anchor reorg REMOVE a transition instead of leaving the version
+// a one-way door, and it is the input for a per-height version resolver. Bounded:
+// rule changes are rare.
+#define DAP_CHAIN_ESBOCS_VERSION_ERA_MAX 16
+typedef struct s_esbocs_version_era {
+    uint64_t version;
+    uint64_t height;    // first block of the era; 0 = timestamp boundary
+    uint64_t since;     // ts_created of the decree
+} s_esbocs_version_era_t;
+
 typedef struct dap_chain_esbocs_pvt {
     // Base params
     dap_enc_key_t *blocks_sign_key;
@@ -523,6 +535,8 @@ typedef struct dap_chain_esbocs_pvt {
     // reaches simultaneously; the decree's own creation time judges blocks that
     // were produced before it was even anchored. 0 = no height boundary.
     uint64_t consensus_version_height;
+    s_esbocs_version_era_t version_era[DAP_CHAIN_ESBOCS_VERSION_ERA_MAX];
+    size_t version_era_cnt;
     // Guards the decree-controlled parameters above and the emergency list:
     // the snapshot's state section reads them from the snapshot-save thread
     // while a decree may be applying in the sync thread.
@@ -547,6 +561,9 @@ typedef struct dap_chain_esbocs_pvt {
 // here).
 static uint16_t s_esbocs_minval_at_locked(const dap_chain_esbocs_pvt_t *a_pvt, uint64_t a_ts);
 static void s_esbocs_minval_era_note_locked(dap_chain_esbocs_pvt_t *a_pvt, uint64_t a_ts, uint16_t a_value);
+static void s_esbocs_version_era_note_locked(dap_chain_esbocs_pvt_t *a_pvt, uint64_t a_version,
+                                             uint64_t a_height, uint64_t a_since);
+static void s_esbocs_version_recompute_locked(dap_chain_esbocs_pvt_t *a_pvt);
 
 struct sync_params {
     uint64_t attempt;
@@ -1156,8 +1173,15 @@ int dap_chain_esbocs_add_block_collect(dap_chain_block_cache_t *a_block_cache,
         l_chain->callback_calc_reward && dap_pkey_get_hash(a_params->block_sign_pkey, &l_signer) &&
         dap_chain_block_sign_match_pkey(a_block_cache->block, a_block_cache->block_size, a_params->block_sign_pkey) &&
         !dap_ledger_is_used_reward(l_net->pub.ledger, &a_block_cache->block_hash, &l_signer)) {
-        uint256_t l_value = l_chain->callback_calc_reward(l_chain, &a_block_cache->block_hash, a_params->block_sign_pkey);
-        if (!IS_ZERO_256(l_value)) {
+        uint256_t l_value = uint256_0;
+        if (!l_chain->callback_calc_reward(l_chain, &a_block_cache->block_hash,
+                                           a_params->block_sign_pkey, &l_value)) {
+            // Cannot value the block right now: storing a base-amount guess would
+            // submit a claim the ledger rejects (or credit the wrong sum later).
+            log_it(L_WARNING, "Reward for block %s is unavailable locally; not collecting it now",
+                   a_block_cache->block_hash_str);
+            l_ok = false;
+        } else if (!IS_ZERO_256(l_value)) {
             if (s_store_block_collect(l_chain, a_block_cache->block_hash_str, l_value, false))
                 l_stored |= DAP_CHAIN_BLOCK_COLLECT_REWARDS;
             else
@@ -1337,6 +1361,19 @@ static int s_callback_created(dap_chain_t *a_chain, dap_config_t *a_chain_net_cf
         dap_stream_node_addr_t *l_addr = &((dap_chain_net_srv_stake_item_t *)it->data)->node_addr;
         dap_chain_net_add_validator_to_clusters(a_chain, l_addr);
     }
+    // In PoA mode there is no stake record to pick validators from, so the loop
+    // above is empty and no validator ever becomes a writer of the orders
+    // cluster (its default role is GUEST, i.e. read-only). The fee order that
+    // the ESBOCS session itself requires (see "Find order minimum fee") is
+    // published by the validator into that very cluster, so without this the
+    // node can't start its own consensus session. Grant exactly the same
+    // membership the PoS path grants: USER on the orders cluster.
+    if (l_esbocs_pvt->poa_mode) {
+        for (dap_list_t *it = l_esbocs_pvt->poa_validators; it; it = it->next) {
+            dap_chain_esbocs_validator_t *l_validator = it->data;
+            dap_chain_net_add_validator_to_clusters(a_chain, &l_validator->node_addr);
+        }
+    }
     dap_chain_esbocs_session_t *l_session = DAP_NEW_Z_RET_VAL_IF_FAIL(dap_chain_esbocs_session_t, -8);
     l_session->chain = a_chain;
     l_session->esbocs = l_esbocs;
@@ -1426,9 +1463,21 @@ static int s_callback_created(dap_chain_t *a_chain, dap_config_t *a_chain_net_cf
 #else
     dap_global_db_role_t l_directives_cluster_role_default = DAP_GDB_MEMBER_ROLE_GUEST;
 #endif
-    for (dap_list_t *it = l_validators; it; it = it->next) {
-        dap_stream_node_addr_t *l_addr = &((dap_chain_net_srv_stake_item_t *)it->data)->node_addr;
-        dap_global_db_cluster_member_add(l_session->db_cluster, l_addr, l_directives_cluster_role_default);
+    if (l_esbocs_pvt->poa_mode) {
+        // The stake-service list is empty in PoA, so without this loop the
+        // committee never becomes a member of the penalty/directives cluster
+        // and the PoA session cannot exchange penalty records the way the PoS
+        // path does. Mirror exactly the membership the PoS path grants.
+        for (dap_list_t *it = l_esbocs_pvt->poa_validators; it; it = it->next) {
+            dap_chain_esbocs_validator_t *l_validator = it->data;
+            dap_global_db_cluster_member_add(l_session->db_cluster, &l_validator->node_addr,
+                                             l_directives_cluster_role_default);
+        }
+    } else {
+        for (dap_list_t *it = l_validators; it; it = it->next) {
+            dap_stream_node_addr_t *l_addr = &((dap_chain_net_srv_stake_item_t *)it->data)->node_addr;
+            dap_global_db_cluster_member_add(l_session->db_cluster, l_addr, l_directives_cluster_role_default);
+        }
     }
     dap_list_free_full(l_validators, NULL);
 
@@ -1722,6 +1771,54 @@ static int s_esbocs_set_signs_struct_check_apply(dap_chain_t *a_chain, bool a_en
     return 0;
 }
 
+// Record a rule transition. Keep the earliest boundary per version (the same
+// one-way rule the scalar fields apply) and keep the list ordered by version.
+static void s_esbocs_version_era_note_locked(dap_chain_esbocs_pvt_t *a_pvt, uint64_t a_version,
+                                             uint64_t a_height, uint64_t a_since)
+{
+    for (size_t i = 0; i < a_pvt->version_era_cnt; ++i) {
+        s_esbocs_version_era_t *l_e = &a_pvt->version_era[i];
+        if (l_e->version != a_version)
+            continue;
+        if (a_height && (!l_e->height || a_height < l_e->height))
+            l_e->height = a_height;
+        if (a_since && (!l_e->since || a_since < l_e->since))
+            l_e->since = a_since;
+        return;
+    }
+    if (a_pvt->version_era_cnt >= DAP_CHAIN_ESBOCS_VERSION_ERA_MAX) {
+        log_it(L_ERROR, "Consensus version era history is full (%d)", DAP_CHAIN_ESBOCS_VERSION_ERA_MAX);
+        return;
+    }
+    size_t l_pos = a_pvt->version_era_cnt;
+    while (l_pos && a_pvt->version_era[l_pos - 1].version > a_version) {
+        a_pvt->version_era[l_pos] = a_pvt->version_era[l_pos - 1];
+        --l_pos;
+    }
+    a_pvt->version_era[l_pos] = (s_esbocs_version_era_t){
+        .version = a_version, .height = a_height, .since = a_since };
+    ++a_pvt->version_era_cnt;
+}
+
+// Rebuild the scalar live values from the era list (after a removal): the version
+// only grows and each boundary only moves earlier, so max version + earliest
+// height/since of the remaining entries is the same state the apply path builds.
+static void s_esbocs_version_recompute_locked(dap_chain_esbocs_pvt_t *a_pvt)
+{
+    a_pvt->consensus_version = 0;
+    a_pvt->consensus_version_height = 0;
+    a_pvt->consensus_version_since = 0;
+    for (size_t i = 0; i < a_pvt->version_era_cnt; ++i) {
+        const s_esbocs_version_era_t *l_e = &a_pvt->version_era[i];
+        if (l_e->version > a_pvt->consensus_version)
+            a_pvt->consensus_version = l_e->version;
+        if (l_e->height && (!a_pvt->consensus_version_height || l_e->height < a_pvt->consensus_version_height))
+            a_pvt->consensus_version_height = l_e->height;
+        if (l_e->since && (!a_pvt->consensus_version_since || l_e->since < a_pvt->consensus_version_since))
+            a_pvt->consensus_version_since = l_e->since;
+    }
+}
+
 static int s_esbocs_set_consensus_version_apply(dap_chain_t *a_chain, uint64_t a_version,
                                                uint64_t a_height, uint64_t a_since)
 {
@@ -1746,6 +1843,7 @@ static int s_esbocs_set_consensus_version_apply(dap_chain_t *a_chain, uint64_t a
         l_esbocs_pvt->consensus_version_height = a_height;
     if (a_version > l_esbocs_pvt->consensus_version)
         l_esbocs_pvt->consensus_version = a_version;
+    s_esbocs_version_era_note_locked(l_esbocs_pvt, a_version, a_height, a_since);
     pthread_rwlock_unlock(&l_esbocs_pvt->state_lock);
     log_it(L_NOTICE, "Consensus version decree applied on chain %s: version %"DAP_UINT64_FORMAT_U
            " (strict era %s %"DAP_UINT64_FORMAT_U ")%s",
@@ -1762,6 +1860,38 @@ int dap_chain_esbocs_set_consensus_version_at(dap_chain_t *a_chain, uint64_t a_v
 {
     dap_return_val_if_fail(a_chain, -1);
     return s_esbocs_set_consensus_version_apply(a_chain, a_version, a_activate_height, a_decree_ts);
+}
+
+// An anchor that reverted a CONSENSUS_VERSION decree must undo its transition,
+// not only clear the "applied" flag: otherwise a reorg keeps the strict era the
+// un-anchored decree introduced.
+int dap_chain_esbocs_remove_consensus_version(dap_chain_t *a_chain, uint64_t a_version)
+{
+    dap_return_val_if_fail(a_chain && a_chain->_inheritor, -1);
+    dap_chain_cs_blocks_t *l_blocks = DAP_CHAIN_CS_BLOCKS(a_chain);
+    dap_chain_esbocs_t *l_esbocs = DAP_CHAIN_ESBOCS(l_blocks);
+    dap_chain_esbocs_pvt_t *l_pvt = PVT(l_esbocs);
+    if (!l_pvt)
+        return -2;
+    pthread_rwlock_wrlock(&l_pvt->state_lock);
+    bool l_removed = false;
+    for (size_t i = 0; i < l_pvt->version_era_cnt; ++i) {
+        if (l_pvt->version_era[i].version != a_version)
+            continue;
+        memmove(&l_pvt->version_era[i], &l_pvt->version_era[i + 1],
+                (l_pvt->version_era_cnt - i - 1) * sizeof(l_pvt->version_era[0]));
+        --l_pvt->version_era_cnt;
+        l_removed = true;
+        break;
+    }
+    if (l_removed)
+        s_esbocs_version_recompute_locked(l_pvt);
+    pthread_rwlock_unlock(&l_pvt->state_lock);
+    if (l_removed)
+        log_it(L_NOTICE, "Consensus version %" DAP_UINT64_FORMAT_U " transition removed on chain %s "
+               "(anchor reverted); live version is now %" DAP_UINT64_FORMAT_U,
+               a_version, a_chain->name, l_pvt->consensus_version);
+    return l_removed ? 0 : -3;
 }
 
 int dap_chain_esbocs_set_consensus_version(dap_chain_t *a_chain, uint64_t a_version, uint64_t a_decree_ts)
@@ -1816,6 +1946,49 @@ uint64_t dap_chain_esbocs_get_consensus_version(dap_chain_t *a_chain)
     return PVT(l_esbocs)->consensus_version;
 }
 
+// Applicable rule version at a chain position: the highest transition whose
+// boundary the position has reached. With no recorded transition (an old
+// snapshot restored only the scalars) the scalar fields answer exactly as before,
+// so this adds no verdict change by itself - it is the selector a later version 3
+// needs in order to have its own boundary.
+uint64_t dap_chain_esbocs_version_in_force_at(dap_chain_t *a_chain, uint64_t a_height)
+{
+    if (!a_chain || !a_chain->_inheritor)
+        return 0;
+    dap_chain_cs_blocks_t *l_blocks = DAP_CHAIN_CS_BLOCKS(a_chain);
+    dap_chain_esbocs_t *l_esbocs = DAP_CHAIN_ESBOCS(l_blocks);
+    if (!l_esbocs || !l_esbocs->_pvt)
+        return 0;
+    dap_chain_esbocs_pvt_t *l_pvt = PVT(l_esbocs);
+    bool l_legacy_mode = s_esbocs_legacy_mode(a_chain);
+    uint64_t l_at = a_height ? a_height : (uint64_t)a_chain->callback_count_atom(a_chain);
+    dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
+    dap_time_t l_now = (l_net && l_net->pub.ledger)
+            ? dap_ledger_get_blockchain_time(l_net->pub.ledger) : dap_time_now();
+    pthread_rwlock_rdlock(&l_pvt->state_lock);
+    size_t l_cnt = l_pvt->version_era_cnt;
+    s_esbocs_version_era_t l_eras[DAP_CHAIN_ESBOCS_VERSION_ERA_MAX];
+    if (l_cnt)
+        memcpy(l_eras, l_pvt->version_era, l_cnt * sizeof(l_eras[0]));
+    uint64_t l_version = l_pvt->consensus_version;
+    uint64_t l_height = l_pvt->consensus_version_height;
+    uint64_t l_since = l_pvt->consensus_version_since;
+    pthread_rwlock_unlock(&l_pvt->state_lock);
+    if (!l_cnt)
+        return dap_chain_esbocs_era_decision(l_version, l_height, l_since, l_legacy_mode, l_at, (uint64_t)l_now)
+                ? l_version : 0;
+    uint64_t l_applicable = 0;
+    for (size_t i = 0; i < l_cnt; ++i) {
+        const s_esbocs_version_era_t *l_e = &l_eras[i];
+        bool l_reached = l_e->height
+                ? l_at >= l_e->height
+                : (!l_legacy_mode && l_e->since && (uint64_t)l_now >= l_e->since);
+        if (l_reached && l_e->version > l_applicable)
+            l_applicable = l_e->version;
+    }
+    return l_applicable;
+}
+
 bool dap_chain_esbocs_new_rules_in_force_at(dap_chain_t *a_chain, uint64_t a_height)
 {
     if (!a_chain || !a_chain->_inheritor)
@@ -1824,20 +1997,7 @@ bool dap_chain_esbocs_new_rules_in_force_at(dap_chain_t *a_chain, uint64_t a_hei
     dap_chain_esbocs_t *l_esbocs = DAP_CHAIN_ESBOCS(l_blocks);
     if (!l_esbocs || !l_esbocs->_pvt)
         return false;
-    dap_chain_esbocs_pvt_t *l_pvt = PVT(l_esbocs);
-    bool l_legacy_mode = s_esbocs_legacy_mode(a_chain);
-    pthread_rwlock_rdlock(&l_pvt->state_lock);
-    uint64_t l_version = l_pvt->consensus_version;
-    uint64_t l_height = l_pvt->consensus_version_height;
-    uint64_t l_since = l_pvt->consensus_version_since;
-    pthread_rwlock_unlock(&l_pvt->state_lock);
-    // No block context (mempool, a zerochain event): judge against the current chain
-    // position, which is what a live node knew at that moment.
-    uint64_t l_at = a_height ? a_height : (uint64_t)a_chain->callback_count_atom(a_chain);
-    dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
-    dap_time_t l_now = (l_net && l_net->pub.ledger)
-            ? dap_ledger_get_blockchain_time(l_net->pub.ledger) : dap_time_now();
-    return dap_chain_esbocs_era_decision(l_version, l_height, l_since, l_legacy_mode, l_at, (uint64_t)l_now);
+    return dap_chain_esbocs_version_in_force_at(a_chain, a_height) >= 2;
 }
 
 
@@ -2731,9 +2891,21 @@ static void s_session_round_new(dap_chain_esbocs_session_t *a_session)
     a_session->committee_retry_at = 0;
     a_session->committee_retry_fast_forward = false;
     a_session->round_fast_forward = l_round_fast_forward;
-    dap_list_t *l_validators = dap_chain_net_srv_stake_get_validators(a_session->chain->net_id, false, NULL);
-    a_session->cur_round.all_validators = dap_list_copy_deep(l_validators, s_callback_list_form, NULL);
-    dap_list_free_full(l_validators, NULL);
+    // In PoA mode the committee comes from the configured auth certs and there
+    // are no stake records at all. The stake query would then hand back an empty
+    // list, and since every consensus message (START_SYNC included) is addressed
+    // from this "all validators" list, nothing would ever be sent: the round
+    // times out with "can't synchronize minimum number of validators" while
+    // every node sits waiting for its peers. Mirror the committee source
+    // instead of the stake source when the network runs PoA.
+    if (PVT(a_session->esbocs)->poa_mode) {
+        a_session->cur_round.all_validators =
+                dap_list_copy_deep(PVT(a_session->esbocs)->poa_validators, s_callback_list_copy, NULL);
+    } else {
+        dap_list_t *l_validators = dap_chain_net_srv_stake_get_validators(a_session->chain->net_id, false, NULL);
+        a_session->cur_round.all_validators = dap_list_copy_deep(l_validators, s_callback_list_form, NULL);
+        dap_list_free_full(l_validators, NULL);
+    }
     size_t l_peer_versions_count_before = s_session_peer_versions_count(a_session);
     s_session_peer_versions_cleanup(a_session, a_session->cur_round.all_validators);
     if (!a_session->cur_round.all_validators)
@@ -4116,6 +4288,15 @@ static void s_session_packet_in(dap_chain_esbocs_session_t *a_session, dap_chain
         // keys stay out of candidate selection (get_validators(only_active)),
         // so this changes liveness bookkeeping only, not who produces blocks.
         {
+            // PoA networks have no stake records at all (s_callback_new only
+            // delegates the auth certs into the stake service when !poa_mode),
+            // so a stake-state check would reject every peer's START_SYNC and
+            // the round could never leave the sync stage. Membership in the
+            // configured committee is the PoA equivalent of a stake check.
+            if (PVT(l_session->esbocs)->poa_mode) {
+                l_not_in_list = !s_validator_check(&l_signing_addr, l_session->cur_round.all_validators);
+                break;
+            }
             int l_key_state = dap_chain_net_srv_stake_key_delegated(&l_signing_addr);
             l_not_in_list = s_esbocs_legacy_mode(l_session->chain)
                     ? (l_key_state == 0)        // 5.7: reject only non-delegated keys

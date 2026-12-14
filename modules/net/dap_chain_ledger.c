@@ -5649,7 +5649,8 @@ void dap_ledger_replay_datum_failed_ex(dap_ledger_t *a_ledger, uint64_t a_block_
     // same failure on every start, and anchoring at the tip would persist an
     // incomplete ledger - so count it loudly and let the save gate withdraw the
     // complete-state claim.
-    if (a_code == DAP_LEDGER_TX_CHECK_PREV_DATUM_UNAVAILABLE) {
+    if (a_code == DAP_LEDGER_TX_CHECK_PREV_DATUM_UNAVAILABLE
+            || a_code == DAP_LEDGER_TX_CHECK_REWARD_UNAVAILABLE) {
         atomic_fetch_add(&s_replay_fail_datum_unavailable, 1);
         static _Atomic uint32_t s_datum_unavail_listed;
         if (atomic_fetch_add(&s_datum_unavail_listed, 1) < 8)
@@ -8444,11 +8445,20 @@ static int s_tx_cache_check(dap_ledger_t *a_ledger,
             }
             // Check reward legitimacy & amount
             dap_chain_t *l_chain;
+            bool l_reward_known = false;
             DL_FOREACH(a_ledger->net->pub.chains, l_chain) {
                 if (l_chain->callback_calc_reward) {
-                    l_value = l_chain->callback_calc_reward(l_chain, l_block_hash, l_tx_first_sign_pkey);
+                    l_reward_known = l_chain->callback_calc_reward(l_chain, l_block_hash,
+                                                                   l_tx_first_sign_pkey, &l_value);
                     break;
                 }
+            }
+            if (!l_reward_known) {
+                // The amount is an input of the check, so an unavailable value is
+                // not the same as a wrong one: neither accept the claim nor call
+                // it illegal. The replay classifies this as a local loss.
+                l_err_num = DAP_LEDGER_TX_CHECK_REWARD_UNAVAILABLE;
+                break;
             }
             if (IS_ZERO_256(l_value)) {
                 l_err_num = DAP_LEDGER_TX_CHECK_REWARD_ITEM_ILLEGAL;

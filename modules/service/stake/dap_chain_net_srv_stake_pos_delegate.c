@@ -4410,9 +4410,15 @@ static json_object* s_dap_chain_net_srv_stake_reward_all(json_object* a_json_arr
                 json_object_object_add(json_obj_sign, "pkey_hash",json_object_new_string(l_pkey_hash_str));
 
                 dap_pkey_t * l_block_sign_pkey = dap_pkey_get_from_sign(l_sign);
-                l_value_reward = a_chain->callback_calc_reward(a_chain, &l_block_cache->block_hash,
-                                                        l_block_sign_pkey);
+                bool l_reward_ok = a_chain->callback_calc_reward(a_chain, &l_block_cache->block_hash,
+                                                                l_block_sign_pkey, &l_value_reward);
                 DAP_DELETE(l_block_sign_pkey);
+                if (!l_reward_ok) {
+                    // Report the gap instead of a fabricated amount; the sum below
+                    // covers only the signers this node can value.
+                    json_object_object_add(json_obj_sign, "reward_unavailable", json_object_new_boolean(true));
+                    l_value_reward = uint256_0;
+                }
                 const char  *l_coins_str,
                         *l_value_str = dap_uint256_to_char(l_value_reward, &l_coins_str);
                 json_object_object_add(json_obj_sign, a_version == 1 ? "reward value" : "reward_value", json_object_new_string(l_value_str));
@@ -4420,7 +4426,8 @@ static json_object* s_dap_chain_net_srv_stake_reward_all(json_object* a_json_arr
                                     
                 if (json_object_object_length(json_obj_sign))
                         json_object_array_add(json_arr_sign_out, json_obj_sign);                   
-                SUM_256_256(l_value_total_calc, l_value_reward, &l_value_total_calc);
+                if (l_reward_ok)
+                    SUM_256_256(l_value_total_calc, l_value_reward, &l_value_total_calc);
                 l_value_reward = uint256_0;
                 json_object_array_add(json_obj_reward, json_block_hash);
                 json_object_array_add(json_obj_reward, json_arr_sign_out);                       

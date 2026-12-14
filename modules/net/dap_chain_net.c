@@ -389,7 +389,7 @@ static int s_net_states_proc_schedule(dap_chain_net_t *a_net);
 static void s_net_states_proc_owner_cb(void *a_arg);
 static void s_net_control_event_emit_async(dap_chain_net_t *a_net, dap_chain_net_control_event_t a_event, int a_links_count);
 static int s_cli_net(int argc, char ** argv, void **a_str_reply, int a_version);
-static uint8_t *s_net_set_acl(dap_chain_hash_fast_t *a_pkey_hash);
+static uint8_t *s_net_set_acl(dap_chain_hash_fast_t *a_pkey_hash, size_t *a_len_out);
 static void s_sync_timer_callback(void *a_arg);
 static bool s_sync_timer_worker_callback(void *a_arg);
 static void s_sync_timer_stop(dap_chain_net_t *a_net);
@@ -3225,15 +3225,21 @@ static bool s_net_check_acl(dap_chain_net_t *a_net, dap_chain_hash_fast_t *a_pke
  * @param a_pkey_hash dap_chain_hash_fast_t hash object
  * @return uint8_t*
  */
-static uint8_t *s_net_set_acl(dap_chain_hash_fast_t *a_pkey_hash)
+static uint8_t *s_net_set_acl(dap_chain_hash_fast_t *a_pkey_hash, size_t *a_len_out)
 {
+    if (a_len_out)
+        *a_len_out = 0;
     uint16_t l_cnt = HASH_COUNT(s_nets_by_name);
     if ( !l_cnt )
         return NULL;
     uint8_t *l_ret = DAP_NEW_Z_COUNT(uint8_t, l_cnt);
+    if (!l_ret)
+        return NULL;
     unsigned i = 0;
     for (dap_chain_net_t *l_net = s_nets_by_name; l_net; l_net = l_net->hh.next)
         l_ret[i++] = s_net_check_acl(l_net, a_pkey_hash);
+    if (a_len_out)
+        *a_len_out = i;
     return l_ret;
 }
 

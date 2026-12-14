@@ -532,6 +532,19 @@ int dap_chain_net_anchor_unload(dap_chain_datum_anchor_t * a_anchor, dap_chain_t
                 s_delete_anchor(l_net, a_anchor_hash);
             }
             break;
+            case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_CONSENSUS_VERSION: {
+                // Drop the transition itself, not just the applied flag: a
+                // reorg must return the network to the previous rule era.
+                dap_tsd_t *l_tsd = dap_tsd_find(l_decree->data_n_signs, l_decree->header.data_size,
+                                                DAP_CHAIN_DATUM_DECREE_TSD_TYPE_CONSENSUS_VERSION);
+                uint64_t l_version = 0;
+                if (l_tsd && l_tsd->size == sizeof(uint64_t))
+                    _dap_tsd_get_scalar(l_tsd, &l_version);
+                if (l_version)
+                    dap_chain_esbocs_remove_consensus_version(a_chain, l_version);
+                dap_chain_net_decree_reset_applied(l_net, &l_hash);
+                s_delete_anchor(l_net, a_anchor_hash);
+            } break;
             case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_OWNERS:
             case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_OWNERS_MIN:
             case DAP_CHAIN_DATUM_DECREE_COMMON_SUBTYPE_BAN:

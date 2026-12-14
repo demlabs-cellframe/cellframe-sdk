@@ -510,12 +510,19 @@ char *dap_chain_net_srv_order_save(dap_chain_net_t *a_net, dap_chain_net_srv_ord
                                      : dap_chain_net_srv_order_get_gdb_group(a_net);
     if (!l_gdb_group_str)
         return NULL;
-    int l_rc = dap_chain_state_cache_set(l_gdb_group_str, l_order_hash_str, a_order, l_order_size);
-    DAP_DELETE(l_gdb_group_str);
+    // Orders are replicated state: GlobalDB is the authority (remote nodes, the
+    // fee cache and the ESBOCS validator all read it there). The chain-state KV
+    // is a local, memory-only accelerator, so writing it alone made an order
+    // vanish on restart and invisible to every other node.
+    int l_rc = dap_global_db_set_sync(l_gdb_group_str, l_order_hash_str, a_order, l_order_size, false);
     if (!l_rc)
-        return l_order_hash_str;
-    DAP_DELETE(l_order_hash_str);
-    return NULL;
+        dap_chain_state_cache_set(l_gdb_group_str, l_order_hash_str, a_order, l_order_size);
+    DAP_DELETE(l_gdb_group_str);
+    if (l_rc) {
+        DAP_DELETE(l_order_hash_str);
+        return NULL;
+    }
+    return l_order_hash_str;
 }
 
 /**
@@ -531,14 +538,27 @@ dap_chain_net_srv_order_t *dap_chain_net_srv_order_find_by_hash_str(dap_chain_ne
                                   : dap_chain_net_srv_order_get_common_group(a_net);
         size_t l_order_size = 0;
         const uint8_t *l_gdb_order = dap_chain_state_cache_get(l_gdb_group_str, a_hash_str, &l_order_size);
+        bool l_from_gdb = false;
+        if (!l_gdb_order) {
+            // The local KV only holds what THIS node wrote or looked up; an
+            // order replicated from a peer lives in GlobalDB alone.
+            l_gdb_order = dap_global_db_get_sync(l_gdb_group_str, a_hash_str, &l_order_size, NULL, NULL);
+            l_from_gdb = l_gdb_order != NULL;
+        }
         DAP_DELETE(l_gdb_group_str);
         if (!l_gdb_order)
             continue;
         const dap_chain_net_srv_order_t *l_order = dap_chain_net_srv_order_check(a_hash_str, l_gdb_order, l_order_size);
-        if (!l_order)
+        if (!l_order) {
+            if (l_from_gdb)
+                DAP_DELETE((void *)l_gdb_order);
             return NULL;    // present but rejected (bad size/hash, or signature rule 0xD)
-        if (l_order->ts_expires && l_order->ts_expires < dap_time_now())
+        }
+        if (l_order->ts_expires && l_order->ts_expires < dap_time_now()) {
+            if (l_from_gdb)
+                DAP_DELETE((void *)l_gdb_order);
             continue;       // expired: keep looking in the other group, do not hand it out
+        }
         // The bytes above belong to the local store and stay valid only while its
         // lock is held. Callers free what they get, so return their own copy -
         // handing out the borrowed pointer made every caller free memory it did
@@ -546,6 +566,8 @@ dap_chain_net_srv_order_t *dap_chain_net_srv_order_find_by_hash_str(dap_chain_ne
         size_t l_copy_size = dap_chain_net_srv_order_get_size(l_order);
         dap_chain_net_srv_order_t *l_copy = DAP_DUP_SIZE((dap_chain_net_srv_order_t *)l_order,
                 l_copy_size ? l_copy_size : l_order_size);
+        if (l_from_gdb)
+            DAP_DELETE((void *)l_gdb_order);
         return l_copy;
     }
     return NULL;
@@ -580,7 +602,7 @@ int dap_chain_net_srv_order_find_all_by(dap_chain_net_t *a_net, const dap_chain_
         char *l_gdb_group_str = i ? dap_chain_net_srv_order_get_gdb_group(a_net)
                                   : dap_chain_net_srv_order_get_common_group(a_net);
         size_t l_orders_count = 0;
-        dap_global_db_obj_t *l_orders = dap_chain_state_cache_get_all(l_gdb_group_str, &l_orders_count);
+        dap_global_db_obj_t *l_orders = dap_global_db_get_all_sync(l_gdb_group_str, &l_orders_count);
         log_it(L_DEBUG, "Loaded %zu orders", l_orders_count);
         const dap_chain_net_srv_order_t *l_order = NULL;
         for (size_t i = 0; i < l_orders_count; i++) {
@@ -646,7 +668,8 @@ int dap_chain_net_srv_order_delete_by_hash_str_sync(dap_chain_net_t *a_net, cons
         char *l_gdb_group_str = i ? dap_chain_net_srv_order_get_gdb_group(a_net)
                                   : dap_chain_net_srv_order_get_common_group(a_net);
 
-        l_ret = dap_chain_state_cache_del(l_gdb_group_str, a_hash_str);
+        l_ret = dap_global_db_del_sync(l_gdb_group_str, a_hash_str);
+        dap_chain_state_cache_del(l_gdb_group_str, a_hash_str);
         DAP_DELETE(l_gdb_group_str);
     }
     return l_ret;

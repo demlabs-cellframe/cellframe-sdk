@@ -289,7 +289,8 @@ static dap_chain_atom_ptr_t s_callback_block_find_by_tx_hash(dap_chain_t * a_cha
 
 static dap_chain_datum_t** s_callback_atom_get_datums(dap_chain_atom_ptr_t a_atom, size_t a_atom_size, size_t * a_datums_count);
 static dap_time_t s_chain_callback_atom_get_timestamp(dap_chain_atom_ptr_t a_atom) { return ((dap_chain_block_t *)a_atom)->hdr.ts_created; }
-static uint256_t s_callback_calc_reward(dap_chain_t *a_chain, dap_hash_fast_t *a_block_hash, dap_pkey_t *a_block_sign_pkey);
+static bool s_callback_calc_reward(dap_chain_t *a_chain, dap_hash_fast_t *a_block_hash,
+                                   dap_pkey_t *a_block_sign_pkey, uint256_t *a_value_out);
 //    Get blocks
 static dap_chain_atom_ptr_t s_callback_atom_iter_get(dap_chain_atom_iter_t *a_atom_iter, dap_chain_iter_op_t a_operation, size_t *a_atom_size);
 static dap_chain_atom_ptr_t *s_callback_atom_iter_get_links( dap_chain_atom_iter_t * a_atom_iter , size_t *a_links_size,
@@ -1175,7 +1176,13 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
                     ? dap_enc_base58_encode_hash_to_str_static(&l_pkey_hash)
                     : dap_chain_hash_fast_to_str_static(&l_pkey_hash)));
                 dap_pkey_t *l_pkey = dap_pkey_get_from_sign(l_sign);
-                uint256_t l_reward = l_chain->callback_calc_reward(l_chain, &l_block_cache->block_hash, l_pkey);
+                uint256_t l_reward = uint256_0;
+                bool l_reward_ok = l_chain->callback_calc_reward(l_chain, &l_block_cache->block_hash,
+                                                                l_pkey, &l_reward);
+                if (!l_reward_ok) {
+                    DAP_DELETE(l_pkey);
+                    continue;   // value unavailable locally: do not print a guessed amount
+                }
                 DAP_DELETE(l_pkey);
                 const char *l_reward_coins_str = NULL;
                 const char *l_reward_value_str = dap_uint256_to_char(l_reward, &l_reward_coins_str);
@@ -4080,12 +4087,15 @@ static dap_chain_atom_verify_res_t s_callback_atom_add(dap_chain_t * a_chain, da
                 log_it(L_ERROR, "Can't save atom to file, code %zd", l_err);
                 return ATOM_REJECT;
             } else if (a_chain->is_mapped) {
-                l_block = (dap_chain_block_t*)( l_cell->map_pos += sizeof(uint64_t) );  // Switching to mapped area
                 // Just appended: the thin entry must point at the body's new
-                // position, past the 8-byte length prefix.
-                l_atom_offset = (uint64_t)l_cell->cur_vol_start
-                        + (uint64_t)((byte_t *)l_block - (byte_t *)l_cell->map);
-                l_cell->map_pos += a_atom_size;
+                // position, past the 8-byte length prefix. The position comes
+                // from the append path - on a fresh cell the cursor starts at
+                // the header, and stepping map_pos by hand landed inside it.
+                const uint8_t *l_body = dap_chain_cell_last_atom_view(l_cell, a_atom_size);
+                if (l_body) {
+                    l_block = (dap_chain_block_t *)l_body;
+                    l_atom_offset = l_cell->last_atom_body_offset;
+                }
             }
             ret = ATOM_ACCEPT;
         }
@@ -4282,11 +4292,15 @@ static dap_chain_atom_verify_res_t s_callback_atom_add(dap_chain_t * a_chain, da
                 log_it(L_ERROR, "Can't save atom to file, code %d", ret);
                 return ATOM_REJECT;
             } else if (a_chain->is_mapped) {
-                l_block = (dap_chain_block_t*)( l_cell->map_pos += sizeof(uint64_t) );  // Switching to mapped area
-                l_atom_offset = (uint64_t)l_cell->cur_vol_start
-                        + (uint64_t)((byte_t *)l_block - (byte_t *)l_cell->map);
-                l_atom_cell = l_cell;
-                l_cell->map_pos += a_atom_size;
+                // Same rule as the linear path: the append path owns the body
+                // position; stepping map_pos by hand bound the wrong bytes on a
+                // fresh cell and could cross a volume boundary unnoticed.
+                const uint8_t *l_body = dap_chain_cell_last_atom_view(l_cell, a_atom_size);
+                if (l_body) {
+                    l_block = (dap_chain_block_t *)l_body;
+                    l_atom_offset = l_cell->last_atom_body_offset;
+                    l_atom_cell = l_cell;
+                }
             }
             ret = ATOM_FORK;
         }
@@ -5306,52 +5320,65 @@ static void s_cache_note_ownership(bool a_thin, const dap_chain_t *a_chain, uint
                l_thin, l_copy, a_chain && a_chain->is_mapped, a_offset, (const void *)a_cell);
 }
 
-static uint256_t s_callback_calc_reward(dap_chain_t *a_chain, dap_hash_fast_t *a_block_hash, dap_pkey_t *a_block_sign_pkey)
+static bool s_callback_calc_reward(dap_chain_t *a_chain, dap_hash_fast_t *a_block_hash,
+                                   dap_pkey_t *a_block_sign_pkey, uint256_t *a_value_out)
 {
-    uint256_t l_ret = uint256_0;
+    if (!a_value_out)
+        return false;
+    *a_value_out = uint256_0;
     dap_chain_cs_blocks_t *l_blocks = DAP_CHAIN_CS_BLOCKS(a_chain);
     // Single lookup path: the public getter takes the rwlock (the block hash
     // table is restructured under wrlock on fork reorg) and guarantees the body
     // of a thin index-restored entry, so this callback duplicates neither.
     dap_chain_block_cache_t *l_block_cache = dap_chain_block_cache_get_by_hash(l_blocks, a_block_hash);
     if (!l_block_cache)
-        return l_ret;
+        return false;   // value unavailable here, not zero
     const dap_chain_block_t *l_block = l_block_cache->block;
     size_t l_block_size = l_block_cache->block_size;
     if (!l_block || !dap_chain_block_sign_match_pkey(l_block, l_block_size, a_block_sign_pkey))
-        return l_ret;
+        return false;
     dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
     if (!l_net) {
         log_it(L_ERROR, "Invalid chain object");
-        return l_ret;
+        return false;
     }
     dap_time_t l_block_time = l_block->hdr.ts_created;
     const uint64_t l_claimed_num = l_block_cache->block_number;   // survives the prev-block lookup below
     if (l_block_time < DAP_REWARD_INIT_TIMESTAMP) {
         log_it(L_WARNING, "[%s] Reward is not set for this block", dap_chain_hash_fast_to_str_static(a_block_hash));
-        return l_ret;
+        return false;
     }
-    l_ret = dap_chain_net_get_reward(l_net, l_block_cache->block_number);
-    uint256_t l_reward_base = l_ret;      // schedule value before the time/signs scaling
     size_t l_signs_count = l_block_cache->sign_count;
+    if (!l_signs_count)
+        return false;   // a block with no signer rows owes nothing computable
+    uint256_t l_ret = dap_chain_net_get_reward(l_net, l_claimed_num);
+    uint256_t l_reward_base = l_ret;      // schedule value before the time/signs scaling
     if (l_block_cache->is_genesis) {
         DIV_256(l_ret, GET_256_FROM_64(l_signs_count), &l_ret);
-        return l_ret;
+        *a_value_out = l_ret;
+        return true;
     }
     dap_hash_fast_t l_prev_block_hash = l_block_cache->prev_hash;
-    l_block_cache = NULL;
-    s_blocks_hash_find_locked(l_blocks, &l_prev_block_hash, &l_block_cache);
-    if (!l_block_cache) {
-        log_it(L_ERROR, "[%s] l_block_cache is NULL", dap_chain_hash_fast_to_str_static(a_block_hash));
-        return l_ret;
+    dap_chain_block_cache_t *l_prev_cache = NULL;
+    s_blocks_hash_find_locked(l_blocks, &l_prev_block_hash, &l_prev_cache);
+    if (!l_prev_cache) {
+        // The parent's timestamp is an input of the formula. Without it the base
+        // amount is NOT a valid answer: an IN_REWARD claim states the amount it
+        // expects, so returning the base either rejects a legitimate claim or
+        // credits a wrong sum.
+        log_it(L_ERROR, "[%s] parent block %s is absent - reward value is unavailable",
+               dap_chain_hash_fast_to_str_static(a_block_hash),
+               dap_chain_hash_fast_to_str_static(&l_prev_block_hash));
+        return false;
     }
-    if (!l_block_cache->parsed)
-        dap_chain_block_cache_ensure(l_block_cache);   // thin index-restored entry
-    l_block = l_block_cache->block;
+    if (!l_prev_cache->parsed)
+        dap_chain_block_cache_ensure(l_prev_cache);   // thin index-restored entry
+    l_block = l_prev_cache->block;
     if (!l_block) {
-        log_it(L_ERROR, "[%s] l_block is NULL", dap_chain_hash_fast_to_str_static(a_block_hash));
-        return l_ret;
-    }    assert(l_block);
+        log_it(L_ERROR, "[%s] parent block body is unreadable - reward value is unavailable",
+               dap_chain_hash_fast_to_str_static(a_block_hash));
+        return false;
+    }
     dap_time_t l_cur_time = dap_max(l_block->hdr.ts_created, DAP_REWARD_INIT_TIMESTAMP);
     if ( l_block_time > l_cur_time ) {
         dap_time_t l_time_diff = l_block_time - l_cur_time;
@@ -5369,7 +5396,8 @@ static uint256_t s_callback_calc_reward(dap_chain_t *a_chain, dap_hash_fast_t *a
                 l_time_diff = l_time_diff_cap;
         }
         if (MULT_256_256(l_ret, GET_256_FROM_64(l_time_diff), &l_ret))
-            return log_it(L_ERROR, "[%s] Integer overflow while multiplication execution to calculate final reward", dap_hash_fast_to_str_static(a_block_hash)), uint256_0;
+            return log_it(L_ERROR, "[%s] Integer overflow while multiplication execution to calculate final reward",
+                          dap_chain_hash_fast_to_str_static(a_block_hash)), false;
     }
     DIV_256(l_ret, GET_256_FROM_64(s_block_timediff_unit_size * l_signs_count), &l_ret);
     // Targeted trace (DAP_REWARD_TRACE_BLOCKS=from-to): the reward an old claim
@@ -5395,7 +5423,8 @@ static uint256_t s_callback_calc_reward(dap_chain_t *a_chain, dap_hash_fast_t *a
             }
         }
     }
-    return l_ret;
+    *a_value_out = l_ret;
+    return true;
 }
 
 static uint64_t s_callback_count_txs(dap_chain_t *a_chain)
@@ -5506,7 +5535,11 @@ dap_list_t *dap_chain_cs_blocks_get_block_signers_rewards(dap_chain_t *a_chain, 
             log_it(L_ERROR, "Can't get pkey from sign");
             continue;
         }
-        uint256_t l_value_reward = s_callback_calc_reward(a_chain, a_block_hash, l_pkey);
+        uint256_t l_value_reward = uint256_0;
+        if (!s_callback_calc_reward(a_chain, a_block_hash, l_pkey, &l_value_reward)) {
+            DAP_DELETE(l_pkey);
+            continue;   // candidate cannot be valued right now
+        }
         DAP_DELETE(l_pkey);
         dap_chain_cs_block_rewards_t *l_reward = DAP_NEW_Z(dap_chain_cs_block_rewards_t);
         l_reward->pkey_hash = l_pkey_hash;

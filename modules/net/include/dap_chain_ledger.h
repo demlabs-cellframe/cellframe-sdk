@@ -96,6 +96,10 @@ typedef enum dap_ledger_check_error {
     DAP_LEDGER_TX_CHECK_SUM_INS_NOT_EQUAL_SUM_OUTS,
     DAP_LEDGER_TX_CHECK_REWARD_ITEM_ALREADY_USED,
     DAP_LEDGER_TX_CHECK_REWARD_ITEM_ILLEGAL,
+    // The claim may be perfectly valid, but this node cannot value the rewarded
+    // block right now (its parent body is absent from the restored index). A
+    // verdict must not be invented: the datum is a local loss, not a network one.
+    DAP_LEDGER_TX_CHECK_REWARD_UNAVAILABLE,
     DAP_LEDGER_TX_CHECK_NO_MAIN_TICKER,
     DAP_LEDGER_TX_CHECK_UNEXPECTED_TOKENIZED_OUT,
     DAP_LEDGER_TX_CHECK_NOT_ENOUGH_FEE,
@@ -229,6 +233,7 @@ DAP_STATIC_INLINE const char *dap_ledger_check_error_str(dap_ledger_check_error_
     case DAP_LEDGER_TX_CHECK_SUM_INS_NOT_EQUAL_SUM_OUTS: return "Sum of transaction outputs isn't equal to sum of its inputs";
     case DAP_LEDGER_TX_CHECK_REWARD_ITEM_ALREADY_USED: return "Double spend attempt for reward";
     case DAP_LEDGER_TX_CHECK_REWARD_ITEM_ILLEGAL: return "Wrongful reward item in transaction";
+    case DAP_LEDGER_TX_CHECK_REWARD_UNAVAILABLE: return "Reward value is unavailable in the local ledger state";
     case DAP_LEDGER_TX_CHECK_NO_MAIN_TICKER: return "Can't calculate main ticker found for transaction";
     case DAP_LEDGER_TX_CHECK_UNEXPECTED_TOKENIZED_OUT: return "Tokenized out is forbidden for single-channel transactions";
     case DAP_LEDGER_TX_CHECK_NOT_ENOUGH_FEE: return "Not enough network fee for transaction processing";

@@ -296,8 +296,13 @@ DAP_STATIC_INLINE int s_cell_map_new_volume(dap_chain_cell_t *a_cell, size_t a_f
     // start cannot be derived from the pointer list by summing lengths. Consumers
     // that map file offsets to volume bytes (dap_chain_cell_volume_view,
     // dap_chain_cell_volumes_trim_upto) read this third element of the triple.
+    // dap_list_append() silently drops a NULL datum, and the first volume
+    // starts at file offset 0: storing the offset as a plain pointer lost that
+    // triple, so a range in the first 256 MB never matched volume_view and every
+    // body there was copied instead of served in place. The +1 keeps a zero
+    // start representable; the readers subtract it back.
     a_cell->map_range_bounds = dap_list_append(a_cell->map_range_bounds,
-                                               (char *)(uintptr_t)l_volume_start);
+                                               (char *)(uintptr_t)(l_volume_start + 1));
     if (a_load)
         madvise(a_cell->map, l_map_size, MADV_SEQUENTIAL);
 #endif
@@ -478,7 +483,7 @@ const uint8_t *dap_chain_cell_volume_view(dap_chain_cell_t *a_cell, size_t a_fil
     for (dap_list_t *l_i = a_cell->map_range_bounds; l_i && l_i->next && l_i->next->next; l_i = l_i->next->next->next) {
         char *l_base = (char *)l_i->data;
         char *l_end = (char *)l_i->next->data;
-        size_t l_file_start = (size_t)(uintptr_t)l_i->next->next->data;
+        size_t l_file_start = (size_t)(uintptr_t)l_i->next->next->data - 1;
         if (!l_base || l_end <= l_base)
             break;   // malformed triple: stop rather than compute a bogus range
         size_t l_len = (size_t)(l_end - l_base);
@@ -569,6 +574,26 @@ void dap_chain_cell_read_windows_drop(dap_chain_cell_t *a_cell)
 }
 #endif
 
+const uint8_t *dap_chain_cell_last_atom_view(dap_chain_cell_t *a_cell, size_t a_size)
+{
+    if (!a_cell || !a_cell->chain || !a_cell->chain->is_mapped || !a_size
+            || a_cell->last_atom_body_offset < sizeof(dap_chain_cell_file_header_t))
+        return NULL;
+#ifdef DAP_OS_WINDOWS
+    // Windows keeps no volume list: the append path leaves the cursor and the
+    // window in step, so the body is addressed from the current mapping.
+    if (!a_cell->map || !a_cell->map_end || a_cell->last_atom_body_offset < a_cell->cur_vol_start)
+        return NULL;
+    size_t l_off = a_cell->last_atom_body_offset - a_cell->cur_vol_start;
+    if (l_off > (size_t)(a_cell->map_end - a_cell->map)
+            || a_size > (size_t)(a_cell->map_end - a_cell->map) - l_off)
+        return NULL;
+    return (const uint8_t *)a_cell->map + l_off;
+#else
+    return dap_chain_cell_volume_view(a_cell, a_cell->last_atom_body_offset, a_size);
+#endif
+}
+
 /* Loader volumes and residency.
  * The mapped loader maps a 256 MB volume per window and never unmaps the older
  * ones (map_range_bounds keeps every base/end pair for the cell's lifetime), so
@@ -605,7 +630,7 @@ static void s_cell_volumes_trim_common(dap_chain_cell_t *a_cell, const void *a_k
             l_i && l_i->next && l_i->next->next; l_i = l_i->next->next->next) {
         char *l_base = (char *)l_i->data;
         char *l_end = (char *)l_i->next->data;
-        size_t l_vol_start = (size_t)(uintptr_t)l_i->next->next->data;
+        size_t l_vol_start = (size_t)(uintptr_t)l_i->next->next->data - 1;
         if (!l_base || l_end <= l_base)
             continue;
         // Keep the volume the caller is working in (its pages are about to be
@@ -936,6 +961,15 @@ int dap_chain_cell_load(dap_chain_t *a_chain, dap_chain_cell_t *a_cell)
         if (fseeko(a_cell->file_storage, l_pos, SEEK_SET))
             return -2;
         if (l_full_size == l_pos) {
+            // A cell that holds only its header (a fresh chain, or a chain whose
+            // tail is fully covered by the restored index) still needs the
+            // append cursor PAST the header: otherwise the first live atom is
+            // appended at EOF while the consensus layer takes its body pointer
+            // from the start of the mapping, and genesis binds a header instead
+            // of the event. Restore that position here, as the pre-index loader
+            // did unconditionally.
+            if (a_chain->is_mapped && dap_chain_cell_map_window(a_cell, (size_t)l_pos))
+                return -2;
             a_chain->load_progress = 100;
             return 0;
         }
@@ -1102,10 +1136,21 @@ static int s_cell_file_atom_add(dap_chain_cell_t *a_cell, dap_chain_atom_ptr_t a
         log_it(L_CRITICAL, "Invalid arguments");
         return -1;
     }
+    off_t l_pos = -1;
     if (a_cell->chain->is_mapped) {
-        off_t l_pos = !fseeko(a_cell->file_storage, 0, SEEK_END) ? ftello(a_cell->file_storage) : -1;
+        l_pos = !fseeko(a_cell->file_storage, 0, SEEK_END) ? ftello(a_cell->file_storage) : -1;
         if (l_pos < 0)
             return log_it(L_ERROR, "Can't get chain size, error %d: \"%s\"", errno, dap_strerror(errno)), -1;
+        // The append cursor follows the FILE, not a previously stored pointer:
+        // a fresh cell has only its header mapped (map_pos still at the start of
+        // the file) and an in-place rewrite restarts at zero, so trusting the
+        // old cursor put the first atom's body pointer inside the header.
+        size_t l_off = (size_t)l_pos >= a_cell->cur_vol_start
+                ? (size_t)l_pos - a_cell->cur_vol_start : SIZE_MAX;
+        if (a_cell->map && l_off <= (size_t)(a_cell->map_end - a_cell->map))
+            a_cell->map_pos = a_cell->map + l_off;
+        else if (s_cell_map_new_volume(a_cell, (size_t)l_pos, false))
+            return -2;
         debug_if (s_debug_more, L_DEBUG, "Before filling volume for atom size %" DAP_UINT64_FORMAT_U ", stream pos of %s is %lld, map pos is %zu, space left in map %zu",
                       a_atom_size, a_cell->file_storage_path, (long long)l_pos, (size_t)(a_cell->map_pos - a_cell->map), (size_t)(a_cell->map_end - a_cell->map_pos));
         if ( a_atom_size + sizeof(uint64_t) > (size_t)(a_cell->map_end - a_cell->map_pos) )
@@ -1127,6 +1172,14 @@ static int s_cell_file_atom_add(dap_chain_cell_t *a_cell, dap_chain_atom_ptr_t a
         log_it(L_ERROR, "Can't write atom (%" DAP_UINT64_FORMAT_U " b) to file \"%s\", err %d: \"%s\"",
                         a_atom_size, a_cell->file_storage_path, errno, dap_strerror(errno) );
         return -3;
+    }
+    // Record where the body just landed: the consensus layers take their body
+    // pointer from here (dap_chain_cell_last_atom_view) instead of stepping
+    // map_pos by hand. The cursor is advanced too, so the space check for the
+    // next atom starts from the real file position.
+    if (l_pos >= 0) {
+        a_cell->last_atom_body_offset = (size_t)l_pos + sizeof(uint64_t);
+        a_cell->map_pos += sizeof(uint64_t) + a_atom_size;
     }
     debug_if (s_debug_more && a_cell->chain->is_mapped, L_DEBUG, "After writing an atom of size %" DAP_UINT64_FORMAT_U ", stream pos of %s is %lld and map shift is %zu", 
                                             a_atom_size, a_cell->file_storage_path, (long long)ftello(a_cell->file_storage),

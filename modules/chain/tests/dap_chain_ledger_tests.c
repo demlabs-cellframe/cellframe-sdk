@@ -400,7 +400,9 @@ int dap_ledger_test_create_reward_decree(dap_chain_t *a_chain, dap_chain_net_id_
     uint256_t l_value_out = uint256_0;
     dap_ledger_t *l_ledger = a_ledger;
 
-    uint256_t l_reward_value = l_chain->callback_calc_reward(l_chain, a_block_hash, l_sign_pkey);
+    uint256_t l_reward_value = uint256_0;
+    dap_assert_PIF(l_chain->callback_calc_reward(l_chain, a_block_hash, l_sign_pkey, &l_reward_value),
+                   "Reward value is available:");
     dap_assert_PIF(!IS_ZERO_256(l_reward_value), "Reward calculating:");
     dap_assert_PIF(dap_ledger_is_used_reward(l_ledger, &a_block_hash, &l_sign_pkey_hash), "Reward is collected. ");
     //add 'in_reward' items

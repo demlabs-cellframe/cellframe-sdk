@@ -975,8 +975,12 @@ static dap_chain_atom_verify_res_t s_chain_callback_atom_add(dap_chain_t * a_cha
                 ret = ATOM_REJECT;
                 break;
             } else if (a_chain->is_mapped) {
-                l_event_item->event = (dap_chain_cs_dag_event_t*)( l_cell->map_pos += sizeof(uint64_t) );
-                l_cell->map_pos += a_atom_size;
+                // The body position is the append path's, not a hand-stepped
+                // cursor: on a fresh cell the mapping starts at the header, and
+                // a stale map_pos bound the wrong bytes as the event body.
+                const uint8_t *l_body = dap_chain_cell_last_atom_view(l_cell, a_atom_size);
+                if (l_body)
+                    l_event_item->event = (dap_chain_cs_dag_event_t *)l_body;
             }
         }
         int l_consensus_check = s_dap_chain_add_atom_to_events_table(l_dag, l_event_item);
@@ -1017,7 +1021,14 @@ static dap_chain_atom_verify_res_t s_chain_callback_atom_add(dap_chain_t * a_cha
         if (l_tf)
             s_restore_t_frontier += (uint64_t)(dap_nanotime_now() - l_tf);
         // Index for the next start (skipped while restoring the index itself).
-        s_dag_index_append(a_chain, &l_event_hash, l_event_item->event, l_event_item->event_size);
+        // A live append knows the absolute body offset; the pointer is only
+        // convertible through the current window, and the body may sit in an
+        // earlier volume than the append cursor.
+        if (!dap_chain_net_get_load_mode(dap_chain_net_by_id(a_chain->net_id))
+                && a_chain->is_mapped && l_cell->last_atom_body_offset)
+            s_dag_index_append_at(a_chain, &l_event_hash, l_cell->last_atom_body_offset, l_event_item->event_size);
+        else
+            s_dag_index_append(a_chain, &l_event_hash, l_event_item->event, l_event_item->event_size);
         // Index replay: the wallet cache and the services are already restored by
         // the ledger snapshot, so per-event notifications would only rebuild the
         // pending queue (they cost ~1 ms per event on a 52k-event zerochain).
@@ -1637,8 +1648,10 @@ dap_chain_cs_dag_event_item_t* s_dag_proc_treshold(dap_chain_cs_dag_t * a_dag)
                     res = false;
                     break;
                 } else if (a_dag->chain->is_mapped) {
-                    l_event_item->event = (dap_chain_cs_dag_event_t*)( l_cell->map_pos += sizeof(uint64_t) );
-                    l_cell->map_pos += l_event_item->event_size;
+                    const uint8_t *l_body = dap_chain_cell_last_atom_view(l_cell, l_event_item->event_size);
+                    if (l_body)
+                        l_event_item->event = (dap_chain_cs_dag_event_t *)l_body;
+                    l_event_item->file_offset = l_cell->last_atom_body_offset;
                 }
             }
             int l_add_res = s_dap_chain_add_atom_to_events_table(a_dag, l_event_item);

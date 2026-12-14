@@ -158,7 +158,15 @@ typedef uint64_t (*dap_chain_callback_get_count_tx_decrease)(dap_chain_t *a_chai
 typedef dap_list_t *(*dap_chain_callback_get_list)(dap_chain_t *a_chain, size_t a_count, size_t a_page, bool a_reverse);
 typedef dap_list_t *(*dap_chain_callback_get_poa_certs)(dap_chain_t *a_chain, size_t *a_auth_certs_count, uint16_t *count_verify);
 typedef void (*dap_chain_callback_load_from_gdb)(dap_chain_t *a_chain);
-typedef uint256_t (*dap_chain_callback_calc_reward)(dap_chain_t *a_chain, dap_hash_fast_t *a_block_hash, dap_pkey_t *a_block_sign_pkey);
+// Computes the reward a block owes to one of its signers. Returns false when the
+// value cannot be determined from data this node holds right now (the block or
+// its parent is absent from the cache, the signer does not match, the time base
+// is not reached, arithmetic overflows). Callers must treat that as UNAVAILABLE,
+// never as zero and never as the un-scaled base amount: an IN_REWARD claim
+// carries the amount it expects, so guessing either rejects a legitimate claim
+// or credits a wrong sum, and nodes with different local caches would diverge.
+typedef bool (*dap_chain_callback_calc_reward)(dap_chain_t *a_chain, dap_hash_fast_t *a_block_hash,
+                                               dap_pkey_t *a_block_sign_pkey, uint256_t *a_value_out);
 
 typedef enum dap_chain_type {
     CHAIN_TYPE_INVALID = -1,

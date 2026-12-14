@@ -106,6 +106,18 @@ static void s_sidecar(dap_chain_t *a_chain)
 static void s_startup_repair(dap_chain_t *a_chain)
 {
     dap_assert(!dap_chain_cs_type_create("blocks", a_chain, NULL), "set up block index restore");
+    // Reward accounting must never guess: a block this node does not hold has an
+    // UNAVAILABLE value, which callers turn into "do not claim now". Returning the
+    // un-scaled base amount here used to let a wrong claim pass the ledger check.
+    dap_hash_fast_t l_unknown_block = {};
+    l_unknown_block.raw[0] = 0xef;
+    l_unknown_block.raw[1] = 0xbe;
+    l_unknown_block.raw[2] = 0xad;
+    l_unknown_block.raw[3] = 0xde;
+    uint256_t l_reward_probe = uint256_1;
+    dap_assert(!a_chain->callback_calc_reward(a_chain, &l_unknown_block, NULL, &l_reward_probe)
+               && IS_ZERO_256(l_reward_probe),
+               "an absent block yields UNAVAILABLE reward, not a fabricated amount");
     dap_chain_cell_t *l_cell = dap_chain_cell_create_fill(a_chain, (dap_chain_cell_id_t){});
     dap_assert(l_cell, "open canonical cell for restore fixtures");
     char l_cell_path[MAX_PATH];
@@ -218,6 +230,37 @@ static void s_canonical_cell(dap_chain_t *a_chain)
     dap_assert(!unlink(l_path), "remove initialized cell fixture");
 }
 
+// A fresh chain has a cell that holds only its header. The first live atom is
+// appended at EOF, and the consensus layer must bind the body that was written,
+// not a pointer taken from the start of the mapping: the append cursor and the
+// body offset are the append path's to publish.
+static void s_first_atom_mapped(dap_chain_t *a_chain)
+{
+    a_chain->is_mapped = true;
+    dap_chain_cell_t *l_cell = dap_chain_cell_create_fill(a_chain, (dap_chain_cell_id_t){});
+    dap_assert(l_cell, "create an empty mapped cell");
+    char l_path[MAX_PATH];
+    snprintf(l_path, sizeof(l_path), "%s", l_cell->file_storage_path);
+    dap_assert(!dap_chain_cell_load(a_chain, l_cell), "load a header-only mapped cell");
+    uint64_t l_body = 0x1122334455667788ull;
+    dap_assert(dap_chain_cell_file_append(l_cell, &l_body, sizeof(l_body)) > 0,
+               "append the first atom to the empty mapped cell");
+    const uint8_t *l_view = dap_chain_cell_last_atom_view(l_cell, sizeof(l_body));
+    dap_assert(l_view && !memcmp(l_view, &l_body, sizeof(l_body)),
+               "the first atom body view is the appended body, not the file header");
+    dap_assert(l_cell->last_atom_body_offset == dap_chain_cell_first_atom_offset(),
+               "first mapped atom body starts right after the header and length prefix");
+    l_body = 0x8877665544332211ull;
+    dap_assert(dap_chain_cell_file_append(l_cell, &l_body, sizeof(l_body)) > 0,
+               "append a second atom");
+    l_view = dap_chain_cell_last_atom_view(l_cell, sizeof(l_body));
+    dap_assert(l_view && !memcmp(l_view, &l_body, sizeof(l_body)),
+               "the next append moves the published body position");
+    dap_chain_cell_delete(l_cell);
+    dap_assert(!unlink(l_path) || errno == ENOENT, "remove the mapped cell fixture");
+    a_chain->is_mapped = false;
+}
+
 int main(void)
 {
     dap_common_init(LOG_TAG, NULL);
@@ -226,6 +269,7 @@ int main(void)
     dap_chain_pvt_t l_pvt = { .file_storage_dir = l_dir };
     dap_chain_t l_chain = { .name = "storage-test", .net_id.uint64 = 123, ._pvt = &l_pvt,
         .cell_rwlock = PTHREAD_RWLOCK_INITIALIZER };
+    s_first_atom_mapped(&l_chain);
     s_sidecar(&l_chain);
     s_canonical_cell(&l_chain);
     dap_assert(!dap_chain_cs_blocks_init(), "register blocks consensus and cache");

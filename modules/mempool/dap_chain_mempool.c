@@ -1056,7 +1056,8 @@ static char *s_collect_tx_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t 
         } else {
             if (l_candidates[i].pending || dap_ledger_is_used_reward(l_ledger, l_hash, &l_signer))
                 continue;
-            l_value = l_chain->callback_calc_reward(l_chain, l_hash, l_pkey);
+            if (!l_chain->callback_calc_reward(l_chain, l_hash, l_pkey, &l_value))
+                continue;   // value unavailable locally - never claim a guessed amount
             if (!IS_ZERO_256(l_value) && dap_chain_datum_tx_add_in_reward_item(&l_tx, l_hash) != 1)
                 goto unlock;
         }

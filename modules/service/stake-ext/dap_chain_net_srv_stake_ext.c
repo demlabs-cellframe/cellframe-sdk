@@ -1180,78 +1180,144 @@ static int s_stake_ext_lock_callback_verificator(dap_ledger_t *a_ledger, dap_cha
 
     int ret_code = 0;
     dap_time_t l_stake_ext_end_time = 0;
+    dap_stake_ext_status_t l_status = DAP_STAKE_EXT_STATUS_UNKNOWN;
+    bool l_is_winner = false;
 
-    // 3. Check stake_ext status with thread-safe access
+    // The cache is an accelerator filled asynchronously from ledger events; the
+    // verdict must not depend on whether that writer has run yet. A cache entry
+    // keeps the historical path verbatim (old blocks replay with the same
+    // verdict); with no entry the facts are read from the canonical event
+    // registry, so a no-scan start or a fresh replay cannot decide an unlock from
+    // an empty cache. The stale-entry case needs the rules-3 transition and is
+    // deliberately not changed here.
     pthread_rwlock_rdlock(&s_stake_ext_cache->cache_rwlock);
-    
-    // Find stake_ext using ultra-fast O(1) hash lookup
     dap_stake_ext_cache_item_t *l_stake_ext = s_find_stake_ext_by_hash_fast(s_stake_ext_cache, &l_stake_ext_hash);
-    if (!l_stake_ext) {
-        pthread_rwlock_unlock(&s_stake_ext_cache->cache_rwlock);
-        log_it(L_WARNING, "stake_ext %s not found in cache", l_stake_ext_hash_str);
-        return -7;
-    }
-
-    switch (l_stake_ext->status) {
-
-        case DAP_STAKE_EXT_STATUS_CANCELLED: {
-            log_it(L_DEBUG, "unlock allowed: stake_ext %s was cancelled", l_stake_ext_hash_str);
-            ret_code = 0;
-        } break;
-
-        case DAP_STAKE_EXT_STATUS_ENDED: {
-            // 1. Get position id from lock transaction
-            uint32_t l_lock_position = a_cond->subtype.srv_stake_ext_lock.position_id;
-
-            // 2. Check if this position is among the winners
-            bool l_is_winner = false;
+    if (l_stake_ext) {
+        l_status = (dap_stake_ext_status_t)l_stake_ext->status;
+        l_stake_ext_end_time = l_stake_ext->end_time;
+        if (l_status == DAP_STAKE_EXT_STATUS_ENDED) {
             if (!!l_stake_ext->winners_ids != (l_stake_ext->winners_cnt > 0)) {
+                pthread_rwlock_unlock(&s_stake_ext_cache->cache_rwlock);
                 log_it(L_ERROR, "Inconsistent winner data: count > 0 but no IDs");
-                ret_code = -10;
-                break;
+                return -10;
             }
-            if (l_stake_ext->winners_cnt > 0 && l_stake_ext->winners_ids) {
-                for (uint32_t i = 0; i < l_stake_ext->winners_cnt; i++) {
-                    if (l_stake_ext->winners_ids[i] == l_lock_position) {
-                        l_is_winner = true;
-                        break;
-                    }
+            for (uint32_t i = 0; i < l_stake_ext->winners_cnt; ++i) {
+                if (l_stake_ext->winners_ids[i] == l_position_id) {
+                    l_is_winner = true;
+                    break;
                 }
             }
+        }
+        pthread_rwlock_unlock(&s_stake_ext_cache->cache_rwlock);
+    } else {
+        pthread_rwlock_unlock(&s_stake_ext_cache->cache_rwlock);
+        // Canonical fallback: the STARTED event is keyed by the stake_ext hash and
+        // names the group the other events live in.
+        dap_chain_tx_event_t *l_start_event = dap_ledger_event_find(a_ledger, &l_stake_ext_hash);
+        if (!l_start_event || !l_start_event->group_name) {
+            log_it(L_WARNING, "stake_ext %s: no cache entry and no canonical STARTED event", l_stake_ext_hash_str);
+            return -7;
+        }
+        dap_list_t *l_events = dap_ledger_event_get_list_ex(a_ledger, l_start_event->group_name, false);
+        bool l_started = false, l_ended = false, l_cancelled = false;
+        dap_time_t l_ended_time = 0, l_cancelled_time = 0;
+        uint32_t l_winners_cnt = 0;
+        const uint32_t *l_winners = NULL;
+        for (dap_list_t *it = l_events; it; it = it->next) {
+            dap_chain_tx_event_t *l_event = it->data;
+            if (!l_event) continue;
+            switch (l_event->event_type) {
+            case DAP_CHAIN_TX_EVENT_TYPE_STAKE_EXT_STARTED:
+                if (!l_event->event_data || l_event->event_data_size < sizeof(dap_chain_tx_event_data_stake_ext_started_t))
+                    break;
+                l_stake_ext_end_time = s_stake_ext_calc_end_time(l_event->timestamp,
+                        (dap_chain_tx_event_data_stake_ext_started_t *)l_event->event_data);
+                l_started = true;
+                break;
+            case DAP_CHAIN_TX_EVENT_TYPE_STAKE_EXT_ENDED: {
+                if (!l_event->event_data || l_event->event_data_size < sizeof(dap_chain_tx_event_data_ended_t))
+                    break;
+                dap_chain_tx_event_data_ended_t *l_ended_data = (dap_chain_tx_event_data_ended_t *)l_event->event_data;
+                size_t l_need = sizeof(*l_ended_data) + l_ended_data->winners_cnt * sizeof(uint32_t);
+                if (l_event->event_data_size < l_need)
+                    break;
+                l_ended = true;
+                l_ended_time = l_ended_data->end_time ? l_ended_data->end_time : l_event->timestamp;
+                l_winners_cnt = l_ended_data->winners_cnt;
+                l_winners = (const uint32_t *)((const byte_t *)l_ended_data +
+                        offsetof(dap_chain_tx_event_data_ended_t, winners_ids));
+            } break;
+            case DAP_CHAIN_TX_EVENT_TYPE_STAKE_EXT_CANCELLED:
+                l_cancelled = true;
+                l_cancelled_time = l_event->timestamp;
+                break;
+            default:
+                break;
+            }
+        }
+        dap_list_free_full(l_events, dap_chain_datum_tx_event_delete);
+        dap_chain_datum_tx_event_delete(l_start_event);
+        if (!l_started) {
+            // No canonical STARTED fact: this node cannot decide, which is not a
+            // verdict about the unlock.
+            log_it(L_WARNING, "stake_ext %s: canonical STARTED event is absent", l_stake_ext_hash_str);
+            return -7;
+        }
+        if (l_cancelled) {
+            l_status = DAP_STAKE_EXT_STATUS_CANCELLED;
+            l_stake_ext_end_time = l_cancelled_time;
+        } else if (l_ended) {
+            l_status = DAP_STAKE_EXT_STATUS_ENDED;
+            l_stake_ext_end_time = l_ended_time;
+            for (uint32_t i = 0; i < l_winners_cnt; ++i) {
+                if (l_winners[i] == l_position_id) {
+                    l_is_winner = true;
+                    break;
+                }
+            }
+        } else {
+            l_status = DAP_STAKE_EXT_STATUS_ACTIVE;
+        }
+    }
+
+    switch (l_status) {
+        case DAP_STAKE_EXT_STATUS_CANCELLED:
+            log_it(L_DEBUG, "unlock allowed: stake_ext %s was cancelled", l_stake_ext_hash_str);
+            ret_code = 0;
+            break;
+
+        case DAP_STAKE_EXT_STATUS_ENDED: {
             dap_chain_tx_in_cond_t *l_tx_in_cond_item = (dap_chain_tx_in_cond_t *)dap_chain_datum_tx_item_get(a_tx_in, NULL, NULL, TX_ITEM_TYPE_IN_COND, NULL);
             assert(l_tx_in_cond_item);
             dap_hash_fast_t l_lock_tx_hash = l_tx_in_cond_item->header.tx_prev_hash;
             dap_chain_datum_tx_t *l_lock_tx = dap_ledger_tx_find_by_hash(a_ledger, &l_lock_tx_hash);
             assert(l_lock_tx);
             dap_time_t l_lock_time = l_lock_tx->header.ts_created;
-            // 3. Make decision about unlock validity
-            if (l_is_winner) { // If position is winner, check if lock period expired
-                if (l_lock_time > l_stake_ext->end_time) {
+            if (l_is_winner) {
+                if (l_lock_time > l_stake_ext_end_time) {
                     log_it(L_DEBUG, "unlock allowed: stake_ext %s won before lock is made", l_stake_ext_hash_str);
                     ret_code = 0;
                 } else {
                     dap_time_t l_current_time = dap_ledger_get_blockchain_time(a_ledger);
-                    dap_time_t l_lock_end_time = l_stake_ext->end_time + a_cond->subtype.srv_stake_ext_lock.lock_time;
-                    
+                    dap_time_t l_lock_end_time = l_stake_ext_end_time + a_cond->subtype.srv_stake_ext_lock.lock_time;
                     if (l_current_time >= l_lock_end_time) {
                         log_it(L_DEBUG, "unlock allowed: stake_ext %s won and lock period expired", l_stake_ext_hash_str);
                         ret_code = 0;
                     } else {
-                        log_it(L_WARNING, "unlock denied: stake_ext %s won but lock period not expired (current: %"DAP_UINT64_FORMAT_U", lock_end: %"DAP_UINT64_FORMAT_U")", 
+                        log_it(L_WARNING, "unlock denied: stake_ext %s won but lock period not expired (current: %"DAP_UINT64_FORMAT_U", lock_end: %"DAP_UINT64_FORMAT_U")",
                             l_stake_ext_hash_str, l_current_time, l_lock_end_time);
                         ret_code = -7;
                     }
                 }
-            } else { // If position is not winner
-                log_it(L_DEBUG, "unlock allowed: position %u in stake_ext %s lost", l_lock_position, l_stake_ext_hash_str);
+            } else {
+                log_it(L_DEBUG, "unlock allowed: position %u in stake_ext %s lost", l_position_id, l_stake_ext_hash_str);
                 ret_code = 0;
             }
         } break;
 
         case DAP_STAKE_EXT_STATUS_ACTIVE: {
-            // For active stake_ext, check if time has expired based on cache data
             dap_time_t l_current_time = dap_ledger_get_blockchain_time(a_ledger);
-            if (l_stake_ext->end_time > 0 && l_current_time >= l_stake_ext->end_time + a_cond->subtype.srv_stake_ext_lock.lock_time) {
+            if (l_stake_ext_end_time > 0 && l_current_time >= l_stake_ext_end_time + a_cond->subtype.srv_stake_ext_lock.lock_time) {
                 log_it(L_DEBUG, "unlock allowed: stake_ext %s ended by timeout", l_stake_ext_hash_str);
                 ret_code = 0;
             } else {
@@ -1261,12 +1327,10 @@ static int s_stake_ext_lock_callback_verificator(dap_ledger_t *a_ledger, dap_cha
         } break;
 
         default:
-            log_it(L_WARNING, "stake_ext %s has unknown status %d", l_stake_ext_hash_str, l_stake_ext->status);
+            log_it(L_WARNING, "stake_ext %s has unknown status %d", l_stake_ext_hash_str, (int)l_status);
             ret_code = -6;
             break;
     }
-
-    pthread_rwlock_unlock(&s_stake_ext_cache->cache_rwlock);
 
     // The lock minted value*rate m-tokens for this very condition, so unlocking must burn
     // them: a blank-address OUT_EXT of the delegated ticker equal to value*rate is mandatory.

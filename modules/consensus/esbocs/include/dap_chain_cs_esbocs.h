@@ -353,6 +353,8 @@ int dap_chain_esbocs_set_signs_struct_check(dap_chain_t *a_chain, bool a_enable)
  * @return 0 on success
  */
 int dap_chain_esbocs_set_consensus_version(dap_chain_t *a_chain, uint64_t a_version, uint64_t a_decree_ts);
+// Reverts a version transition when the decree's anchor is removed by a reorg.
+int dap_chain_esbocs_remove_consensus_version(dap_chain_t *a_chain, uint64_t a_version);
 /**
  * @brief Apply a consensus-version decree with a block-height activation.
  *
@@ -374,6 +376,8 @@ int dap_chain_esbocs_set_consensus_version_at(dap_chain_t *a_chain, uint64_t a_v
  * context" (mempool, zerochain event): the current chain position is used.
  */
 bool dap_chain_esbocs_new_rules_in_force_at(dap_chain_t *a_chain, uint64_t a_height);
+// Applicable rule version at a chain position (0 = pre-decree era).
+uint64_t dap_chain_esbocs_version_in_force_at(dap_chain_t *a_chain, uint64_t a_height);
 /**
  * @brief The era decision itself, free of any chain state so it can be reasoned
  *        about (and tested) on its own.

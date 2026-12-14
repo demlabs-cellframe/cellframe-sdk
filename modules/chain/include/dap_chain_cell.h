@@ -49,6 +49,12 @@ typedef struct dap_chain_cell {
     // Absolute file position the current mmap window starts at: block pointers
     // are window-relative, persisted offsets must be absolute.
     size_t cur_vol_start;
+    // Absolute file offset of the body (past the 8-byte length prefix) of the
+    // last atom appended to this cell. The append path writes at EOF, so the
+    // caller cannot derive it from map_pos: a fresh cell has only its header
+    // mapped and a rewritten file restarts at zero. Consensus consumers use
+    // dap_chain_cell_last_atom_view() instead of walking map_pos themselves.
+    size_t last_atom_body_offset;
     // Lazy-read window: bodies of thin (index-restored) blocks are served IN
     // PLACE from a read-only file mapping instead of being copied into the heap.
     // A private heap copy per touched body pinned one full cell file per walk
@@ -145,6 +151,13 @@ const uint8_t *dap_chain_cell_body_view(dap_chain_cell_t *a_cell, size_t a_file_
 // stores it as the entry's body. Returns NULL when no existing volume covers the
 // range, which is the normal case on a no-scan start; the caller then copies.
 const uint8_t *dap_chain_cell_volume_view(dap_chain_cell_t *a_cell, size_t a_file_offset, size_t a_size);
+// Borrowed view of the body of the atom the last append wrote on this cell
+// (past its 8-byte length prefix). Consensus layers take the block/event body
+// from here instead of stepping map_pos by hand: the append cursor follows the
+// file, and on a fresh cell it starts past the header, not at zero. Returns NULL
+// for a non-mapped chain or when no volume covers the range; the caller then
+// keeps its own copy.
+const uint8_t *dap_chain_cell_last_atom_view(dap_chain_cell_t *a_cell, size_t a_size);
 // Mapped/borrowed byte ranges currently held by lazy reads, for accounting.
 void dap_chain_cell_read_window_stats(dap_chain_cell_t *a_cell, size_t *a_window_bytes, size_t *a_views);
 // Releases every lazy-read window. Called when the file is rewritten in place

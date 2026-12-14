@@ -910,20 +910,26 @@ ssize_t dap_chain_atom_save(dap_chain_cell_t *a_chain_cell, const uint8_t *a_ato
     dap_return_val_if_fail(a_chain_cell && a_chain_cell->chain, -1);
     dap_chain_t *l_chain = a_chain_cell->chain;
 
-    if (a_new_atom_hash) { // Atom is new and need to be distributed for the net
-        dap_cluster_t *l_net_cluster = dap_cluster_find(dap_guuid_compose(l_chain->net_id.uint64, 0));
-        if (l_net_cluster) {
-            size_t l_pkt_size = a_atom_size + sizeof(dap_chain_ch_pkt_t);
-            dap_chain_ch_pkt_t *l_pkt = dap_chain_ch_pkt_new(l_chain->net_id, l_chain->id,
-                                                             a_chain_cell->id, a_atom, a_atom_size,
-                                                             DAP_CHAIN_CH_PKT_VERSION_CURRENT);
-            if (l_pkt) {
-                dap_gossip_msg_issue(l_net_cluster, DAP_CHAIN_CH_ID, l_pkt, l_pkt_size, a_new_atom_hash);
-                DAP_DELETE(l_pkt);
-            }
+    // Persist first, announce second: an atom that failed to reach canonical
+    // storage (full disk, short write, a refused cell) must not be propagated
+    // to the network as if we had accepted it. Peers would build on a block
+    // this node cannot replay after a restart.
+    ssize_t l_ret = dap_chain_cell_file_append(a_chain_cell, a_atom, a_atom_size);
+    if (l_ret < 0 || !a_new_atom_hash)
+        return l_ret;
+
+    dap_cluster_t *l_net_cluster = dap_cluster_find(dap_guuid_compose(l_chain->net_id.uint64, 0));
+    if (l_net_cluster) {
+        size_t l_pkt_size = a_atom_size + sizeof(dap_chain_ch_pkt_t);
+        dap_chain_ch_pkt_t *l_pkt = dap_chain_ch_pkt_new(l_chain->net_id, l_chain->id,
+                                                         a_chain_cell->id, a_atom, a_atom_size,
+                                                         DAP_CHAIN_CH_PKT_VERSION_CURRENT);
+        if (l_pkt) {
+            dap_gossip_msg_issue(l_net_cluster, DAP_CHAIN_CH_ID, l_pkt, l_pkt_size, a_new_atom_hash);
+            DAP_DELETE(l_pkt);
         }
     }
-    return dap_chain_cell_file_append(a_chain_cell, a_atom, a_atom_size);
+    return l_ret;
 }
 
 /**
