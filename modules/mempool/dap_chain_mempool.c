@@ -1076,10 +1076,12 @@ static char *s_collect_tx_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t 
         s_collect_error_set("cannot read pending mempool claims");
         goto unlock;
     }
-    if (a_max_blocks) {
-        // Automatic collection submits one claim at a time: while a claim from
-        // this signer waits in the mempool a second one would duplicate its
-        // inputs and only waste fee or get rejected as a double spend.
+    if (a_max_blocks && a_min_blocks > 1) {
+        // Automatic collection (not an explicit "renew") submits one claim at
+        // a time: while a claim from this signer waits in the mempool a second
+        // one would duplicate its inputs and only waste fee or get rejected as
+        // a double spend. Explicit renew skips pending candidates and keeps
+        // collecting the rest.
         for (size_t i = 0; i < l_count; i++)
             if (l_candidates[i].pending) {
                 s_collect_error_set("a collect transaction is already pending in mempool");
@@ -1130,12 +1132,16 @@ static char *s_collect_tx_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t 
             goto unlock;
     }
     if (l_blocks_used < a_min_blocks || compare256(l_value_out, a_min_value) < 0) {
-        char l_msg[240];
+        char l_msg[260];
+        const char *l_why = (l_count && l_skipped_pending == l_count)
+                ? "all requested blocks already have a claim pending in mempool"
+                : (l_blocks_used < a_min_blocks ? "not enough claimable blocks"
+                                                : "value below the collection threshold");
         snprintf(l_msg, sizeof(l_msg),
                  "%s: claimable %zu block(s), %zu pending, %zu already collected, "
-                 "%zu not valued locally, %zu zero; below the collection threshold",
+                 "%zu not valued locally, %zu zero (%s)",
                  l_kind, l_blocks_used, l_skipped_pending, l_skipped_used,
-                 l_skipped_unvalued, l_skipped_zero);
+                 l_skipped_unvalued, l_skipped_zero, l_why);
         s_collect_error_set(l_msg);
         goto unlock;
     }
@@ -1144,8 +1150,10 @@ static char *s_collect_tx_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t 
     dap_chain_addr_t l_addr_fee = c_dap_chain_addr_blank;
     if (dap_chain_net_tx_get_fee(l_chain->net_id, &l_net_fee, &l_addr_fee) &&
         (SUM_256_256(l_total_fee, l_net_fee, &l_total_fee) ||
-         dap_chain_datum_tx_add_out_ext_item(&l_tx, &l_addr_fee, l_net_fee, l_ticker) != 1))
+         dap_chain_datum_tx_add_out_ext_item(&l_tx, &l_addr_fee, l_net_fee, l_ticker) != 1)) {
+        s_collect_error_set("cannot add the network fee output to the collection transaction");
         goto unlock;
+    }
     if (!IS_ZERO_256(a_value_fee) && dap_chain_datum_tx_add_fee_item(&l_tx, a_value_fee) != 1) {
         s_collect_error_set("cannot add the fee item to the collection transaction");
         goto unlock;
@@ -1173,8 +1181,10 @@ static char *s_collect_tx_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t 
     }
     if ((!IS_ZERO_256(l_value_out) && dap_chain_datum_tx_add_out_ext_item(&l_tx, a_addr_to, l_value_out, l_ticker) != 1) ||
         (!IS_ZERO_256(l_value_tax) && dap_chain_datum_tx_add_out_ext_item(&l_tx, &l_key_item->sovereign_addr, l_value_tax, l_ticker) != 1) ||
-        dap_chain_datum_tx_add_sign_item(&l_tx, a_key) != 1)
+        dap_chain_datum_tx_add_sign_item(&l_tx, a_key) != 1) {
+        s_collect_error_set("cannot build the payout outputs or sign the collection transaction");
         goto unlock;
+    }
 
     size_t l_tx_size = dap_chain_datum_tx_get_size(l_tx);
     dap_hash_fast_t l_tx_hash;
@@ -1193,6 +1203,8 @@ static char *s_collect_tx_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t 
         DAP_DELETE(l_datum);
         if (!l_ret)
             s_collect_error_set("cannot place the collection transaction in mempool");
+    } else {
+        s_collect_error_set("out of memory");
     }
 unlock:
     pthread_mutex_unlock(&s_collect_lock);
@@ -2238,11 +2250,6 @@ static void enc_http_reply_encode_new(struct dap_http_simple *a_http_simple, dap
 void chain_mempool_proc(struct dap_http_simple *cl_st, void * arg)
 {
     http_status_code_t * return_code = (http_status_code_t*) arg;
-    // save key while it alive, i.e. still exist
-    dap_enc_key_t *l_enc_key = dap_enc_ks_find_http(cl_st->http_client);
-    //dap_enc_key_serialize_t *key_ser = dap_enc_key_serialize(key_tmp);
-    //dap_enc_key_t *key = dap_enc_key_deserialize(key_ser, sizeof(dap_enc_key_serialize_t));
-
     // read header
     dap_http_header_t *hdr_session_close_id =
             (cl_st->http_client) ? dap_http_header_find(cl_st->http_client->in_headers, "SessionCloseAfterRequest") : NULL;
@@ -2299,9 +2306,9 @@ void chain_mempool_proc(struct dap_http_simple *cl_st, void * arg)
                         l_enc_delegate->response = strdup("0");
                         log_it(L_INFO, "Check hash: key=%s result: Absent", a_key);
                     }
-                    l_enc_delegate->response_size = l_datum_size;
+                    l_enc_delegate->response_size = strlen(l_enc_delegate->response);
                     *return_code = Http_Status_OK;
-                    enc_http_reply_encode_new(cl_st, l_enc_key, l_enc_delegate);
+                    enc_http_reply_encode_new(cl_st, l_enc_delegate->key, l_enc_delegate);
                     break;
 
                 case DAP_DATUM_MEMPOOL_DEL: // delete datum in base
@@ -2313,15 +2320,17 @@ void chain_mempool_proc(struct dap_http_simple *cl_st, void * arg)
                         l_enc_delegate->response = dap_strdup("0");
                         log_it(L_INFO, "Delete hash: key=%s result: False!", a_key);
                     }
+                    l_enc_delegate->response_size = l_enc_delegate->response ? strlen(l_enc_delegate->response) : 0;
                     // TODO rework to async processing and return result of delete action
                     *return_code = Http_Status_OK;
-                    enc_http_reply_encode_new(cl_st, l_enc_key, l_enc_delegate);
+                    enc_http_reply_encode_new(cl_st, l_enc_delegate->key, l_enc_delegate);
                     break;
 
                 default: // unsupported command
                     log_it(L_INFO, "Unknown request=%s! key=%s", (suburl) ? suburl : "-", a_key);
                     enc_http_delegate_delete(l_enc_delegate);
-                    dap_enc_ks_delete(hdr_key_id->value);
+                    if (hdr_key_id)
+                        dap_enc_ks_delete(hdr_key_id->value);
                     *return_code = Http_Status_BadRequest;
                     return;
                 }
