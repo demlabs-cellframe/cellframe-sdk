@@ -367,6 +367,69 @@ static int s_snapshot_datum_links_load(void *a_ctx, const uint8_t *a_data, size_
 static int s_snapshot_blocks_index_dump(void *a_ctx, uint64_t a_net_id, dap_string_t *a_out);
 static int s_snapshot_blocks_index_load(void *a_ctx, const uint8_t *a_data, size_t a_size);
 static bool s_snapshot_append(dap_string_t *a_out, const void *a_data, size_t a_size);
+// One reading of the block-chain tip per snapshot save: the blocks_index
+// section and the header anchor must describe the same point of the chain.
+// When the section was dumped at one moment and the anchor read later, blocks
+// accepted in between landed in the header but not in the section - a 1-9
+// block gap on a live chain - and the next start refused the snapshot ("no
+// block index reaches it"). The tip is captured once before the sections are
+// dumped and used for both; a save that finds the block cache behind the
+// captured tip lowers the captured value to the last indexed block instead of
+// dropping the section.
+static _Thread_local bool s_snapshot_tip_valid;
+static _Thread_local uint64_t s_snapshot_tip_num;
+static _Thread_local dap_chain_hash_fast_t s_snapshot_tip_hash;
+
+static dap_chain_t *s_snapshot_esbocs_chain(dap_ledger_t *a_ledger)
+{
+    if (!a_ledger || !a_ledger->net)
+        return NULL;
+    for (dap_chain_t *l_chain = a_ledger->net->pub.chains; l_chain; l_chain = l_chain->next) {
+        const char *l_cs_type = dap_chain_get_cs_type(l_chain);
+        if (l_cs_type && !dap_strcmp(l_cs_type, "esbocs"))
+            return l_chain;
+    }
+    return NULL;
+}
+
+static void s_snapshot_tip_capture(dap_ledger_t *a_ledger)
+{
+    s_snapshot_tip_valid = false;
+    s_snapshot_tip_num = 0;
+    memset(&s_snapshot_tip_hash, 0, sizeof(s_snapshot_tip_hash));
+    dap_chain_t *l_chain = s_snapshot_esbocs_chain(a_ledger);
+    if (l_chain && dap_chain_cs_blocks_get_tip(l_chain, &s_snapshot_tip_num, &s_snapshot_tip_hash)
+            && s_snapshot_tip_num)
+        s_snapshot_tip_valid = true;
+}
+
+static void s_snapshot_tip_clear(void)
+{
+    s_snapshot_tip_valid = false;
+    s_snapshot_tip_num = 0;
+    memset(&s_snapshot_tip_hash, 0, sizeof(s_snapshot_tip_hash));
+}
+
+// Canonical value for this save; a caller outside a save (none today) falls
+// back to the live tip.
+static bool s_snapshot_tip_get(dap_chain_t *a_chain, uint64_t *a_num,
+                               dap_chain_hash_fast_t *a_hash)
+{
+    if (s_snapshot_tip_valid) {
+        *a_num = s_snapshot_tip_num;
+        *a_hash = s_snapshot_tip_hash;
+        return true;
+    }
+    return a_chain && dap_chain_cs_blocks_get_tip(a_chain, a_num, a_hash);
+}
+
+static void s_snapshot_tip_set(uint64_t a_num, const dap_chain_hash_fast_t *a_hash)
+{
+    if (!s_snapshot_tip_valid || !a_num || !a_hash)
+        return;
+    s_snapshot_tip_num = a_num;
+    s_snapshot_tip_hash = *a_hash;
+}
 // Cache writers used when a restored record was missing from GlobalDB.
 static void s_ledger_emission_cache_update(dap_ledger_t *a_ledger, dap_ledger_token_emission_item_t *a_emission_item);
 void s_ledger_stake_lock_cache_update(dap_ledger_t *a_ledger, dap_ledger_stake_lock_item_t *a_stake_lock_item);
@@ -3738,7 +3801,7 @@ static int s_snapshot_blocks_index_dump(void *a_ctx, uint64_t a_net_id, dap_stri
     // honest: a start with a damaged sidecar then rebuilds by the normal scan.
     uint64_t l_tip_num = 0;
     dap_chain_hash_fast_t l_tip_hash = {};
-    bool l_tip_ok = dap_chain_cs_blocks_get_tip(l_chain, &l_tip_num, &l_tip_hash);
+    bool l_tip_ok = s_snapshot_tip_get(l_chain, &l_tip_num, &l_tip_hash);
     // The block cache is walked in hash order; the section must read in block
     // order (the restore validates continuity against the anchor).
     int l_rc = dap_chain_cs_blocks_index_dump_records(l_chain, s_snapshot_blocks_index_put_cb, l_body);
@@ -3748,8 +3811,32 @@ static int s_snapshot_blocks_index_dump(void *a_ctx, uint64_t a_net_id, dap_stri
     }
     size_t l_n = l_body->len / sizeof(dap_chain_cs_blocks_index_rec_t);
     qsort(l_body->str, l_n, sizeof(dap_chain_cs_blocks_index_rec_t), s_blocks_index_rec_cmp);
+    // Blocks accepted after the tip was captured are newer than the state this
+    // snapshot stores: drop them so the section ends exactly at the anchor.
+    if (l_tip_ok) {
+        const dap_chain_cs_blocks_index_rec_t *l_recs =
+                (const dap_chain_cs_blocks_index_rec_t *)l_body->str;
+        while (l_n && l_recs[l_n - 1].num > l_tip_num)
+            --l_n;
+    }
     const dap_chain_cs_blocks_index_rec_t *l_last =
             l_n ? (const dap_chain_cs_blocks_index_rec_t *)l_body->str + (l_n - 1) : NULL;
+    if (l_last && l_tip_ok && s_snapshot_tip_valid
+            && (l_last->num != l_tip_num
+                || memcmp(l_last->hash, &l_tip_hash, sizeof(l_tip_hash)))) {
+        // The block cache ends below the captured tip or reports another hash
+        // (a fork switch while the payload was assembled): anchor the section
+        // and the header at the last indexed block so they still agree. The
+        // blocks above it are re-applied by the next start.
+        dap_chain_hash_fast_t l_last_hash;
+        memcpy(&l_last_hash, l_last->hash, sizeof(l_last_hash));
+        log_it(L_NOTICE, "Ledger snapshot: block index ends at block %" DAP_UINT64_FORMAT_U
+               ", captured tip was %" DAP_UINT64_FORMAT_U " - anchoring at the indexed block",
+               l_last->num, l_tip_num);
+        l_tip_num = l_last->num;
+        l_tip_hash = l_last_hash;
+        s_snapshot_tip_set(l_tip_num, &l_tip_hash);
+    }
     if (!l_last || !l_tip_ok || l_last->num != l_tip_num
             || memcmp(l_last->hash, &l_tip_hash, sizeof(l_tip_hash))) {
         log_it(L_WARNING, "Ledger snapshot: the block index covers %zu record(s) up to block %"
@@ -3761,7 +3848,8 @@ static int s_snapshot_blocks_index_dump(void *a_ctx, uint64_t a_net_id, dap_stri
     }
     uint64_t l_hdr[2] = { a_net_id, l_n };
     bool l_ok = s_snapshot_append(a_out, l_hdr, sizeof(l_hdr))
-            && s_snapshot_append(a_out, l_body->str, l_body->len);
+            && s_snapshot_append(a_out, l_body->str,
+                    l_n * sizeof(dap_chain_cs_blocks_index_rec_t));
     dap_string_free(l_body, true);
     return l_ok ? 0 : -2;
 }
@@ -5158,6 +5246,9 @@ int dap_ledger_snapshot_save(dap_ledger_t *a_ledger, bool a_shutdown)
     uint32_t l_n_sections = 0;
     bool l_full_state = false;
     if (!l_ret) {
+        // One tip reading for the whole save: the blocks_index section and the
+        // header anchor must name the same block (the save-time race).
+        s_snapshot_tip_capture(a_ledger);
         dap_ledger_snapshot_section_desc_t l_descs[DAP_LEDGER_SNAPSHOT_MAX_SECTIONS] = {};
         s_snapshot_buf_t l_sections_buf = {};
         pthread_mutex_lock(&s_snapshot_sections_lock);
@@ -5225,6 +5316,7 @@ int dap_ledger_snapshot_save(dap_ledger_t *a_ledger, bool a_shutdown)
     }
 
     if (l_ret) {
+        s_snapshot_tip_clear();
         log_it(L_ERROR, "Ledger snapshot: allocation error, save aborted");
         DAP_DEL_Z(l_buf.data);
         DAP_DELETE(l_path);
@@ -5266,7 +5358,7 @@ int dap_ledger_snapshot_save(dap_ledger_t *a_ledger, bool a_shutdown)
             continue;
         dap_chain_hash_fast_t l_tip_hash = {};
         uint64_t l_tip_num = 0;
-        if (dap_chain_cs_blocks_get_tip(l_chain, &l_tip_num, &l_tip_hash)) {
+        if (s_snapshot_tip_get(l_chain, &l_tip_num, &l_tip_hash)) {
             // The anchor describes the point the stored state belongs to, so it is
             // the tip: the state here is what this build's replay produced from the
             // whole chain, verified by a full scan. Holding the anchor back instead
@@ -5289,6 +5381,7 @@ int dap_ledger_snapshot_save(dap_ledger_t *a_ledger, bool a_shutdown)
         }
         break;
     }
+    s_snapshot_tip_clear();
 
     FILE *l_file = fopen(l_tmp_path, "wb");
     if (!l_file) {
@@ -9949,6 +10042,33 @@ static int s_ledger_link_block_cmp(const void *a_a, const void *a_b)
     return memcmp(&a->tx_hash, &b->tx_hash, sizeof(a->tx_hash));
 }
 
+// A snapshot whose restored state cannot be trusted (a section failed to
+// restore, or the restored state is not covered by the chain scan) must not be
+// loaded again by the next start: the net load aborts on it (fail-startup) and,
+// left in place, the same partial restore repeats forever - a restart loop
+// (0-rpc, 5-master, 1-master-kelvpn-new during the 5.8-37 rollout). Set the
+// file aside so the next start rebuilds the ledger from the chains by a clean
+// scan instead.
+static void s_snapshot_set_aside(dap_ledger_t *a_ledger)
+{
+    char *l_path = s_snapshot_file_path(a_ledger);
+    if (!l_path)
+        return;
+#ifdef DAP_LEDGER_SNAPSHOT_SKIP_EXPERIMENTAL
+    s_snapshot_quarantine_file(l_path);
+#else
+    char *l_dst = dap_strdup_printf("%s.refused-%ld", l_path, (long)time(NULL));
+    if (l_dst && access(l_path, F_OK) == 0) {
+        if (rename(l_path, l_dst) == 0)
+            log_it(L_WARNING, "Ledger snapshot: %s is unusable and set aside as %s", l_path, l_dst);
+        else
+            log_it(L_ERROR, "Ledger snapshot: can't set %s aside: %s", l_path, dap_strerror(errno));
+    }
+    DAP_DELETE(l_dst);
+#endif
+    DAP_DELETE(l_path);
+}
+
 int dap_ledger_load_end(dap_ledger_t *a_ledger)
 {
     dap_ledger_private_t *l_ledger_pvt = PVT(a_ledger);
@@ -9965,6 +10085,7 @@ int dap_ledger_load_end(dap_ledger_t *a_ledger)
         dap_ledger_snapshot_skip_consume(a_ledger);
         l_ledger_pvt->snapshot_full = false;
         l_ledger_pvt->snapshot_save_blocked = true;
+        s_snapshot_set_aside(a_ledger);
         return log_it(L_CRITICAL, "Ledger snapshot for net %s was only partially restored; "
                       "chain state must be rebuilt before the network can start", a_ledger->net->pub.name), -1;
     }
@@ -10221,6 +10342,8 @@ int dap_ledger_load_end(dap_ledger_t *a_ledger)
                "chain of this network (snapshot from a different branch?); consider "
                "'net -net %s ledger reload' to recompute the balances",
                l_phantoms, a_ledger->net->pub.name);
+    if (l_ledger_pvt->snapshot_sections_broken || l_ledger_pvt->snapshot_save_blocked)
+        s_snapshot_set_aside(a_ledger);
     return (l_ledger_pvt->snapshot_sections_broken || l_ledger_pvt->snapshot_save_blocked) ? -1 : 0;
 }
 

@@ -1784,8 +1784,22 @@ static bool s_esbocs_legacy_mode(dap_chain_t *a_chain)
     static bool s_flag_value;
     if (s_flag_chain == a_chain)
         return s_flag_value;
-    bool l_value = a_chain && a_chain->config
-            && dap_config_get_item_bool_default(a_chain->config, "esbocs", "legacy_5_7_mode", false);
+    // A node without the distro config must not silently fall into the strict
+    // era: the shipped main.cfg sets legacy_5_7_mode=true, and a node that has
+    // no value at all gets the same legacy behaviour plus a loud notice, so
+    // the difference between it and the fleet is visible in the log. The
+    // strict era is entered by a decree (with an activation height), never by
+    // a missing config line.
+    bool l_value = true;
+    bool l_configured = a_chain && a_chain->config
+            && dap_config_get_item_type(a_chain->config, "esbocs", "legacy_5_7_mode")
+                    != DAP_CONFIG_ITEM_UNKNOWN;
+    if (l_configured)
+        l_value = dap_config_get_item_bool_default(a_chain->config, "esbocs", "legacy_5_7_mode", true);
+    else
+        log_it(L_WARNING, "esbocs: legacy_5_7_mode is not set for chain %s - assuming legacy (5.7)"
+               " rules; set it explicitly (the strict era is entered by a decree)", 
+               a_chain ? a_chain->name : "?");
     s_flag_value = l_value;
     s_flag_chain = a_chain;
     return l_value;
