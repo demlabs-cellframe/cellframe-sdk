@@ -266,6 +266,10 @@ typedef struct dap_chain_esbocs_block_collect{
     dap_pkey_t * block_sign_pkey;
     dap_chain_addr_t * collecting_addr;
     dap_chain_cell_id_t cell_id;
+    // Minimum candidates per batch; 0 means the automatic default (10). The
+    // explicit "block autocollect renew" command sets 1 so it withdraws what
+    // can be covered by the fee instead of waiting for the auto threshold.
+    size_t min_blocks;
 }dap_chain_esbocs_block_collect_t;
 
 typedef enum s_com_esbocs_err{
@@ -315,7 +319,9 @@ bool dap_chain_esbocs_get_autocollect_status(dap_chain_net_id_t a_net_id);
 int dap_chain_esbocs_add_block_collect(dap_chain_block_cache_t *a_block_cache,
                                        dap_chain_esbocs_block_collect_t *a_block_collect_params,
                                        dap_chain_block_autocollect_type_t a_type);
-void dap_chain_esbocs_run_block_collect(dap_chain_esbocs_block_collect_t *a_block_collect_params);
+// Run collection on the stored candidates; returns true when at least one
+// collect transaction was submitted to the mempool.
+bool dap_chain_esbocs_run_block_collect(dap_chain_esbocs_block_collect_t *a_block_collect_params);
 bool dap_chain_esbocs_add_validator_to_clusters(dap_chain_net_id_t a_net_id, dap_stream_node_addr_t *a_validator_addr);
 bool dap_chain_esbocs_remove_validator_from_clusters(dap_chain_net_id_t a_net_id, dap_stream_node_addr_t *a_validator_addr);
 

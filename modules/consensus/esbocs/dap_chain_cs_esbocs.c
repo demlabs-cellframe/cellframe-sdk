@@ -1191,18 +1191,30 @@ int dap_chain_esbocs_add_block_collect(dap_chain_block_cache_t *a_block_cache,
     return l_ok ? l_stored : -1;
 }
 
-static void s_run_block_collect(dap_chain_esbocs_block_collect_t *a_params, bool a_fees)
+// One automatic collection batch is bounded: a validator that has been signing
+// for months accumulates thousands of unclaimed blocks, and a single claim with
+// all of them is a multi-megabyte transaction that is slow to build and check.
+// The remaining candidates are collected in the following rounds.
+#define DAP_CHAIN_ESBOCS_COLLECT_BATCH_MAX 1024
+
+static bool s_run_block_collect(dap_chain_esbocs_block_collect_t *a_params, bool a_fees)
 {
     char *l_group = a_fees ? dap_chain_cs_blocks_get_fee_group(a_params->chain->net_name)
                            : dap_chain_cs_blocks_get_reward_group(a_params->chain->net_name);
     if (!l_group)
-        return;
+        return false;
+    size_t l_min_blocks = a_params->min_blocks ? a_params->min_blocks : 10;
     size_t l_count = 0;
     dap_global_db_obj_t *l_objs = dap_global_db_get_all_sync(l_group, &l_count);
-    DAP_DELETE(l_group);
+    dap_chain_net_t *l_net = dap_chain_net_by_id(a_params->chain->net_id);
+    dap_ledger_t *l_ledger = l_net ? l_net->pub.ledger : NULL;
+    dap_hash_fast_t l_signer = {};
+    bool l_have_signer = !a_fees && a_params->block_sign_pkey &&
+                         dap_pkey_get_hash(a_params->block_sign_pkey, &l_signer);
+    bool l_submitted = false;
     // Rows are only candidates. Keep them across enqueue, partial batches and
     // failures: the ledger and mempool decide what can actually be collected.
-    if (l_objs && l_count >= 10) {
+    if (l_objs && l_count >= l_min_blocks) {
         dap_hash_fast_t *l_hashes = DAP_NEW_Z_COUNT(dap_hash_fast_t, l_count);
         dap_list_t *l_nodes = DAP_NEW_Z_COUNT(dap_list_t, l_count), *l_list = NULL;
         if (l_hashes && l_nodes) {
@@ -1211,28 +1223,45 @@ static void s_run_block_collect(dap_chain_esbocs_block_collect_t *a_params, bool
                 if (!l_objs[i].value || l_objs[i].value_len != sizeof(uint256_t) || !l_objs[i].key ||
                     dap_chain_hash_fast_from_hex_str(l_objs[i].key, l_hashes + l_valid))
                     continue;
+                if (l_have_signer && l_ledger &&
+                    dap_ledger_is_used_reward(l_ledger, l_hashes + l_valid, &l_signer)) {
+                    // Already collected on chain: drop the candidate so the table
+                    // does not grow with every block the node has ever signed.
+                    dap_global_db_del_sync(l_group, l_objs[i].key);
+                    continue;
+                }
+                if (l_valid >= DAP_CHAIN_ESBOCS_COLLECT_BATCH_MAX)
+                    continue;
                 l_nodes[l_valid].data = l_hashes + l_valid;
                 DL_APPEND(l_list, l_nodes + l_valid);
                 l_valid++;
             }
-            if (l_valid >= 10) {
+            if (l_valid >= l_min_blocks) {
                 char *l_tx = dap_chain_mempool_tx_collect_auto(DAP_CHAIN_CS_BLOCKS(a_params->chain),
                         a_params->blocks_sign_key, a_params->collecting_addr, l_list, a_params->minimum_fee,
-                        a_fees, 10, a_params->collecting_level);
-                if (l_tx)
+                        a_fees, l_min_blocks, a_params->collecting_level, DAP_CHAIN_ESBOCS_COLLECT_BATCH_MAX);
+                if (l_tx) {
                     log_it(L_NOTICE, "%s collect transaction submitted, hash = %s", a_fees ? "Fee" : "Reward", l_tx);
+                    l_submitted = true;
+                } else {
+                    log_it(L_DEBUG, "%s collect skipped: %s", a_fees ? "Fee" : "Reward",
+                           dap_chain_mempool_collect_last_error());
+                }
                 DAP_DELETE(l_tx);
             }
         }
         DAP_DEL_MULTY(l_hashes, l_nodes);
     }
     dap_global_db_objs_delete(l_objs, l_count);
+    DAP_DELETE(l_group);
+    return l_submitted;
 }
 
-void dap_chain_esbocs_run_block_collect(dap_chain_esbocs_block_collect_t *a_params)
+bool dap_chain_esbocs_run_block_collect(dap_chain_esbocs_block_collect_t *a_params)
 {
-    s_run_block_collect(a_params, true);
-    s_run_block_collect(a_params, false);
+    bool l_fee = s_run_block_collect(a_params, true);
+    bool l_reward = s_run_block_collect(a_params, false);
+    return l_fee || l_reward;
 }
 
 static void s_new_atom_notifier(void *a_arg, dap_chain_t *a_chain, dap_chain_cell_id_t a_id,

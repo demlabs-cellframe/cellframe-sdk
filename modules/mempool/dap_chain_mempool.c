@@ -723,14 +723,15 @@ char *dap_chain_mempool_tx_create(dap_chain_t *a_chain, dap_enc_key_t *a_key_fro
  */
 static char *s_collect_tx_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t *a_key,
         const dap_chain_addr_t *a_addr_to, dap_list_t *a_block_list, uint256_t a_value_fee,
-        const char *a_hash_out_type, bool a_fees, size_t a_min_blocks, uint256_t a_min_value);
+        const char *a_hash_out_type, bool a_fees, size_t a_min_blocks, uint256_t a_min_value,
+        size_t a_max_blocks);
 
 char *dap_chain_mempool_tx_coll_fee_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t *a_key_from,
                                            const dap_chain_addr_t *a_addr_to, dap_list_t *a_block_list,
                                            uint256_t a_value_fee, const char *a_hash_out_type)
 {
     return s_collect_tx_create(a_blocks, a_key_from, a_addr_to, a_block_list, a_value_fee,
-                               a_hash_out_type, true, 1, uint256_0);
+                               a_hash_out_type, true, 1, uint256_0, 0);
 }
 
 /**
@@ -1006,23 +1007,49 @@ static bool s_collect_fee_inputs(dap_chain_datum_tx_t **a_tx, dap_ledger_t *a_le
     return l_ok;
 }
 
+// One failure reason for the caller (CLI/RPC): collection fails for several
+// very different reasons (fee larger than the reward, no block valued locally,
+// a claim already pending in the mempool, a ledger refusal) and the bare
+// "can't create TX" reply left users unable to act on it.
+static _Thread_local char s_collect_last_error[256];
+
+static void s_collect_error_set(const char *a_msg)
+{
+    dap_strncpy(s_collect_last_error, a_msg, sizeof(s_collect_last_error));
+}
+
+const char *dap_chain_mempool_collect_last_error(void)
+{
+    return s_collect_last_error;
+}
+
 static char *s_collect_tx_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t *a_key,
         const dap_chain_addr_t *a_addr_to, dap_list_t *a_block_list, uint256_t a_value_fee,
-        const char *a_hash_out_type, bool a_fees, size_t a_min_blocks, uint256_t a_min_value)
+        const char *a_hash_out_type, bool a_fees, size_t a_min_blocks, uint256_t a_min_value,
+        size_t a_max_blocks)
 {
     // Serialize local manual/automatic collectors through the pending check and insertion.
     static pthread_mutex_t s_collect_lock = PTHREAD_MUTEX_INITIALIZER;
-    dap_return_val_if_fail(a_blocks && a_key && a_addr_to && a_block_list, NULL);
+    const char *l_kind = a_fees ? "fee" : "reward";
+    s_collect_last_error[0] = '\0';
+    if (!a_blocks || !a_key || !a_addr_to || !a_block_list) {
+        s_collect_error_set("invalid collection request parameters");
+        return NULL;
+    }
     dap_chain_t *l_chain = a_blocks->chain;
     dap_chain_net_t *l_net = dap_chain_net_by_id(l_chain->net_id);
     if (!l_net || !l_net->pub.ledger || (!a_fees && !l_chain->callback_calc_reward) ||
         a_addr_to->net_id.uint64 != l_chain->net_id.uint64 || dap_chain_addr_check_sum(a_addr_to) ||
-        dap_chain_addr_is_blank(a_addr_to))
+        dap_chain_addr_is_blank(a_addr_to)) {
+        s_collect_error_set("invalid payout address or chain state");
         return NULL;
+    }
     size_t l_count = dap_list_length(a_block_list), l_unique = 0;
     s_collect_candidate_t *l_candidates = DAP_NEW_Z_COUNT(s_collect_candidate_t, l_count);
-    if (!l_candidates)
+    if (!l_candidates) {
+        s_collect_error_set("out of memory");
         return NULL;
+    }
     for (dap_list_t *it = a_block_list; it; it = it->next)
         if (it->data)
             l_candidates[l_unique++].hash = *(dap_hash_fast_t *)it->data;
@@ -1035,30 +1062,65 @@ static char *s_collect_tx_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t 
     dap_hash_fast_t l_signer;
     dap_chain_datum_tx_t *l_tx = NULL;
     char *l_ret = NULL;
-    if (l_count < a_min_blocks || !dap_pkey_get_hash(l_pkey, &l_signer))
+    if (!l_pkey || !dap_pkey_get_hash(l_pkey, &l_signer)) {
+        s_collect_error_set("cannot derive the signing key hash");
         goto done;
+    }
+    if (l_count < a_min_blocks) {
+        s_collect_error_set("not enough candidate blocks");
+        goto done;
+    }
 
     pthread_mutex_lock(&s_collect_lock);
-    if (!a_fees && !s_collect_mark_pending_rewards(l_chain, &l_signer, l_candidates, l_count))
+    if (!a_fees && !s_collect_mark_pending_rewards(l_chain, &l_signer, l_candidates, l_count)) {
+        s_collect_error_set("cannot read pending mempool claims");
         goto unlock;
-    if (!(l_tx = dap_chain_datum_tx_create()))
+    }
+    if (a_max_blocks) {
+        // Automatic collection submits one claim at a time: while a claim from
+        // this signer waits in the mempool a second one would duplicate its
+        // inputs and only waste fee or get rejected as a double spend.
+        for (size_t i = 0; i < l_count; i++)
+            if (l_candidates[i].pending) {
+                s_collect_error_set("a collect transaction is already pending in mempool");
+                goto unlock;
+            }
+    }
+    if (!(l_tx = dap_chain_datum_tx_create())) {
+        s_collect_error_set("out of memory");
         goto unlock;
+    }
     dap_ledger_t *l_ledger = l_net->pub.ledger;
     const char *l_ticker = l_net->pub.native_ticker;
     uint256_t l_value_out = uint256_0;
     size_t l_blocks_used = 0;
+    size_t l_skipped_pending = 0, l_skipped_used = 0, l_skipped_unvalued = 0, l_skipped_zero = 0;
     for (size_t i = 0; i < l_count; i++) {
+        if (a_max_blocks && l_blocks_used >= a_max_blocks)
+            break;
         dap_hash_fast_t *l_hash = &l_candidates[i].hash;
         uint256_t l_value = uint256_0;
         if (a_fees) {
             if (!s_collect_fee_inputs(&l_tx, l_ledger, dap_chain_block_cache_get_by_hash(a_blocks, l_hash), l_pkey, &l_value))
                 goto unlock;
         } else {
-            if (l_candidates[i].pending || dap_ledger_is_used_reward(l_ledger, l_hash, &l_signer))
+            if (l_candidates[i].pending) {
+                l_skipped_pending++;
                 continue;
-            if (!l_chain->callback_calc_reward(l_chain, l_hash, l_pkey, &l_value))
+            }
+            if (dap_ledger_is_used_reward(l_ledger, l_hash, &l_signer)) {
+                l_skipped_used++;
+                continue;
+            }
+            if (!l_chain->callback_calc_reward(l_chain, l_hash, l_pkey, &l_value)) {
+                l_skipped_unvalued++;
                 continue;   // value unavailable locally - never claim a guessed amount
-            if (!IS_ZERO_256(l_value) && dap_chain_datum_tx_add_in_reward_item(&l_tx, l_hash) != 1)
+            }
+            if (IS_ZERO_256(l_value)) {
+                l_skipped_zero++;
+                continue;
+            }
+            if (dap_chain_datum_tx_add_in_reward_item(&l_tx, l_hash) != 1)
                 goto unlock;
         }
         if (IS_ZERO_256(l_value))
@@ -1067,8 +1129,16 @@ static char *s_collect_tx_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t 
         if (SUM_256_256(l_value_out, l_value, &l_value_out))
             goto unlock;
     }
-    if (l_blocks_used < a_min_blocks || compare256(l_value_out, a_min_value) < 0)
+    if (l_blocks_used < a_min_blocks || compare256(l_value_out, a_min_value) < 0) {
+        char l_msg[240];
+        snprintf(l_msg, sizeof(l_msg),
+                 "%s: claimable %zu block(s), %zu pending, %zu already collected, "
+                 "%zu not valued locally, %zu zero; below the collection threshold",
+                 l_kind, l_blocks_used, l_skipped_pending, l_skipped_used,
+                 l_skipped_unvalued, l_skipped_zero);
+        s_collect_error_set(l_msg);
         goto unlock;
+    }
 
     uint256_t l_net_fee = uint256_0, l_total_fee = a_value_fee;
     dap_chain_addr_t l_addr_fee = c_dap_chain_addr_blank;
@@ -1076,10 +1146,23 @@ static char *s_collect_tx_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t 
         (SUM_256_256(l_total_fee, l_net_fee, &l_total_fee) ||
          dap_chain_datum_tx_add_out_ext_item(&l_tx, &l_addr_fee, l_net_fee, l_ticker) != 1))
         goto unlock;
-    if ((!IS_ZERO_256(a_value_fee) && dap_chain_datum_tx_add_fee_item(&l_tx, a_value_fee) != 1) ||
-        (a_fees && compare256(l_value_out, l_total_fee) <= 0) ||
-        SUBTRACT_256_256(l_value_out, l_total_fee, &l_value_out))
+    if (!IS_ZERO_256(a_value_fee) && dap_chain_datum_tx_add_fee_item(&l_tx, a_value_fee) != 1) {
+        s_collect_error_set("cannot add the fee item to the collection transaction");
         goto unlock;
+    }
+    uint256_t l_value_before_fee = l_value_out;
+    if ((a_fees && compare256(l_value_out, l_total_fee) <= 0) ||
+        SUBTRACT_256_256(l_value_out, l_total_fee, &l_value_out)) {
+        char l_msg[220];
+        char *l_val_str = dap_chain_balance_to_coins(l_value_before_fee);
+        char *l_fee_str = dap_chain_balance_to_coins(l_total_fee);
+        snprintf(l_msg, sizeof(l_msg), "%s %s cannot cover the fee %s",
+                 l_kind, l_val_str ? l_val_str : "0", l_fee_str ? l_fee_str : "0");
+        s_collect_error_set(l_msg);
+        DAP_DEL_Z(l_val_str);
+        DAP_DEL_Z(l_fee_str);
+        goto unlock;
+    }
 
     uint256_t l_value_tax = uint256_0;
     dap_chain_net_srv_stake_item_t *l_key_item = dap_chain_net_srv_stake_check_pkey_hash(l_chain->net_id, &l_signer);
@@ -1098,13 +1181,18 @@ static char *s_collect_tx_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t 
     dap_hash_fast(l_tx, l_tx_size, &l_tx_hash);
     int l_check = dap_ledger_tx_add_check(l_ledger, l_tx, l_tx_size, &l_tx_hash);
     if (l_check) {
-        log_it(L_WARNING, "%s collection not submitted: ledger check failed (%d)", a_fees ? "Fee" : "Reward", l_check);
+        char l_msg[220];
+        snprintf(l_msg, sizeof(l_msg), "%s collection rejected by ledger (%d: %s)",
+                 l_kind, l_check, dap_ledger_check_error_str(l_check));
+        s_collect_error_set(l_msg);
         goto unlock;
     }
     dap_chain_datum_t *l_datum = dap_chain_datum_create(DAP_CHAIN_DATUM_TX, l_tx, l_tx_size);
     if (l_datum) {
         l_ret = dap_chain_mempool_datum_add(l_datum, l_chain, a_hash_out_type);
         DAP_DELETE(l_datum);
+        if (!l_ret)
+            s_collect_error_set("cannot place the collection transaction in mempool");
     }
 unlock:
     pthread_mutex_unlock(&s_collect_lock);
@@ -1118,15 +1206,15 @@ char *dap_chain_mempool_tx_reward_create(dap_chain_cs_blocks_t *a_blocks, dap_en
         dap_chain_addr_t *a_addr_to, dap_list_t *a_block_list, uint256_t a_value_fee, const char *a_hash_out_type)
 {
     return s_collect_tx_create(a_blocks, a_sign_key, a_addr_to, a_block_list, a_value_fee,
-                               a_hash_out_type, false, 1, uint256_0);
+                               a_hash_out_type, false, 1, uint256_0, 0);
 }
 
 char *dap_chain_mempool_tx_collect_auto(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t *a_sign_key,
         const dap_chain_addr_t *a_addr_to, dap_list_t *a_block_list, uint256_t a_value_fee,
-        bool a_fees, size_t a_min_blocks, uint256_t a_min_value)
+        bool a_fees, size_t a_min_blocks, uint256_t a_min_value, size_t a_max_blocks)
 {
     return s_collect_tx_create(a_blocks, a_sign_key, a_addr_to, a_block_list, a_value_fee,
-                               "hex", a_fees, a_min_blocks, a_min_value);
+                               "hex", a_fees, a_min_blocks, a_min_value, a_max_blocks);
 }
 
 /**

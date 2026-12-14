@@ -1866,8 +1866,13 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
                 DAP_DELETE(l_val);
                 dap_cli_cmd_reply_add(a_json_arr_reply, json_obj_out);
             } else {
-                dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_HASH_ERR,
-                                            "Can't create %s collect TX\n", l_subcmd_str);
+                const char *l_reason = dap_chain_mempool_collect_last_error();
+                if (l_reason && *l_reason)
+                    dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_HASH_ERR,
+                                           "Can't create %s collect TX: %s", l_subcmd_str, l_reason);
+                else
+                    dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_BLOCK_HASH_ERR,
+                                           "Can't create %s collect TX\n", l_subcmd_str);
                 return DAP_CHAIN_NODE_CLI_COM_BLOCK_HASH_ERR;
             }
         }break;
@@ -1918,7 +1923,11 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
                     return DAP_CHAIN_NODE_CLI_COM_BLOCK_PUB_KEY_ERR;
                 }
                 dap_chain_esbocs_block_collect_t l_block_collect_params = (dap_chain_esbocs_block_collect_t){
-                        .collecting_level = dap_chain_esbocs_get_collecting_level(l_chain),
+                        // Explicit renew: withdraw everything that can cover the
+                        // fee instead of waiting for the automatic thresholds
+                        // (10 blocks / collecting_level, default 10 native).
+                        .collecting_level = uint256_0,
+                        .min_blocks = 1,
                         .minimum_fee = dap_chain_esbocs_get_fee(l_chain->net_id),
                         .chain = l_chain,
                         .blocks_sign_key = l_cert->enc_key,
@@ -1965,12 +1974,19 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
                         l_stored++;
                     }
                 }
-                dap_chain_esbocs_run_block_collect(&l_block_collect_params);
+                bool l_collected = dap_chain_esbocs_run_block_collect(&l_block_collect_params);
+                const char *l_collect_reason = dap_chain_mempool_collect_last_error();
                 DAP_DEL_MULTY(l_hashes, l_pub_key, l_addr);
                 dap_cli_cmd_reply_add(a_json_arr_reply, l_rows);
                 json_object *l_reply = json_object_new_object();
-                char *l_status = dap_strdup_printf("%s.%s: Stored %zu fee/reward candidates; %zu blocks could not be fully renewed",
-                                                     l_net->pub.name, l_chain->name, l_stored, l_failed);
+                char *l_status = l_collected
+                    ? dap_strdup_printf("%s.%s: Stored %zu fee/reward candidates; collect transaction submitted to mempool; %zu blocks could not be fully renewed",
+                                        l_net->pub.name, l_chain->name, l_stored, l_failed)
+                    : dap_strdup_printf("%s.%s: Stored %zu fee/reward candidates; no collect transaction%s%s; %zu blocks could not be fully renewed",
+                                        l_net->pub.name, l_chain->name, l_stored,
+                                        (l_collect_reason && *l_collect_reason) ? ": " : "",
+                                        (l_collect_reason && *l_collect_reason) ? l_collect_reason : " (nothing collectible)",
+                                        l_failed);
                 json_object_object_add(l_reply, "status", json_object_new_string(l_status));
                 DAP_DELETE(l_status);
                 dap_cli_cmd_reply_add(a_json_arr_reply, l_reply);
@@ -2020,20 +2036,19 @@ static dap_list_t *s_block_parse_str_list(char *a_hash_str, size_t *a_hash_size,
     while (l_hashes_str) {
         l_hashes_str = dap_strstrip(l_hashes_str);
         if (!l_hashes_str || dap_chain_hash_fast_from_str(l_hashes_str, &l_hash_block)) {
-            log_it(L_WARNING, "Can't convert string %s to hash", l_hashes_str ? l_hashes_str : "(null)");
-            l_hashes_pos = 0;
-            break;
+            log_it(L_WARNING, "Can't convert string %s to hash - skipped", l_hashes_str ? l_hashes_str : "(null)");
+            l_hashes_str = strtok_r(NULL, ",", &l_hashes_tmp_ptrs);
+            continue;
         }
         dap_chain_block_t *l_block = (dap_chain_block_t *)dap_chain_get_atom_by_hash(a_chain, &l_hash_block, NULL);
         if (!l_block) {
-            log_it(L_WARNING, "There is no block pointed by hash %s", l_hashes_str);
-            l_hashes_pos = 0;
-            break;
+            log_it(L_WARNING, "There is no block pointed by hash %s - skipped", l_hashes_str);
+            l_hashes_str = strtok_r(NULL, ",", &l_hashes_tmp_ptrs);
+            continue;
         }
         dap_hash_fast_t *l_block_hash_new = DAP_DUP(&l_hash_block);
         if (!l_block_hash_new) {
             log_it(L_CRITICAL, "Memory allocaton error");
-            l_hashes_pos = 0;
             break;
         }
         l_block_list = dap_list_append(l_block_list, l_block_hash_new);
