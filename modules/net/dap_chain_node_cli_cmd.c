@@ -10030,14 +10030,28 @@ int com_chain_cache(int a_argc, char **a_argv, void **a_str_reply, int a_version
     dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-chain", &l_chain_name);
     dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-class", &l_class);
 
-    // Destructive subcommands are administrative: they change live state and are
-    // not published to non-loopback callers (they are not in allowed_cmd).
+    // Destructive subcommands are administrative. They are enabled by default for the local
+    // CLI (the operator at the node), but a remote/RPC caller must not inherit that default:
+    // without an explicit [chain_cache] allow_management setting remote callers are denied.
+    // Setting true explicitly opens them to every caller the transport already permits;
+    // setting false disables them everywhere.
     bool l_manage = !dap_strcmp(l_sub, "rebuild")
             || (l_drop_what && (!dap_strcmp(l_drop_what, "state") || !dap_strcmp(l_drop_what, "datums")));
-    if (l_manage && !dap_config_get_item_bool_default(g_config, "chain_cache", "allow_management", false)) {
-        dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR,
-                "chain cache %s is disabled: set [chain_cache] allow_management=true", l_sub);
-        return -DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR;
+    if (l_manage) {
+        dap_config_item_type_t l_manage_cfg = dap_config_get_item_type(g_config, "chain_cache", "allow_management");
+        bool l_manage_explicit = l_manage_cfg != DAP_CONFIG_ITEM_UNKNOWN;
+        bool l_manage_allowed = l_manage_explicit
+                ? dap_config_get_item_bool_default(g_config, "chain_cache", "allow_management", false)
+                : dap_cli_server_cmd_caller_is_local();
+        if (!l_manage_allowed) {
+            dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR,
+                    l_manage_explicit
+                        ? "chain cache %s is disabled by [chain_cache] allow_management=false"
+                        : "chain cache %s is available for the local CLI only by default: "
+                          "set [chain_cache] allow_management=true to allow remote/RPC callers",
+                    l_sub);
+            return -DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR;
+        }
     }
     if (!dap_strcmp(l_sub, "rebuild")
             && dap_cli_server_cmd_check_option(a_argv, arg_index, a_argc, "-yes") == -1) {

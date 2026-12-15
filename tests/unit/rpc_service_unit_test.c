@@ -131,6 +131,43 @@ static void s_test_loopback_detection(void)
     dap_pass_msg("HTTP RPC loopback detection test passed");
 }
 
+/* Effective-local classification behind a reverse proxy: loopback peer without forwarded headers
+ * stays local; a non-loopback client reported by X-Forwarded-For/X-Real-IP (including a spoofed
+ * prefix in front of the real address) is remote; all-loopback chains stay local. */
+static void s_test_request_local_classification(void)
+{
+    struct sockaddr_storage l_peer = { 0 };
+    struct sockaddr_in *l_in = (struct sockaddr_in *)&l_peer;
+    l_peer.ss_family = AF_INET;
+    l_in->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    dap_assert(dap_cli_server_request_is_local(&l_peer, NULL, NULL),
+               "A direct loopback peer without proxy headers is local");
+    dap_assert(dap_cli_server_request_is_local(&l_peer, "127.0.0.1", "127.0.0.1"),
+               "A proxy reporting a loopback client stays local");
+    dap_assert(dap_cli_server_request_is_local(&l_peer, "127.0.0.1, 127.0.0.1", NULL),
+               "An all-loopback forwarded chain stays local");
+    dap_assert(!dap_cli_server_request_is_local(&l_peer, "203.0.113.5", NULL),
+               "An external X-Forwarded-For client behind the local proxy is remote");
+    dap_assert(!dap_cli_server_request_is_local(&l_peer, NULL, "203.0.113.5"),
+               "An external X-Real-IP client behind the local proxy is remote");
+    dap_assert(!dap_cli_server_request_is_local(&l_peer, "127.0.0.1, 203.0.113.5", "203.0.113.5"),
+               "A spoofed loopback prefix cannot hide the real proxied client");
+    dap_assert(!dap_cli_server_request_is_local(&l_peer, "not-an-address", NULL),
+               "A malformed forwarded address fails closed as remote");
+    dap_assert(!dap_cli_server_request_is_local(&l_peer, "", NULL),
+               "An empty forwarded header fails closed as remote");
+
+    struct sockaddr_storage l_remote = { 0 };
+    struct sockaddr_in *l_rin = (struct sockaddr_in *)&l_remote;
+    l_remote.ss_family = AF_INET;
+    l_rin->sin_addr.s_addr = htonl(0x0A000001);
+    dap_assert(!dap_cli_server_request_is_local(&l_remote, "127.0.0.1", "127.0.0.1"),
+               "A non-loopback peer cannot promote itself to local with a forwarded header");
+
+    dap_pass_msg("HTTP RPC local-request classification test passed");
+}
+
 /* Looks the command up in the index and returns its "public" flag, or -1 when absent. */
 static int s_index_flag_of(const char *a_index, const char *a_cmd)
 {
@@ -226,6 +263,36 @@ static void s_test_raw_reply_channel(void)
     dap_pass_msg("HTTP RPC raw reply channel test passed");
 }
 
+static int s_caller_cmd_func(int a_argc, char **a_argv, void **a_reply, int a_version)
+{
+    (void)a_argc; (void)a_argv; (void)a_version;
+    dap_cli_server_cmd_set_reply_text(a_reply, "%s",
+            dap_cli_server_cmd_caller_is_local() ? "local" : "remote");
+    return 0;
+}
+
+/* The caller classification reaches command handlers through the executor context. */
+static void s_test_caller_context(void)
+{
+    dap_assert_PIF(dap_cli_server_cmd_add("rpc_service_test_caller_cmd", s_caller_cmd_func, NULL,
+                                          "caller context test command", NULL) != NULL,
+                   "Caller context test command registers");
+    char *l_req = dap_strdup("{\"method\":\"rpc_service_test_caller_cmd\",\"params\":[],\"id\":7}");
+    char *l_resp = dap_cli_cmd_exec_json_ex(json_tokener_parse(l_req), false);
+    DAP_DELETE(l_req);
+    dap_assert_PIF(l_resp != NULL, "Remote executor context produces a response");
+    dap_assert(strstr(l_resp, "remote") != NULL, "A remote caller is reported as remote to the command");
+    DAP_DELETE(l_resp);
+
+    l_req = dap_strdup("{\"method\":\"rpc_service_test_caller_cmd\",\"params\":[],\"id\":8}");
+    l_resp = dap_cli_cmd_exec_json(json_tokener_parse(l_req));
+    DAP_DELETE(l_req);
+    dap_assert_PIF(l_resp != NULL, "Local executor context produces a response");
+    dap_assert(strstr(l_resp, "local") != NULL, "A direct call is reported as local to the command");
+    DAP_DELETE(l_resp);
+    dap_pass_msg("HTTP RPC caller context test passed");
+}
+
 static void s_test_ready_default(void)
 {
     char l_reason[128];
@@ -245,11 +312,13 @@ int main(void)
 
     s_test_method_visibility();
     s_test_loopback_detection();
+    s_test_request_local_classification();
     s_test_command_index();
     s_test_raw_reply_channel();
+    s_test_caller_context();
     s_test_ready_default();
 
-    printf("All HTTP RPC service unit tests passed (4 tests)!\n"); fflush(stdout);
+    printf("All HTTP RPC service unit tests passed (6 tests)!\n"); fflush(stdout);
 
     return 0;
 }
