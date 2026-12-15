@@ -1172,6 +1172,9 @@ int dap_chain_esbocs_add_block_collect(dap_chain_block_cache_t *a_block_cache,
     if ((a_type == DAP_CHAIN_BLOCK_COLLECT_BOTH || a_type == DAP_CHAIN_BLOCK_COLLECT_REWARDS) &&
         l_chain->callback_calc_reward && dap_pkey_get_hash(a_params->block_sign_pkey, &l_signer) &&
         dap_chain_block_sign_match_pkey(a_block_cache->block, a_block_cache->block_size, a_params->block_sign_pkey) &&
+        // Blocks before reward activation never had a reward: not an error
+        // ("could not renew") - the old renew skipped them outright.
+        a_block_cache->block->hdr.ts_created >= DAP_REWARD_INIT_TIMESTAMP &&
         !dap_ledger_is_used_reward(l_net->pub.ledger, &a_block_cache->block_hash, &l_signer)) {
         uint256_t l_value = uint256_0;
         if (!l_chain->callback_calc_reward(l_chain, &a_block_cache->block_hash,
@@ -1221,8 +1224,13 @@ static bool s_run_block_collect(dap_chain_esbocs_block_collect_t *a_params, bool
             size_t l_valid = 0;
             for (size_t i = 0; i < l_count; i++) {
                 if (!l_objs[i].value || l_objs[i].value_len != sizeof(uint256_t) || !l_objs[i].key ||
-                    dap_chain_hash_fast_from_hex_str(l_objs[i].key, l_hashes + l_valid))
+                    dap_chain_hash_fast_from_hex_str(l_objs[i].key, l_hashes + l_valid)) {
+                    // A malformed candidate row (older/corrupt table) must not
+                    // keep occupying the table forever: drop it while we see it.
+                    if (l_objs[i].key && *l_objs[i].key)
+                        dap_global_db_del_sync(l_group, l_objs[i].key);
                     continue;
+                }
                 if (l_have_signer && l_ledger &&
                     dap_ledger_is_used_reward(l_ledger, l_hashes + l_valid, &l_signer)) {
                     // Already collected on chain: drop the candidate so the table

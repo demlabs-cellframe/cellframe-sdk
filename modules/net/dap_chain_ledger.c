@@ -3133,6 +3133,8 @@ static void s_threshold_txs_free(dap_ledger_t *a_ledger)
 }
 
 static void s_load_cache_finish(dap_ledger_t *a_ledger);
+static void s_ledger_tx_rewards_note(dap_ledger_t *a_ledger, dap_chain_datum_tx_t *a_tx,
+        const dap_hash_fast_t *a_tx_hash);
 static bool s_load_cache_gdb_loaded_txs_callback(dap_global_db_instance_t *a_dbi, int a_rc,
         const char *a_group, const size_t a_values_total, const size_t a_values_count,
         dap_global_db_obj_t *a_values, void *a_arg);
@@ -3296,6 +3298,12 @@ static bool s_load_cache_gdb_loaded_txs_callback(dap_global_db_instance_t *a_dbi
         else
             HASH_ADD_INORDER(hh, l_ledger_pvt->ledger_items, tx_hash_fast, sizeof(dap_chain_hash_fast_t), l_tx_item, s_sort_ledger_tx_item);
         pthread_rwlock_unlock(&l_ledger_pvt->ledger_rwlock);
+        // The cached transaction body is already present, so the chain scan's
+        // dap_ledger_tx_load() sees it as complete and never runs the add-path
+        // service notification for it. Rebuild the spent-reward marks here -
+        // without them is_used_reward() reported every historic reward as
+        // unclaimed and renewal tried to claim already-spent rewards.
+        s_ledger_tx_rewards_note(l_ledger, l_tx_item->tx, &l_tx_item->tx_hash_fast);
     }
     // The balances stage is the one that ends the load (sets load_end); without this the
     // loader thread waits on load_cond forever (the chain used to stop right here).
@@ -5814,7 +5822,7 @@ typedef struct s_snapshot_blocks_index_span {
 // end with all declared records structurally valid. a_index receives what the
 // blocks_index section covers (may be NULL).
 static int s_snapshot_validate_payload(const dap_ledger_snapshot_header_t *a_hdr, const uint8_t *a_payload,
-        size_t a_size, s_snapshot_blocks_index_span_t *a_index)
+        size_t a_size, s_snapshot_blocks_index_span_t *a_index, bool a_require_esbocs)
 {
     if (a_index)
         memset(a_index, 0, sizeof(*a_index));
@@ -5865,6 +5873,7 @@ static int s_snapshot_validate_payload(const dap_ledger_snapshot_header_t *a_hdr
             l_ptr += l_rec->addr_size + l_rec->ticker_len + sizeof(uint256_t) + sizeof(dap_chain_hash_fast_t);
         }
     }
+    bool l_have_ledger_state = false, l_have_net_params = false, l_have_esbocs_state = false;
     if ((a_hdr->flags & 0x2u) && a_hdr->n_sections) {
         if (!a_payload || a_hdr->n_sections > DAP_LEDGER_SNAPSHOT_MAX_SECTIONS)
             return -1;
@@ -5878,6 +5887,12 @@ static int s_snapshot_validate_payload(const dap_ledger_snapshot_header_t *a_hdr
             if (!memchr(l_desc[i].name, 0, sizeof(l_desc[i].name))
                     || l_desc[i].size > (uint64_t)(l_end - l_ptr))
                 return -1;
+            if (!dap_strcmp(l_desc[i].name, DAP_LEDGER_SNAPSHOT_LEDGER_STATE_SECTION))
+                l_have_ledger_state = true;
+            else if (!dap_strcmp(l_desc[i].name, "net_params"))
+                l_have_net_params = true;
+            else if (!dap_strcmp(l_desc[i].name, "esbocs_state"))
+                l_have_esbocs_state = true;
             if (crc64(l_ptr, l_desc[i].size) != l_desc[i].crc64)
                 return -1;
             if (a_index && !dap_strcmp(l_desc[i].name, "blocks_index")) {
@@ -5924,6 +5939,20 @@ static int s_snapshot_validate_payload(const dap_ledger_snapshot_header_t *a_hdr
             }
             l_ptr += l_desc[i].size;
         }
+    }
+    // A complete-state claim is only accepted when the sections that carry
+    // the state which cannot be reconstructed from transaction bodies are
+    // actually present. An older/degraded snapshot with flag bit2 but without
+    // them used to suppress the service replay and leave the reward schedule
+    // (net_params), consensus eras (esbocs_state) or spent-reward marks
+    // (ledger_state) empty or stale - reward claims then failed network-wide.
+    if ((a_hdr->flags & 0x4u) && (!l_have_ledger_state || !l_have_net_params
+            || (a_require_esbocs && !l_have_esbocs_state))) {
+        log_it(L_WARNING, "Ledger snapshot: complete-state claim is incomplete "
+               "(ledger_state=%d net_params=%d esbocs_state=%d) - ignoring, the chains rebuild the state",
+               l_have_ledger_state ? 1 : 0, l_have_net_params ? 1 : 0,
+               l_have_esbocs_state ? 1 : 0);
+        return -1;
     }
     // No trailing bytes: a tail means the counts and the payload disagree.
     return l_ptr == l_end ? 0 : -1;
@@ -6161,7 +6190,16 @@ int dap_ledger_snapshot_load(dap_ledger_t *a_ledger)
         // and a half-applied snapshot would leave the scan double-counting the
         // restored aggregates.
         s_snapshot_blocks_index_span_t l_block_index = {};
-        if (s_snapshot_validate_payload(&l_header, l_payload, l_header.payload_size, &l_block_index)) {
+        bool l_require_esbocs = false;
+        for (dap_chain_t *l_c = a_ledger->net ? a_ledger->net->pub.chains : NULL; l_c; l_c = l_c->next) {
+            const char *l_cs = dap_chain_get_cs_type(l_c);
+            if (l_cs && !dap_strcmp(l_cs, "esbocs")) {
+                l_require_esbocs = true;
+                break;
+            }
+        }
+        if (s_snapshot_validate_payload(&l_header, l_payload, l_header.payload_size, &l_block_index,
+                l_require_esbocs)) {
             log_it(L_WARNING, "Ledger snapshot: %s has an invalid payload structure, ignoring", l_path);
             l_ret = 0;
             break;
@@ -9688,7 +9726,12 @@ int dap_ledger_tx_add(dap_ledger_t *a_ledger, dap_chain_datum_tx_t *a_tx, dap_ha
             l_item->key = l_bound_item->reward_key;
             l_item->spender_tx = *a_tx_hash;
             pthread_rwlock_wrlock(&l_ledger_pvt->rewards_rwlock);
-            HASH_ADD(hh, l_ledger_pvt->rewards, key, sizeof(l_item->key), l_item);
+            dap_ledger_reward_item_t *l_dup = NULL;
+            HASH_FIND(hh, l_ledger_pvt->rewards, &l_item->key, sizeof(l_item->key), l_dup);
+            if (l_dup)
+                DAP_DELETE(l_item);
+            else
+                HASH_ADD(hh, l_ledger_pvt->rewards, key, sizeof(l_item->key), l_item);
             pthread_rwlock_unlock(&l_ledger_pvt->rewards_rwlock);
         }
         l_outs_used--; // Do not calc this output with tx used items
@@ -10756,6 +10799,7 @@ static void s_ledger_tx_service_notify_added(dap_ledger_t *a_ledger, dap_chain_d
     // without it a reward already spent in the restored history would pass the "already
     // used" check and could be spent a second time.
     s_ledger_tx_voting_notify(a_ledger, a_tx, a_tx_hash);
+    s_ledger_tx_rewards_note(a_ledger, a_tx, a_tx_hash);
     byte_t *l_tx_item = NULL;
     size_t l_tx_item_size = 0;
     TX_ITEM_ITER_TX(l_tx_item, l_tx_item_size, a_tx) {
@@ -10763,36 +10807,47 @@ static void s_ledger_tx_service_notify_added(dap_ledger_t *a_ledger, dap_chain_d
         case TX_ITEM_TYPE_EVENT:
             s_ledger_event_verify_add(a_ledger, a_tx_hash, a_tx, true, false);
             break;
-        case TX_ITEM_TYPE_IN_REWARD: {
-            dap_chain_tx_in_reward_t *l_tx_in_reward = (dap_chain_tx_in_reward_t *)l_tx_item;
-            dap_chain_tx_sig_t *l_tx_sig = (dap_chain_tx_sig_t *)dap_chain_datum_tx_item_get(a_tx, NULL, NULL,
-                                                                                              TX_ITEM_TYPE_SIG, NULL);
-            dap_sign_t *l_tx_first_sign = l_tx_sig ? dap_chain_datum_tx_item_sign_get_sig(l_tx_sig) : NULL;
-            if (!l_tx_first_sign)
-                break;
-            dap_ledger_reward_item_t *l_reward_item = DAP_NEW_Z(dap_ledger_reward_item_t);
-            if (!l_reward_item) {
-                log_it(L_CRITICAL, "%s", c_error_memory_alloc);
-                break;
-            }
-            dap_sign_get_pkey_hash(l_tx_first_sign, &l_reward_item->key.sign_pkey_hash);
-            l_reward_item->key.block_hash = l_tx_in_reward->block_hash;
-            l_reward_item->spender_tx = *a_tx_hash;
-            pthread_rwlock_wrlock(&PVT(a_ledger)->rewards_rwlock);
-            // The same reward may be recorded by another transaction of the restored
-            // history already; uthash must not get a second entry for one key.
-            dap_ledger_reward_item_t *l_dup = NULL;
-            HASH_FIND(hh, PVT(a_ledger)->rewards, &l_reward_item->key, sizeof(l_reward_item->key), l_dup);
-            if (l_dup) {
-                DAP_DELETE(l_reward_item);
-            } else {
-                HASH_ADD(hh, PVT(a_ledger)->rewards, key, sizeof(l_reward_item->key), l_reward_item);
-            }
-            pthread_rwlock_unlock(&PVT(a_ledger)->rewards_rwlock);
-        } break;
         default:
             break;
         }
+    }
+}
+
+// Record the spent-reward marks of every IN_REWARD item in a transaction whose
+// body came from a cache and is therefore not run through dap_ledger_tx_add().
+static void s_ledger_tx_rewards_note(dap_ledger_t *a_ledger, dap_chain_datum_tx_t *a_tx,
+        const dap_hash_fast_t *a_tx_hash)
+{
+    if (!a_ledger || !a_tx || !a_tx_hash)
+        return;
+    dap_chain_tx_sig_t *l_tx_sig = (dap_chain_tx_sig_t *)dap_chain_datum_tx_item_get(a_tx, NULL, NULL,
+                                                                                     TX_ITEM_TYPE_SIG, NULL);
+    dap_sign_t *l_tx_first_sign = l_tx_sig ? dap_chain_datum_tx_item_sign_get_sig(l_tx_sig) : NULL;
+    dap_hash_fast_t l_signer_hash = {};
+    if (!l_tx_first_sign || !dap_sign_get_pkey_hash(l_tx_first_sign, &l_signer_hash))
+        return;
+    byte_t *l_tx_item = NULL;
+    size_t l_tx_item_size = 0;
+    TX_ITEM_ITER_TX(l_tx_item, l_tx_item_size, a_tx) {
+        if (*l_tx_item != TX_ITEM_TYPE_IN_REWARD)
+            continue;
+        dap_chain_tx_in_reward_t *l_tx_in_reward = (dap_chain_tx_in_reward_t *)l_tx_item;
+        dap_ledger_reward_item_t *l_reward_item = DAP_NEW_Z(dap_ledger_reward_item_t);
+        if (!l_reward_item) {
+            log_it(L_CRITICAL, "%s", c_error_memory_alloc);
+            return;
+        }
+        l_reward_item->key.sign_pkey_hash = l_signer_hash;
+        l_reward_item->key.block_hash = l_tx_in_reward->block_hash;
+        l_reward_item->spender_tx = *a_tx_hash;
+        pthread_rwlock_wrlock(&PVT(a_ledger)->rewards_rwlock);
+        dap_ledger_reward_item_t *l_dup = NULL;
+        HASH_FIND(hh, PVT(a_ledger)->rewards, &l_reward_item->key, sizeof(l_reward_item->key), l_dup);
+        if (l_dup)
+            DAP_DELETE(l_reward_item);
+        else
+            HASH_ADD(hh, PVT(a_ledger)->rewards, key, sizeof(l_reward_item->key), l_reward_item);
+        pthread_rwlock_unlock(&PVT(a_ledger)->rewards_rwlock);
     }
 }
 

@@ -921,8 +921,8 @@ static int s_collect_candidate_cmp(const void *a_left, const void *a_right)
 
 // Read pending rewards from the existing mempool. A reward is identified by
 // (block hash, first transaction signer's pkey hash), not by its destination.
-static bool s_collect_mark_pending_rewards(dap_chain_t *a_chain, const dap_hash_fast_t *a_signer,
-        s_collect_candidate_t *a_candidates, size_t a_count)
+static bool s_collect_mark_pending_rewards(dap_chain_t *a_chain, dap_ledger_t *a_ledger,
+        const dap_hash_fast_t *a_signer, s_collect_candidate_t *a_candidates, size_t a_count)
 {
     char *l_group = dap_chain_net_get_gdb_group_mempool_new(a_chain);
     if (!l_group)
@@ -969,6 +969,19 @@ static bool s_collect_mark_pending_rewards(dap_chain_t *a_chain, const dap_hash_
         if (l_remaining || !l_matches || !l_first_sign_seen ||
             !dap_hash_fast_compare(&l_signer, a_signer) || dap_chain_datum_tx_verify_sign(l_tx, 0))
             continue;
+        // A stuck/invalid claim left by an older build (wrong reward amount,
+        // stale fee, broken state at creation time) must not keep hiding the
+        // blocks from a fresh, valid claim: only claims the current ledger
+        // would actually accept count as pending.
+        if (a_ledger) {
+            size_t l_tx_size = dap_chain_datum_tx_get_size(l_tx);
+            dap_hash_fast_t l_tx_hash = {};
+            if (!l_tx_size || l_tx_size != l_datum->header.data_size)
+                continue;
+            dap_hash_fast(l_tx, l_tx_size, &l_tx_hash);
+            if (dap_ledger_tx_add_check(a_ledger, l_tx, l_tx_size, &l_tx_hash))
+                continue;
+        }
         TX_ITEM_ITER_TX_SCOPED(l_item, l_size, l_tx) {
             if (*l_item != TX_ITEM_TYPE_IN_REWARD)
                 continue;
@@ -1072,7 +1085,7 @@ static char *s_collect_tx_create(dap_chain_cs_blocks_t *a_blocks, dap_enc_key_t 
     }
 
     pthread_mutex_lock(&s_collect_lock);
-    if (!a_fees && !s_collect_mark_pending_rewards(l_chain, &l_signer, l_candidates, l_count)) {
+    if (!a_fees && !s_collect_mark_pending_rewards(l_chain, l_net->pub.ledger, &l_signer, l_candidates, l_count)) {
         s_collect_error_set("cannot read pending mempool claims");
         goto unlock;
     }

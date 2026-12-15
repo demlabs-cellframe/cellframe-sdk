@@ -10098,10 +10098,19 @@ int com_chain_cache(int a_argc, char **a_argv, void **a_str_reply, int a_version
                 "chain cache drop supports 'state' or 'rpc'");
         return -DAP_CHAIN_NODE_CLI_COM_STATS_WRONG_FORMAT_ERR;
     }
-    if (!l_buf[0])
-        snprintf(l_buf, sizeof(l_buf), "%s %s/%s: %s", l_sub, l_net->pub.name, l_chain->name,
+    if (!l_buf[0]) {
+        const char *l_note = "";
+        if (!l_rc && !dap_strcmp(l_sub, "drop") && l_drop_what && !dap_strcmp(l_drop_what, "state"))
+            l_note = "; sidecar removed, restart the node to rescan and rebuild the chain state cache";
+        else if (!l_rc && !dap_strcmp(l_sub, "drop") && l_drop_what && !dap_strcmp(l_drop_what, "datums"))
+            l_note = "; datum index cleared (rebuilt on next scan or by 'chain cache rebuild -yes')";
+        else if (!l_rc && !dap_strcmp(l_sub, "rebuild"))
+            l_note = "; datum index rebuilt from the live block cache";
+        snprintf(l_buf, sizeof(l_buf), "%s %s/%s: %s%s", l_sub, l_net->pub.name, l_chain->name,
                  l_rc == -2 && !dap_strcmp(l_sub, "save")
-                    ? "no index open yet (chain scan has not started)" : l_rc ? "failed" : "ok");
+                    ? "no index open yet (chain scan has not started)" : l_rc ? "failed" : "ok",
+                 l_rc ? "" : l_note);
+    }
     json_object *l_obj = json_object_new_object();
     json_object_object_add(l_obj, a_version == 1 ? "Chain cache" : "chain_cache",
                            json_object_new_string(l_buf));

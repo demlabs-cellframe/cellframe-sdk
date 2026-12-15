@@ -1934,6 +1934,19 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
                         .block_sign_pkey = l_pub_key,
                         .collecting_addr = l_addr
                 };
+                // Rebuild the candidate tables from scratch: old or corrupted
+                // rows (invalid lengths, stale/fork hashes, a poisoned table)
+                // would otherwise survive "renew" and keep poisoning collection.
+                char *l_group_fee = dap_chain_cs_blocks_get_fee_group(l_net->pub.name);
+                if (l_group_fee) {
+                    dap_global_db_erase_table_sync(l_group_fee);
+                    DAP_DELETE(l_group_fee);
+                }
+                char *l_group_reward = dap_chain_cs_blocks_get_reward_group(l_net->pub.name);
+                if (l_group_reward) {
+                    dap_global_db_erase_table_sync(l_group_reward);
+                    DAP_DELETE(l_group_reward);
+                }
                 // Snapshot only the canonical hashes; don't hold the block lock across
                 // ledger reads, local database writes, or transaction construction.
                 s_blocks_rdlock(PVT(l_blocks));
@@ -2031,19 +2044,20 @@ static dap_list_t *s_block_parse_str_list(char *a_hash_str, size_t *a_hash_size,
     dap_list_t *l_block_list = NULL;
     dap_chain_hash_fast_t l_hash_block;
     char *l_hashes_tmp_ptrs = NULL;
-    char *l_hashes_str = strtok_r(a_hash_str, ",", &l_hashes_tmp_ptrs);
+    // Accept the common list separators: comma, space, newline, semicolon.
+    char *l_hashes_str = strtok_r(a_hash_str, ",; \t\r\n", &l_hashes_tmp_ptrs);
     size_t l_hashes_pos = 0;
     while (l_hashes_str) {
         l_hashes_str = dap_strstrip(l_hashes_str);
         if (!l_hashes_str || dap_chain_hash_fast_from_str(l_hashes_str, &l_hash_block)) {
             log_it(L_WARNING, "Can't convert string %s to hash - skipped", l_hashes_str ? l_hashes_str : "(null)");
-            l_hashes_str = strtok_r(NULL, ",", &l_hashes_tmp_ptrs);
+            l_hashes_str = strtok_r(NULL, ",; \t\r\n", &l_hashes_tmp_ptrs);
             continue;
         }
         dap_chain_block_t *l_block = (dap_chain_block_t *)dap_chain_get_atom_by_hash(a_chain, &l_hash_block, NULL);
         if (!l_block) {
             log_it(L_WARNING, "There is no block pointed by hash %s - skipped", l_hashes_str);
-            l_hashes_str = strtok_r(NULL, ",", &l_hashes_tmp_ptrs);
+            l_hashes_str = strtok_r(NULL, ",; \t\r\n", &l_hashes_tmp_ptrs);
             continue;
         }
         dap_hash_fast_t *l_block_hash_new = DAP_DUP(&l_hash_block);
@@ -2052,7 +2066,7 @@ static dap_list_t *s_block_parse_str_list(char *a_hash_str, size_t *a_hash_size,
             break;
         }
         l_block_list = dap_list_append(l_block_list, l_block_hash_new);
-        l_hashes_str = strtok_r(NULL, ",", &l_hashes_tmp_ptrs);
+        l_hashes_str = strtok_r(NULL, ",; \t\r\n", &l_hashes_tmp_ptrs);
         l_hashes_pos++;
     }
     if (a_hash_size)
@@ -4743,6 +4757,11 @@ static dap_chain_atom_ptr_t s_callback_block_find_by_tx_hash(dap_chain_t * a_cha
     if (!l_state || !dap_chain_state_datum_find(l_state, a_tx_hash, &l_rec) || !l_rec.block_ref)
         return NULL;
     dap_chain_block_cache_t *l_block = (dap_chain_block_cache_t *)l_rec.block_ref;
+    // A thin index-restored entry has no parsed body yet. The fee verificator
+    // (and other callers) expect the block pointer; reading it without ensure
+    // made a valid fee claim look like "block not found" on snapshot starts.
+    if (!l_block->parsed && dap_chain_block_cache_ensure(l_block))
+        return NULL;
     if (a_block_size)
         *a_block_size = l_block->block_size;
     return l_block->block;
