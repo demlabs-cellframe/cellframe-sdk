@@ -140,6 +140,13 @@ typedef dap_chain_datum_t * (*dap_chain_callback_datum_find_by_hash_t)(dap_chain
 typedef dap_chain_datum_t * (*dap_chain_callback_datum_peek_by_hash_t)(dap_chain_t *, dap_chain_hash_fast_t *, void *a_handle);
 typedef void (*dap_chain_callback_datum_peek_free_t)(dap_chain_t *, void *a_handle);
 
+// Cheap existence check for a datum hash: true when the chain's restored datum
+// index maps the hash to a block that the chain metadata says contains it.
+// Unlike callback_datum_find_by_hash it does not materialize or parse the block
+// body, so bulk existence sweeps (the snapshot-start phantom cleanup) do not
+// pin the whole chain in memory (a 20+ GB block cache on a 16 GB host = OOM).
+typedef bool (*dap_chain_callback_datum_exists_by_hash_t)(dap_chain_t *, dap_chain_hash_fast_t *);
+
 typedef dap_chain_atom_ptr_t (*dap_chain_callback_block_find_by_hash_t)(dap_chain_t * ,dap_chain_hash_fast_t *, size_t *);
 
 typedef dap_chain_atom_ptr_t * (*dap_chain_callback_atom_iter_get_atoms_t)(dap_chain_atom_iter_t * ,size_t* ,size_t**);
@@ -250,6 +257,9 @@ typedef struct dap_chain {
     // NULL on chains that have nothing to gain from it.
     dap_chain_callback_datum_peek_by_hash_t callback_datum_peek_by_hash;
     dap_chain_callback_datum_peek_free_t callback_datum_peek_free;
+    // Optional: bodyless existence check from the chain's datum/block index.
+    // NULL on chains that cannot answer without reading the body.
+    dap_chain_callback_datum_exists_by_hash_t callback_datum_exists_by_hash;
     dap_chain_callback_atom_to_json callback_atom_dump_json;
 
     dap_chain_callback_block_find_by_hash_t callback_block_find_by_tx_hash;

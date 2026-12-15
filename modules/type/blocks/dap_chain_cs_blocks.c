@@ -284,6 +284,7 @@ static dap_chain_datum_t *s_callback_datum_find_by_hash(dap_chain_t *a_chain, da
 static dap_chain_datum_t *s_callback_datum_peek_by_hash(dap_chain_t *a_chain, dap_chain_hash_fast_t *a_datum_hash,
                                                         void *a_handle);
 static void s_callback_datum_peek_free(dap_chain_t *a_chain, void *a_handle);
+static bool s_callback_datum_exists_by_hash(dap_chain_t *a_chain, dap_chain_hash_fast_t *a_datum_hash);
 
 static dap_chain_atom_ptr_t s_callback_block_find_by_tx_hash(dap_chain_t * a_chain, dap_chain_hash_fast_t * a_tx_hash, size_t *a_block_size);
 
@@ -482,6 +483,7 @@ static int s_chain_cs_blocks_new(dap_chain_t *a_chain, dap_config_t *a_chain_con
     a_chain->callback_datum_find_by_hash = s_callback_datum_find_by_hash;
     a_chain->callback_datum_peek_by_hash = s_callback_datum_peek_by_hash;
     a_chain->callback_datum_peek_free = s_callback_datum_peek_free;
+    a_chain->callback_datum_exists_by_hash = s_callback_datum_exists_by_hash;
 //    a_chain->callback_atom_dump_json =
 
     a_chain->callback_block_find_by_tx_hash = s_callback_block_find_by_tx_hash;
@@ -4695,6 +4697,28 @@ static dap_chain_datum_t *s_callback_datum_find_by_hash(dap_chain_t *a_chain, da
     if (!l_block->datum || l_rec.datum_index >= l_block->datum_count)
         return NULL;
     return l_block->datum[l_rec.datum_index];
+}
+
+// Bodyless existence check for bulk sweeps: the chain's restored datum index
+// maps the hash to a thin block-cache entry, and the block metadata (datum_count
+// restored from the chain-state index) bounds the datum index. Checking this
+// without ensure()/peek() avoids parsing the whole chain just to confirm a hash
+// exists; the snapshot-start phantom pass otherwise pinned every touched block
+// body in heap (1-rpc: 23 GB anon RSS + swap -> OOM killer, 2026-12-12..16).
+// For an already-parsed entry also require the parsed datum array to be sane.
+static bool s_callback_datum_exists_by_hash(dap_chain_t *a_chain, dap_chain_hash_fast_t *a_datum_hash)
+{
+    if (!a_chain || !a_datum_hash || !s_is_blocks_chain(a_chain))
+        return false;
+    dap_chain_cs_blocks_t *l_cs_blocks = DAP_CHAIN_CS_BLOCKS(a_chain);
+    dap_chain_state_t *l_state = s_chain_state_get(l_cs_blocks);
+    dap_chain_state_datum_t l_rec = {};
+    if (!l_state || !dap_chain_state_datum_find(l_state, a_datum_hash, &l_rec) || !l_rec.block_ref)
+        return false;
+    dap_chain_block_cache_t *l_block = (dap_chain_block_cache_t *)l_rec.block_ref;
+    if (l_block->parsed && !l_block->datum)
+        return false;
+    return l_rec.datum_index < l_block->datum_count;
 }
 
 // Borrowed-body lookup for bulk walks: a thin entry is served from a transient

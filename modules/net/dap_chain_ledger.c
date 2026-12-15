@@ -5565,12 +5565,21 @@ static void s_replay_intrinsic_add(const dap_hash_fast_t *a_hash)
     pthread_mutex_unlock(&s_replay_intrinsic_lock);
 }
 
-// Does any chain of the net know this datum (its own cache/search callback answers)?
+// Does any chain of the net know this datum? Prefer the bodyless index check:
+// the phantom sweep asks this for every restored ledger item, and a full
+// find_by_hash materializes every touched block body into the block cache for
+// the lifetime of the process (tens of GB on a snapshot start -> OOM killer).
+// The find callback remains the fallback for chain types without the index API.
 static bool s_replay_datum_on_chain(dap_ledger_t *a_ledger, const dap_hash_fast_t *a_hash)
 {
     if (!a_ledger->net)
         return false;
     for (dap_chain_t *l_chain = a_ledger->net->pub.chains; l_chain; l_chain = l_chain->next) {
+        if (l_chain->callback_datum_exists_by_hash) {
+            if (l_chain->callback_datum_exists_by_hash(l_chain, (dap_chain_hash_fast_t *)a_hash))
+                return true;
+            continue;
+        }
         if (l_chain->callback_datum_find_by_hash) {
             int l_ret_code = 0;
             if (l_chain->callback_datum_find_by_hash(l_chain, (dap_chain_hash_fast_t *)a_hash, NULL, &l_ret_code))
