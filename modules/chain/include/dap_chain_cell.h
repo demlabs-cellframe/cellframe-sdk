@@ -33,8 +33,9 @@
 // is closed (a body pointer handed out earlier must stay valid).
 typedef struct dap_chain_cell_read_win {
     void *ptr;             // mapping base
-    size_t file_start;     // absolute file offset the window starts at
+    size_t file_start;     // absolute file offset the window starts at (64 MB grid)
     size_t len;            // mapped length, page rounded
+    UT_hash_handle hh;     // lookup index keyed by file_start
 } dap_chain_cell_read_win_t;
 
 typedef struct dap_chain_cell {
@@ -72,6 +73,7 @@ typedef struct dap_chain_cell {
     size_t read_map_size;      // read_map length, page rounded
     int read_fd;               // private read-only fd for the lazy windows (-1 = none)
     dap_list_t *read_windows;  // dap_chain_cell_read_win_t*, ownership of all windows
+    dap_chain_cell_read_win_t *read_windows_hash; // O(1) lookup by aligned file_start
     pthread_mutex_t read_map_mutex;
     pthread_rwlock_t storage_rwlock;
     UT_hash_handle hh;

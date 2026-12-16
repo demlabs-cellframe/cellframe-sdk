@@ -343,12 +343,16 @@ int dap_chain_cell_map_window_force(dap_chain_cell_t *a_cell, size_t a_file_pos)
  * avoids. The window is kept separate from map/map_pos/map_end: those are the
  * loader/append cursor mutated by the loader without the reader's knowledge. */
 #ifndef DAP_OS_WINDOWS
-// Drops the resident pages of every window except a_keep (the one being served),
-// leaving the mappings themselves in place. Called on a window switch: without
-// it a sequential walk faults each 64 MB window in and all of them stay resident.
+// Drops the resident pages of the previously active window (unless it is the
+// one being switched to), leaving the mapping and every pointer into it valid.
 static void s_cell_read_win_advise_others(dap_chain_cell_t *a_cell, const void *a_keep);
 
 #define DAP_CELL_READ_WINDOW (64u << 20)
+// Windows start on a fixed 64 MB grid and carry up to one maximum atom of extra
+// coverage, so random body lookups (previous-tx peek, tx_history, wallet pass)
+// reuse the same grid slot instead of creating a new mapping at every offset.
+// Previously a 20 h wallet/tx_history pass created 34k windows and walked/advised
+// all of them on every access, stalling lazy reads for hours behind read_map_mutex.
 static int s_cell_read_map_window(dap_chain_cell_t *a_cell, size_t a_fpos)
 {
     // A private read-only descriptor: the shared file_storage stream is seeked
@@ -366,13 +370,21 @@ static int s_cell_read_map_window(dap_chain_cell_t *a_cell, size_t a_fpos)
     if (fstat(a_cell->read_fd, &l_st) || l_st.st_size <= 0)
         return -1;
     size_t l_file_size = (size_t)l_st.st_size;
-    size_t l_page = (size_t)sysconf(_SC_PAGESIZE);
-    size_t l_start = a_fpos & ~(l_page - 1);
+    size_t l_start = a_fpos & ~((size_t)DAP_CELL_READ_WINDOW - 1);
     if (l_start >= l_file_size)
         return -1;
+    dap_chain_cell_read_win_t *l_existing = NULL;
+    HASH_FIND(hh, a_cell->read_windows_hash, &l_start, sizeof(l_start), l_existing);
+    if (l_existing) {
+        a_cell->read_map = l_existing->ptr;
+        a_cell->read_map_start = l_existing->file_start;
+        a_cell->read_map_size = l_existing->len;
+        return 0;
+    }
+    size_t l_need = (size_t)DAP_CELL_READ_WINDOW + (size_t)DAP_CHAIN_ATOM_MAX_SIZE;
     size_t l_len = l_file_size - l_start;
-    if (l_len > DAP_CELL_READ_WINDOW)
-        l_len = DAP_CELL_READ_WINDOW;
+    if (l_len > l_need)
+        l_len = l_need;
     size_t l_map_len = dap_page_roundup(l_len);
     if (l_map_len > l_file_size - l_start)
         l_map_len = l_file_size - l_start;   // never map past EOF: a touched page would SIGBUS
@@ -383,19 +395,12 @@ static int s_cell_read_map_window(dap_chain_cell_t *a_cell, size_t a_fpos)
         return -1;
     }
     madvise(l_map, l_map_len, MADV_RANDOM);
-    // Every older window has its resident pages advised away here. They are clean
-    // file pages of an append-only file, so MADV_DONTNEED only drops residency -
-    // the mapping and every pointer into it stay valid, and the next touch reads
-    // the same bytes back from disk. Without this sweep a walk gradually faulted
-    // whole windows in and kept them (live on cf-mm-0: dozens of 64 MB windows
-    // per chain stayed resident, ~6 GB). The sweep runs once per window switch,
-    // i.e. once per DAP_CELL_READ_WINDOW bytes walked.
+    // Only the previously active window needs its pages advised away; advice is
+    // O(1), unlike the old sweep over every mapped window on each switch.
     s_cell_read_win_advise_others(a_cell, l_map);
     a_cell->read_map = l_map;
     a_cell->read_map_start = l_start;
     a_cell->read_map_size = l_map_len;
-    // One list entry per window with its file start, so a lookup can tell whether
-    // an existing window already covers the requested range.
     dap_chain_cell_read_win_t *l_win = DAP_NEW_Z(dap_chain_cell_read_win_t);
     if (!l_win) {
         munmap(l_map, l_map_len);
@@ -404,47 +409,39 @@ static int s_cell_read_map_window(dap_chain_cell_t *a_cell, size_t a_fpos)
         return -1;
     }
     *l_win = (dap_chain_cell_read_win_t){ .ptr = l_map, .file_start = l_start, .len = l_map_len };
-    a_cell->read_windows = dap_list_append(a_cell->read_windows, l_win);
+    HASH_ADD(hh, a_cell->read_windows_hash, file_start, sizeof(l_win->file_start), l_win);
+    a_cell->read_windows = dap_list_prepend(a_cell->read_windows, l_win);
     return 0;
 }
 
-// Drops the resident pages of every window except a_keep (the one being served),
-// leaving the mappings themselves in place. Called on a window switch: without
-// it a sequential walk faults each 64 MB window in and all of them stay resident.
+// Drops the resident pages of the previously active window (unless it is the
+// one being switched to), leaving the mapping and every pointer into it valid.
 static void s_cell_read_win_advise_others(dap_chain_cell_t *a_cell, const void *a_keep)
 {
-    for (dap_list_t *l_i = a_cell->read_windows; l_i; l_i = l_i->next) {
-        dap_chain_cell_read_win_t *l_old = (dap_chain_cell_read_win_t *)l_i->data;
-        if (l_old && l_old->ptr && l_old->len && l_old->ptr != a_keep)
-            madvise(l_old->ptr, l_old->len, MADV_DONTNEED);
-    }
+    if (a_cell->read_map && a_cell->read_map != a_keep && a_cell->read_map_size)
+        madvise(a_cell->read_map, a_cell->read_map_size, MADV_DONTNEED);
 }
 
 // Reuses an existing window that already covers [a_file_offset, +a_size).
 static const uint8_t *s_cell_read_win_lookup(dap_chain_cell_t *a_cell, size_t a_file_offset, size_t a_size)
 {
-    for (dap_list_t *l_i = a_cell->read_windows; l_i; l_i = l_i->next) {
-        dap_chain_cell_read_win_t *l_w = (dap_chain_cell_read_win_t *)l_i->data;
-        if (!l_w)
-            continue;
-        if (a_file_offset >= l_w->file_start && a_file_offset + a_size <= l_w->file_start + l_w->len) {
-            if (a_cell->read_map != l_w->ptr) {
-                // Switching windows: drop every other window's resident pages.
-                // MADV_DONTNEED on a clean file mapping only discards residency -
-                // the mapping, every pointer into it and the bytes read back are
-                // unchanged (the file is append-only). Skipping this was the leak:
-                // a walk that kept hitting already-mapped windows never created a
-                // new one, so nothing was ever advised away and the whole chain
-                // stayed resident through the view windows.
-                s_cell_read_win_advise_others(a_cell, l_w->ptr);
-            }
-            a_cell->read_map = l_w->ptr;
-            a_cell->read_map_start = l_w->file_start;
-            a_cell->read_map_size = l_w->len;
-            return (const uint8_t *)l_w->ptr + (a_file_offset - l_w->file_start);
-        }
-    }
-    return NULL;
+    if (!a_cell || !a_size || a_file_offset > SIZE_MAX - a_size)
+        return NULL;
+    if (a_cell->read_map && a_file_offset >= a_cell->read_map_start &&
+            a_file_offset + a_size <= a_cell->read_map_start + a_cell->read_map_size)
+        return (const uint8_t *)a_cell->read_map + (a_file_offset - a_cell->read_map_start);
+    size_t l_key = a_file_offset & ~((size_t)DAP_CELL_READ_WINDOW - 1);
+    dap_chain_cell_read_win_t *l_w = NULL;
+    HASH_FIND(hh, a_cell->read_windows_hash, &l_key, sizeof(l_key), l_w);
+    if (!l_w || a_file_offset < l_w->file_start ||
+            a_file_offset + a_size > l_w->file_start + l_w->len)
+        return NULL;
+    if (a_cell->read_map != l_w->ptr)
+        s_cell_read_win_advise_others(a_cell, l_w->ptr);
+    a_cell->read_map = l_w->ptr;
+    a_cell->read_map_start = l_w->file_start;
+    a_cell->read_map_size = l_w->len;
+    return (const uint8_t *)l_w->ptr + (a_file_offset - l_w->file_start);
 }
 
 const uint8_t *dap_chain_cell_body_view(dap_chain_cell_t *a_cell, size_t a_file_offset, size_t a_size)
@@ -533,6 +530,7 @@ void dap_chain_cell_read_windows_drop(dap_chain_cell_t *a_cell)
     }
     dap_list_free(a_cell->read_windows);
     a_cell->read_windows = NULL;
+    a_cell->read_windows_hash = NULL;
     a_cell->read_map = NULL;
     a_cell->read_map_size = 0;
     a_cell->read_map_start = 0;

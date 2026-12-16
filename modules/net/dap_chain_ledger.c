@@ -5030,7 +5030,14 @@ static void s_snapshot_wallet_record_put(void *a_arg, const dap_chain_addr_t *a_
 // index cannot supply (declared before the save, whose gate consumes it).
 static _Atomic uint64_t s_replay_fail_datum_unavailable;
 
-int dap_ledger_snapshot_save(dap_ledger_t *a_ledger, bool a_shutdown)
+// Serialize whole-snapshot saves across networks: each save accumulates the
+// complete section and payload buffers in memory (on 1-rpc: sections 2.0 GB +
+// 1.1 GB for two nets); two per-net timers overlapping doubled that peak and
+// exhausted RAM+swap on every save cycle. The lock is process-wide because the
+// section registry itself is.
+static pthread_mutex_t s_snapshot_save_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int s_ledger_snapshot_save_impl(dap_ledger_t *a_ledger, bool a_shutdown)
 {
     dap_return_val_if_fail(a_ledger && PVT(a_ledger)->snapshot_mode, -1);
     dap_ledger_private_t *l_ledger_pvt = PVT(a_ledger);
@@ -5437,6 +5444,16 @@ int dap_ledger_snapshot_save(dap_ledger_t *a_ledger, bool a_shutdown)
     DAP_DEL_Z(l_buf.data);
     DAP_DELETE(l_path);
     DAP_DELETE(l_tmp_path);
+    return l_ret;
+}
+
+int dap_ledger_snapshot_save(dap_ledger_t *a_ledger, bool a_shutdown)
+{
+    if (!a_ledger)
+        return -1;
+    pthread_mutex_lock(&s_snapshot_save_lock);
+    int l_ret = s_ledger_snapshot_save_impl(a_ledger, a_shutdown);
+    pthread_mutex_unlock(&s_snapshot_save_lock);
     return l_ret;
 }
 
