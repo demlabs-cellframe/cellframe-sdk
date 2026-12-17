@@ -1491,6 +1491,8 @@ static int s_callback_created(dap_chain_t *a_chain, dap_config_t *a_chain_net_cf
                                                       l_sync_group, ESBOCS_PENALTY_TTL, true,
                                                       DAP_GDB_MEMBER_ROLE_NOBODY, DAP_CLUSTER_TYPE_AUTONOMIC);
     dap_link_manager_add_net_associate(l_net->pub.id.uint64, l_session->db_cluster->links_cluster);
+    if (dap_global_db_cluster_add_notify_callback(l_session->db_cluster, s_db_change_notifier, l_session))
+        log_it(L_WARNING, "Can't register penalty DB change notifier for net %s", l_net->pub.name);
     if (dap_config_get_item_bool_default(a_chain_net_cfg, DAP_CHAIN_ESBOCS_CS_TYPE_STR, "penalty_clear_on_start", false))
         dap_global_db_erase_table_sync(l_sync_group);
     DAP_DELETE(l_sync_group);
@@ -2589,6 +2591,17 @@ static void s_db_calc_sync_hash(dap_chain_esbocs_session_t *a_session)
              dap_global_db_driver_hash_print(a_session->db_hash_legacy),
              l_need_legacy_hash ? "legacy-fallback" : "canonical", l_penalty_keys_count);
     a_session->is_actual_hash = true;
+}
+
+// Penalty-group updates arrive asynchronously (local directive applies and
+// replicated GlobalDB sync). Invalidate the cached hash so the next START_SYNC
+// recalculates it instead of advertising a stale db_hash that peers reject.
+static void s_db_change_notifier(dap_store_obj_t *a_obj, void *a_arg)
+{
+    (void)a_obj;
+    dap_chain_esbocs_session_t *l_session = (dap_chain_esbocs_session_t *)a_arg;
+    if (l_session)
+        l_session->is_actual_hash = false;
 }
 
 static void s_session_send_startsync_hash(dap_chain_esbocs_session_t *a_session, dap_chain_hash_fast_t *a_last_block_hash,
@@ -5698,16 +5711,24 @@ static int s_cli_esbocs(int a_argc, char **a_argv, void **a_str_reply, int a_ver
         json_object * l_json_arr_banlist = json_object_new_array();
         dap_global_db_obj_t *l_objs = dap_global_db_get_all_sync(l_penalty_group, &l_penalties_count);
         for (size_t i = 0; i < l_penalties_count; i++) {
-            // Penalty records keep the validator chain address in the key and
-            // an empty value (s_session_directive_apply writes NULL/0), so the
-            // value must not be read as a node info structure.
-            const char *l_addr_str = l_objs ? l_objs[i].key : NULL;
-            if (!l_addr_str || !*l_addr_str) {
-                log_it(L_ERROR, "Penalty record without validator address");
+            dap_chain_node_info_t *l_node_info = (dap_chain_node_info_t*)l_objs[i].value;
+            if (!l_node_info || l_objs[i].value_len < sizeof(*l_node_info)) {
+                // Penalty records keep the validator chain address in the key
+                // and an empty value (s_session_directive_apply writes NULL/0);
+                // do not read the value as a node info structure in that case.
+                if (l_objs[i].key && *l_objs[i].key) {
+                    json_object *l_ban_key = json_object_new_object();
+                    json_object_object_add(l_ban_key, "signing_addr", json_object_new_string(l_objs[i].key));
+                    json_object_array_add(l_json_arr_banlist, l_ban_key);
+                }
+                continue;
+            }
+            if (dap_chain_node_addr_is_blank(&l_node_info->address)) {
+                log_it(L_ERROR, "Node address is empty");
                 continue;
             }
             json_object* l_ban_validator =  json_object_new_object();
-            json_object_object_add(l_ban_validator, "node_addr", json_object_new_string(l_addr_str));
+            json_object_object_add(l_ban_validator, "node_addr", json_object_new_string(dap_stream_node_addr_to_str_static(l_node_info->address)));
             json_object_array_add(l_json_arr_banlist, l_ban_validator);
         }
         dap_global_db_objs_delete(l_objs, l_penalties_count);

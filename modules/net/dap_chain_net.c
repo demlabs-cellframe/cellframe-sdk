@@ -4174,6 +4174,20 @@ bool dap_chain_net_new_rules_in_force(dap_chain_net_t *a_net, uint64_t a_block_n
     return dap_chain_esbocs_new_rules_in_force_at(l_chain, a_block_num);
 }
 
+// [esbocs] legacy_5_7_mode of the net's consensus chain: the net runs alongside
+// 5.7 peers and must judge history by their rules until an activation height
+// arrives. Matches s_esbocs_legacy_mode's fallback: an unset option still means
+// legacy rules (the strict era is entered by a decree, not by a missing key).
+bool dap_chain_net_legacy_5_7_mode(dap_chain_net_t *a_net)
+{
+    dap_chain_t *l_chain = s_net_esbocs_chain(a_net);
+    if (!l_chain || !l_chain->config)
+        return false;
+    if (dap_config_get_item_type(l_chain->config, "esbocs", "legacy_5_7_mode") == DAP_CONFIG_ITEM_UNKNOWN)
+        return true;
+    return dap_config_get_item_bool_default(l_chain->config, "esbocs", "legacy_5_7_mode", true);
+}
+
 uint64_t dap_chain_net_consensus_version(dap_chain_net_t *a_net)
 {
     dap_chain_t *l_chain = s_net_esbocs_chain(a_net);

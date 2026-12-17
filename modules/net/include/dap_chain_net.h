@@ -317,6 +317,8 @@ bool dap_chain_net_is_replay(dap_chain_net_t * a_net);
  * @param a_block_num height of the datum's block, 0 = no block context (mempool)
  */
 bool dap_chain_net_new_rules_in_force(dap_chain_net_t *a_net, uint64_t a_block_num);
+/** @brief True when the net's ESBOCS chain runs in [esbocs] legacy_5_7_mode. */
+bool dap_chain_net_legacy_5_7_mode(dap_chain_net_t *a_net);
 /** @brief Applied consensus version of the net's ESBOCS chain (0 = no decree). */
 uint64_t dap_chain_net_consensus_version(dap_chain_net_t *a_net);
 

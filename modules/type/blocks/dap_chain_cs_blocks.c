@@ -5444,10 +5444,15 @@ static bool s_callback_calc_reward(dap_chain_t *a_chain, dap_hash_fast_t *a_bloc
         // era says so. Until then (and for every network that has not adopted a
         // version decree) the historical uncapped rule applies, which is what the
         // claims already in the chain expect. The release date stays as the fallback
-        // boundary for nets that run the strict rules without a decree.
+        // boundary for nets that run the strict rules without a decree -- but not
+        // on a net that runs the legacy era ([esbocs] legacy_5_7_mode): its 5.7
+        // peers never cap, and their reward claims after 2026-09-24 were accepted
+        // uncapped. Capping here makes this replay reject them (sum ins != outs)
+        // and forks the ledger.
         bool l_cap = dap_chain_net_consensus_version(l_net) >= 2
                 ? dap_chain_net_new_rules_in_force(l_net, l_claimed_num)
-                : l_block_time >= DAP_REWARD_TIMEDIFF_CAP_SINCE;
+                : (l_block_time >= DAP_REWARD_TIMEDIFF_CAP_SINCE
+                   && !dap_chain_net_legacy_5_7_mode(l_net));
         if (l_cap) {
             dap_time_t l_time_diff_cap = s_block_timediff_unit_size * DAP_REWARD_TIMEDIFF_CAP_UNITS;
             if ( l_time_diff > l_time_diff_cap )
