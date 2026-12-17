@@ -5692,22 +5692,26 @@ static int s_cli_esbocs(int a_argc, char **a_argv, void **a_str_reply, int a_ver
             }
         }
 
-        const char *l_penalty_group = s_get_penalty_group(l_net->pub.id);
+        char *l_penalty_group = s_get_penalty_group(l_net->pub.id);
         size_t l_penalties_count = 0;
         json_object * l_json_obj_banlist = json_object_new_object();
         json_object * l_json_arr_banlist = json_object_new_array();
         dap_global_db_obj_t *l_objs = dap_global_db_get_all_sync(l_penalty_group, &l_penalties_count);
         for (size_t i = 0; i < l_penalties_count; i++) {
-            dap_chain_node_info_t *l_node_info = (dap_chain_node_info_t*)l_objs[i].value;
-            if (dap_chain_node_addr_is_blank(&l_node_info->address)){
-                log_it(L_ERROR, "Node address is empty");
+            // Penalty records keep the validator chain address in the key and
+            // an empty value (s_session_directive_apply writes NULL/0), so the
+            // value must not be read as a node info structure.
+            const char *l_addr_str = l_objs ? l_objs[i].key : NULL;
+            if (!l_addr_str || !*l_addr_str) {
+                log_it(L_ERROR, "Penalty record without validator address");
                 continue;
             }
             json_object* l_ban_validator =  json_object_new_object();
-            json_object_object_add(l_ban_validator, "node_addr", json_object_new_string(dap_stream_node_addr_to_str_static(l_node_info->address)));
+            json_object_object_add(l_ban_validator, "node_addr", json_object_new_string(l_addr_str));
             json_object_array_add(l_json_arr_banlist, l_ban_validator);
         }
         dap_global_db_objs_delete(l_objs, l_penalties_count);
+        DAP_DELETE(l_penalty_group);
         if (!json_object_array_length(l_json_arr_banlist)) {
             json_object_object_add(l_json_obj_banlist, a_version == 1 ? "BANLIST" : "banlist", json_object_new_string("empty"));
             json_object_put(l_json_arr_banlist);
