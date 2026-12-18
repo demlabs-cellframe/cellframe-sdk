@@ -901,7 +901,7 @@ static int s_voting_verificator(dap_ledger_t *a_ledger, dap_chain_tx_item_type_t
     pthread_rwlock_wrlock(&s_votings_rwlock);
     HASH_ADD(hh, s_votings, voting_hash, sizeof(dap_hash_fast_t), l_item);
     pthread_rwlock_unlock(&s_votings_rwlock);
-    log_it(L_NOTICE, "Poll with hash %s succefully added to ledger (%zu option(s), %u TSD item(s))",
+    log_it(L_NOTICE, "Poll with hash %s succefully added to ledger (%" DAP_UINT64_FORMAT_U " option(s), %u TSD item(s))",
            dap_hash_fast_to_str_static(a_tx_hash),
            dap_list_length(l_item->voting_params.option_offsets_list), (unsigned)l_tsd_count);
     log_it(L_NOTICE, "Poll with hash %s succefully added to ledger", dap_hash_fast_to_str_static(a_tx_hash));
@@ -1016,7 +1016,7 @@ static int s_vote_verificator(dap_ledger_t *a_ledger, dap_chain_tx_item_type_t a
                "(poll %s has %zu option(s))", l_vote_tx_item->answer_idx,
                dap_chain_hash_fast_to_str_static(a_tx_hash),
                dap_hash_fast_to_str_static(&l_vote_tx_item->voting_hash),
-               dap_list_length(l_voting->voting_params.option_offsets_list));
+               l_options_count);
         return -6;
     }
     pthread_rwlock_rdlock(&l_voting->votes_rwlock);
