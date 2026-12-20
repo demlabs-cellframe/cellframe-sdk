@@ -77,7 +77,11 @@ typedef struct dap_chain_net {
         bool mempool_autoproc;
     } pub;
     UT_hash_handle hh, hh2;
-    uint8_t pvt[];
+    // Private state follows the public part in the same allocation. It holds
+    // _Atomic uint64_t sync counters/ids; armhf compiles those as ldrexd/strexd
+    // which fault with SIGBUS if the field is only 4-byte aligned. Keep the
+    // flexible array 8-byte aligned (sizeof(dap_chain_net_t) was 300 on armhf).
+    _Alignas(8) uint8_t pvt[];
 } dap_chain_net_t;
 
 enum dap_chain_net_json_rpc_error_list{

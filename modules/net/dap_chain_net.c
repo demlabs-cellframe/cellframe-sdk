@@ -324,6 +324,10 @@ typedef struct dap_chain_net_pvt{
 
 #define PVT(a) ((dap_chain_net_pvt_t *)a->pvt)
 #define PVT_S(a) ((dap_chain_net_pvt_t *)a.pvt)
+// The private block carries 64-bit atomics; armhf raises SIGBUS in ldrexd if
+// the flexible array is not 8-byte aligned.
+_Static_assert(offsetof(dap_chain_net_t, pvt) % _Alignof(uint64_t) == 0,
+               "dap_chain_net_t::pvt must stay 8-byte aligned for atomic counters");
 
 static dap_chain_net_t *s_nets_by_name = NULL, *s_nets_by_id = NULL;
 static size_t s_node_list_ttl = 3600 * 2;
