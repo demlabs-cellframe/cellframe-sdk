@@ -2149,10 +2149,12 @@ static int s_cli_dag(int argc, char ** argv, void **a_str_reply, int a_version)
                 }
             }
             if(l_list_to_del) {
-                // The file_update below rewrites the cell from the event table,
-                // so the stored offsets may change: the index must not survive it.
-                s_dag_index_drop(l_chain);
-                dap_chain_cell_file_update(l_chain->cells);
+                // s_chain_callback_atom_add() has already appended every accepted
+                // event to the cell file and updated the DAG index. Rewriting the
+                // cell here (dap_chain_cell_file_update) truncated the mapped file
+                // in place while the event table still pointed into its mmap,
+                // crashing the node on round completion. Nothing was compacted
+                // here: the appended events are already in the canonical file.
                 dap_list_t *l_el;
                 DL_FOREACH(l_list_to_del, l_el) {
                     dap_global_db_del_sync(l_dag->gdb_group_events_round_new, (char*)l_el->data);
