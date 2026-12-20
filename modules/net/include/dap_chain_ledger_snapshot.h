@@ -32,6 +32,11 @@ extern "C" {
  *        ([ledger] snapshot_cache, requires cache_enabled).
  */
 bool dap_ledger_snapshot_mode(dap_ledger_t *a_ledger);
+#ifdef DAP_LEDGER_TEST
+// Test-only toggle: enables snapshot serialization paths on a fixture ledger
+// without constructing a cached ledger/timer chain.
+void dap_ledger_test_snapshot_mode_set(dap_ledger_t *a_ledger, bool a_enable);
+#endif
 
 /**
  * @brief Restore the ledger state from the snapshot file.

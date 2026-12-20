@@ -7,6 +7,9 @@ cmake_minimum_required(VERSION 3.10)
 # DEX module integration tests
 add_subdirectory(dex)
 
+# Versioned protocol rules and malformed node-record integration tests
+add_subdirectory(protocol_rules)
+
 # Cached ledger: incremental fill and resume across restarts
 add_subdirectory(ledger_cache)
 

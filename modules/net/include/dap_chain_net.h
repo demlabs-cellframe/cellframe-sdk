@@ -32,6 +32,7 @@ along with any CellFrame SDK based project.  If not, see <http://www.gnu.org/lic
 #include "dap_string.h"
 #include "dap_list.h"
 #include "dap_chain_common.h"
+#include "dap_chain_protocol.h"
 #include "dap_chain.h"
 #include "dap_chain_node.h"
 #include "dap_global_db_cluster.h"
@@ -198,6 +199,25 @@ void dap_chain_net_enum_rewards(dap_chain_net_t *a_net,
         void (*a_cb)(uint64_t a_block_num, uint256_t a_reward, void *a_arg), void *a_arg);
 int dap_chain_net_link_add(dap_chain_net_t *a_net, dap_stream_node_addr_t *a_addr, const char *a_host, uint16_t a_port);
 
+// Balancer seed selection with per-seed failure cooldown. Returns 0 and fills
+// the chosen seed (index + resolved host/port), -1 when no seeds are
+// configured, or -2 when every seed is cooling down after failures.
+int dap_chain_net_balancer_seed_pick(dap_chain_net_t *a_net, uint16_t *a_index,
+        const char **a_host, uint16_t *a_port);
+// Report result of a request to the seed selected by seed_pick(): success
+// clears the cooldown, failure backs it off exponentially (60s..1800s) so a
+// dead/blocked root is not hammered every request tick.
+void dap_chain_net_balancer_seed_report(dap_chain_net_t *a_net, uint16_t a_index, bool a_success);
+
+// Permanent-link policy: a non-root node keeps a configured permanent link to
+// a root only when there is no non-root permanent peer to use instead. Root
+// nodes keep their configured list (they need root peers for DAG-PoA).
+DAP_STATIC_INLINE bool dap_chain_net_permanent_link_allowed(bool a_local_is_root,
+        bool a_peer_is_root, bool a_has_nonroot_permanent_peer)
+{
+    return a_local_is_root || !a_peer_is_root || !a_has_nonroot_permanent_peer;
+}
+
 void dap_chain_net_purge(dap_chain_net_t *l_net);
 bool dap_chain_net_reload_async(dap_chain_net_t *a_net);
 
@@ -307,19 +327,26 @@ bool dap_chain_net_get_load_mode(dap_chain_net_t * a_net);
 // carries a regression test proving it still rejects in ONLINE mode.
 bool dap_chain_net_is_replay(dap_chain_net_t * a_net);
 /**
- * @brief Do the new consensus rules bind at this block height?
+ * @brief Consensus version in force at a chain position.
  *
- * The single question every rule that differs between the legacy 5.7 behaviour and
- * the new one asks (reward gap cap, vote answer index, per-chain HAL/HRL scope,
- * ESBOCS strict era). Honours a block-height boundary from a consensus-version
- * decree, the [esbocs] legacy_5_7_mode switch and, as the last resort, the decree's
- * timestamp boundary. A net without an ESBOCS chain has no legacy era: true.
- * @param a_block_num height of the datum's block, 0 = no block context (mempool)
+ * Resolves the active version from the net's versioned protocol history
+ * (ESBOCS consent state). A net without versioned consensus returns UINT64_MAX
+ * so every versioned rule applies unconditionally.
+ * @param a_block_num block height, 0 = no block context (mempool/current tip)
  */
-bool dap_chain_net_new_rules_in_force(dap_chain_net_t *a_net, uint64_t a_block_num);
-/** @brief True when the net's ESBOCS chain runs in [esbocs] legacy_5_7_mode. */
-bool dap_chain_net_legacy_5_7_mode(dap_chain_net_t *a_net);
-/** @brief Applied consensus version of the net's ESBOCS chain (0 = no decree). */
+uint64_t dap_chain_net_protocol_version_in_force_at(dap_chain_net_t *a_net, uint64_t a_block_num);
+/**
+ * @brief Is a versioned protocol rule in force at a block position?
+ *
+ * The universal query for every protocol change: the rule's introduction
+ * version comes from dap_chain_protocol.h, and the active version at
+ * @p a_block_num is resolved by the consensus version history. Call sites only
+ * name the semantic rule; no version literals or legacy-mode switches are
+ * needed.
+ */
+bool dap_chain_net_protocol_rule_in_force_at(dap_chain_net_t *a_net,
+        dap_chain_protocol_rule_t a_rule, uint64_t a_block_num);
+/** @brief Applied (latest) consensus version of the net's ESBOCS chain (0 = no decree). */
 uint64_t dap_chain_net_consensus_version(dap_chain_net_t *a_net);
 
 // Saves the ledger snapshot of every net (graceful shutdown). Idempotent.

@@ -30,6 +30,7 @@
 #include "dap_chain_net.h"
 #include "dap_chain_net_decree.h"
 #include "dap_chain_cs_esbocs.h"
+#include "dap_chain_protocol.h"
 #include "dap_chain_net_tx.h"
 #include "dap_chain_net_srv_stake_pos_delegate.h"
 #include "dap_http_ban_list_client.h"
@@ -1238,9 +1239,10 @@ static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain
                 return -103;
             }
             _dap_tsd_get_scalar(l_tsd, &l_version);
-            if (l_version < 2) {
-                // Version 1 is the pre-decree era itself; a decree cannot downgrade below 2
-                log_it(L_WARNING, "Consensus version decree must be >= 2, got %"DAP_UINT64_FORMAT_U, l_version);
+            if (l_version < dap_chain_protocol_min_version()) {
+                // Pre-decision eras are not decrees; a decree cannot downgrade below the first rule version.
+                log_it(L_WARNING, "Consensus version decree must be >= %"DAP_UINT64_FORMAT_U", got %"DAP_UINT64_FORMAT_U,
+                       dap_chain_protocol_min_version(), l_version);
                 return -103;
             }
             dap_chain_t *l_chain = dap_chain_find_by_id(a_net->pub.id, a_decree->header.common_decree_params.chain_id);
@@ -1254,7 +1256,7 @@ static int s_common_decree_handler(dap_chain_datum_decree_t *a_decree, dap_chain
             }
             // Optional activation height: a rule change has to bind at a chain
             // position, so the decree may say "from block N". Without it the decree
-            // keeps the legacy timestamp boundary (older builds read that one).
+            // keeps its timestamp boundary (older builds read that one).
             uint64_t l_activate_height = 0;
             dap_tsd_t *l_height_tsd = dap_tsd_find(a_decree->data_n_signs, a_decree->header.data_size,
                                                   DAP_CHAIN_DATUM_DECREE_TSD_TYPE_CONSENSUS_VERSION_HEIGHT);

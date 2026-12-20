@@ -117,6 +117,27 @@ dap_list_t *dap_chain_cs_blocks_get_block_signers_rewards(dap_chain_t *a_chain, 
  * @return false if the chain carries no loaded blocks.
  */
 bool dap_chain_cs_blocks_get_tip(dap_chain_t *a_chain, uint64_t *a_block_num, dap_chain_hash_fast_t *a_block_hash);
+// One pure comparison for every "is this still the same chain tip?" check:
+// equal block number and equal 256-bit hash, rejecting NULL pointers.
+DAP_STATIC_INLINE bool dap_chain_cs_blocks_tip_matches(uint64_t a_num_a, const void *a_hash_a,
+        uint64_t a_num_b, const void *a_hash_b)
+{
+    if (a_num_a != a_num_b || !a_hash_a || !a_hash_b)
+        return false;
+    return !memcmp(a_hash_a, a_hash_b, sizeof(dap_chain_hash_fast_t));
+}
+// Snapshot tip-state comparison: both readings agree when both had a tip with
+// the same number+hash, or when neither had a tip. A tip appearing after an
+// empty capture is a state move too.
+DAP_STATIC_INLINE bool dap_chain_cs_blocks_tip_state_matches(bool a_captured_valid,
+        uint64_t a_captured_num, const void *a_captured_hash,
+        bool a_now_valid, uint64_t a_now_num, const void *a_now_hash)
+{
+    if (!a_captured_valid)
+        return !a_now_valid;
+    return a_now_valid && dap_chain_cs_blocks_tip_matches(a_captured_num, a_captured_hash,
+            a_now_num, a_now_hash);
+}
 
 // Chain cache management (the 'chain cache' CLI command). All of them answer
 // with a human-readable report and return 0 on success.

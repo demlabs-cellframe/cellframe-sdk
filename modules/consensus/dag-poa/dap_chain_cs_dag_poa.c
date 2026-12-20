@@ -711,7 +711,17 @@ static int s_callback_created(dap_chain_t * a_chain, dap_config_t *a_chain_net_c
         return -1;
     }
     dap_global_db_cluster_add_notify_callback(l_dag_cluster, s_round_changes_notify, l_dag);
-    dap_chain_net_add_auth_nodes_to_cluster(l_net, l_dag_cluster);
+    // Only root nodes take part in DAG-PoA round consensus and need static
+    // links to the authorized root peers. Non-root nodes reach the network
+    // through ordinary peers/balancer and must not hold a permanent link to
+    // every root node (that put the whole network's connection load on the
+    // root tier).
+    dap_chain_node_role_t l_role = dap_chain_net_get_role(l_net);
+    if (dap_chain_node_role_is_root(l_role))
+        dap_chain_net_add_auth_nodes_to_cluster(l_net, l_dag_cluster);
+    else
+        log_it(L_DEBUG, "DAG-PoA: node role %s is not root, skip static cluster links to root nodes",
+               dap_chain_node_role_to_str(l_role));
     dap_link_manager_add_net_associate(l_net->pub.id.uint64, l_dag_cluster->links_cluster);
     PVT(l_poa)->mempool_timer = dap_interval_timer_create(15000, s_timer_process_callback, a_chain);
 

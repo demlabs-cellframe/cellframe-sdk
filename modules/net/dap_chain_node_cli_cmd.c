@@ -415,8 +415,8 @@ static int s_node_info_list_with_reply(dap_chain_net_t *a_net, dap_chain_node_ad
             dap_string_append_printf(l_string_reply, "%-26s%-20s%-8s%s", "Address", "IPv4", "Port", "Timestamp\n");
 
             for (size_t i = 0; i < l_nodes_count; i++) {
-                if (!l_objs[i].value) {
-                    log_it(L_ERROR, "Empty node record %s, skip it", l_objs[i].key);
+                if (!dap_chain_node_info_record_valid(l_objs[i].value, l_objs[i].value_len)) {
+                    log_it(L_ERROR, "Empty or malformed node record %s (host length), skip it", l_objs[i].key);
                     continue;
                 }
                 dap_chain_node_info_t *l_node_info = (dap_chain_node_info_t*)l_objs[i].value;
@@ -1026,6 +1026,7 @@ int com_node(int a_argc, char ** a_argv, void **a_str_reply, UNUSED_ARG int a_ve
     }
     const char *l_addr_str = NULL, *l_port_str = NULL, *alias_str = NULL;
     const char *l_cell_str = NULL, *l_link_str = NULL, *l_hostname = NULL;
+    const char *l_ipv4_str = NULL, *l_ipv6_str = NULL;
 
     // find net
     dap_chain_net_t *l_net = NULL;
@@ -1042,13 +1043,13 @@ int com_node(int a_argc, char ** a_argv, void **a_str_reply, UNUSED_ARG int a_ve
     dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-alias", &alias_str);
     dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-cell", &l_cell_str);
     dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-host", &l_hostname);
+    dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-ipv4", &l_ipv4_str);
+    dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-ipv6", &l_ipv6_str);
     dap_cli_server_cmd_find_option_val(a_argv, arg_index, a_argc, "-link", &l_link_str);
 
     // struct to write to the global db
     dap_chain_node_addr_t l_node_addr = {}, l_link;
-    uint32_t l_info_size = l_hostname 
-        ? sizeof(dap_chain_node_info_t) + dap_strlen(l_hostname) + 1
-        : sizeof(dap_chain_node_info_t);
+    uint32_t l_info_size = sizeof(dap_chain_node_info_t) + DAP_HOSTADDR_STRLEN + 1;
     dap_chain_node_info_t *l_node_info = DAP_NEW_STACK_SIZE(dap_chain_node_info_t, l_info_size);
     memset(l_node_info, 0, l_info_size);;
     //TODO need to rework with new node info / alias /links concept
@@ -1079,21 +1080,32 @@ int com_node(int a_argc, char ** a_argv, void **a_str_reply, UNUSED_ARG int a_ve
     case CMD_ADD: {
         int l_res = -10;
         uint16_t l_port = 0;
-        if (l_addr_str || l_hostname) {
+        if (l_addr_str || l_hostname || l_ipv4_str || l_ipv6_str) {
             if (!dap_chain_net_is_my_node_authorized(l_net)) {
-                dap_cli_server_cmd_set_reply_text(a_str_reply, "You have no access rights");
+                dap_cli_server_cmd_set_reply_text(a_str_reply,
+                        "You have no access rights: node add -addr/-host requires this node to be authorized in the network nodelist");
                 return l_res;
             }
             // We're in authorized list, add directly
+            const char *l_host_spec = l_hostname ? l_hostname : (l_ipv4_str ? l_ipv4_str : l_ipv6_str);
+            if (!l_host_spec) {
+                dap_cli_server_cmd_set_reply_text(a_str_reply,
+                        "node add -addr requires -host <ip[:port]> (or -ipv4/-ipv6)");
+                return -6;
+            }
             struct sockaddr_storage l_verifier = { };
-            if ( 0 > dap_net_parse_config_address(l_hostname, l_node_info->ext_host, &l_port, &l_verifier, NULL) ) {
-                dap_cli_server_cmd_set_reply_text(a_str_reply, "Can't parse host string %s", l_hostname);
+            if ( 0 > dap_net_parse_config_address(l_host_spec, l_node_info->ext_host, &l_port, &l_verifier, NULL) ) {
+                dap_cli_server_cmd_set_reply_text(a_str_reply, "Can't parse host string %s", l_host_spec);
                 return -6;
             }
             if ( !l_node_info->ext_port && !(l_node_info->ext_port = l_port) )
                 return dap_cli_server_cmd_set_reply_text(a_str_reply, "Unspecified port"), -7;
 
-            l_node_info->ext_host_len = dap_strlen(l_node_info->ext_host);
+            size_t l_host_len = dap_strlen(l_node_info->ext_host);
+            if (l_host_len > UINT8_MAX)
+                return dap_cli_server_cmd_set_reply_text(a_str_reply,
+                        "Host name is too long for a node record (max %u bytes)", UINT8_MAX), -6;
+            l_node_info->ext_host_len = (uint8_t)l_host_len;
 
             dap_chain_node_info_t* l_check_node_info = dap_chain_node_list_ip_check(l_node_info, l_net);
             if (l_check_node_info) {
@@ -1121,7 +1133,9 @@ int com_node(int a_argc, char ** a_argv, void **a_str_reply, UNUSED_ARG int a_ve
         switch ( l_res = dap_chain_net_node_list_request(l_net, l_port, true, 'a') )
         {
             case 1: return dap_cli_server_cmd_set_reply_text(a_str_reply, "Successfully added"), 0;
-            case 2: return dap_cli_server_cmd_set_reply_text(a_str_reply, "No server"), l_res;
+            case 2: return dap_cli_server_cmd_set_reply_text(a_str_reply,
+                    "No server: no authorized root nodes in GlobalDB and no configured permanent/seed hosts answered. "
+                    "A node add without -addr needs an authorized root node; direct publishing needs node add -addr <addr> -host <ip[:port]> from an authorized node"), l_res;
             case 3: return dap_cli_server_cmd_set_reply_text(a_str_reply, "Didn't add your address node to node list"), l_res;
             case 4: return dap_cli_server_cmd_set_reply_text(a_str_reply, "Can't calculate hash for your addr"), l_res;
             case 5: return dap_cli_server_cmd_set_reply_text(a_str_reply, "Can't do handshake for your node"), l_res;

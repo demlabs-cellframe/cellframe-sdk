@@ -64,6 +64,12 @@ enum s_esbocs_session_state {
 
 static atomic_uint_fast64_t s_timer_generation;
 
+// Bumped by the ESBOCS penalty-group GlobalDB notifier. The callback only
+// touches this process-wide counter and carries no session pointer, so a queued
+// notification cannot dereference a session that was stopped/reloaded; each
+// session compares the generation and recalculates its penalty hash lazily.
+static atomic_uint_fast64_t s_penalty_db_generation;
+
 static dap_list_t *s_validator_check(dap_chain_addr_t *a_addr, dap_list_t *a_validators);
 static void s_session_proc_state(void *a_arg);
 static void s_session_state_change(dap_chain_esbocs_session_t *a_session, enum s_esbocs_session_state a_new_state, dap_time_t a_time);
@@ -105,6 +111,7 @@ static int s_callback_created(dap_chain_t *a_chain, dap_config_t *a_chain_net_cf
 static size_t s_callback_block_sign(dap_chain_cs_blocks_t *a_blocks, dap_chain_block_t **a_block_ptr, size_t a_block_size);
 static int s_callback_block_verify(dap_chain_cs_blocks_t *a_blocks, dap_chain_block_t *a_block, dap_hash_fast_t *a_block_hash, size_t a_block_size, uint64_t a_block_num);
 static void s_db_change_notifier(dap_store_obj_t *a_obj, void * a_arg);
+static bool s_esbocs_auto_lift_enabled(dap_chain_t *a_chain);
 static dap_list_t *s_check_emergency_rights(dap_chain_esbocs_t *a_esbocs, dap_chain_addr_t *a_signing_addr);
 static int s_cli_esbocs(int a_argc, char **a_argv, void **a_str_reply, int a_version);
 
@@ -482,11 +489,7 @@ typedef struct s_esbocs_minval_era {
 // a one-way door, and it is the input for a per-height version resolver. Bounded:
 // rule changes are rare.
 #define DAP_CHAIN_ESBOCS_VERSION_ERA_MAX 16
-typedef struct s_esbocs_version_era {
-    uint64_t version;
-    uint64_t height;    // first block of the era; 0 = timestamp boundary
-    uint64_t since;     // ts_created of the decree
-} s_esbocs_version_era_t;
+typedef dap_chain_protocol_version_era_t s_esbocs_version_era_t;
 
 typedef struct dap_chain_esbocs_pvt {
     // Base params
@@ -521,14 +524,15 @@ typedef struct dap_chain_esbocs_pvt {
     // Blocks created at/after this unix time must carry committee metadata
     // (SYNC_ATTEMPT); 0 = enforcement off (rollout is operator-gated)
     uint64_t require_signs_meta_since;
-    // Consensus version set by decree (CONSENSUS_VERSION decree). Version 2+
-    // enforces the strict era network-wide: blocks without committee metadata
-    // are rejected outright and every signer must hold an active delegated
-    // stake. Survives restarts because the decree is re-applied on chain load.
+    // Consensus version set by decree (CONSENSUS_VERSION decree). Versioned
+    // protocol rules (dap_chain_protocol.h) bind once this version and the
+    // boundary below are reached: strict signer/metadata checks and the fixed
+    // ledger/voting/HAL/reward rules. Survives restarts because the decree is
+    // re-applied on chain load.
     uint64_t consensus_version;
-    // Strict-era boundary for consensus_version >= 2: the ts_created of the
-    // decree datum itself. Blocks older than the boundary keep the lenient
-    // historical semantics on replay; blocks at/after it are strict.
+    // Boundary for the versioned rules: the ts_created of the decree datum
+    // itself. Blocks older than the boundary keep the pre-decree semantics on
+    // replay; blocks at/after it use the rule versions in force there.
     uint64_t consensus_version_since;
     // Block-height boundary, preferred over the timestamp whenever a decree
     // carries one. A rule change must bind at a chain position every node
@@ -791,7 +795,12 @@ typedef struct DAP_ALIGN_PACKED s_esbocs_state_hdr {
     uint32_t check_signs_structure;
     uint32_t n_emergency_addrs;
     uint32_t n_minval_era;   // v2: trailing s_esbocs_minval_era_t records (v1: 0)
-    uint32_t reserved2;
+    // Was reserved2 in v2/v3 headers (always written zero by older builds): now
+    // carries the count of trailing dap_chain_protocol_version_era_t records.
+    // Keeping it in the existing word means old builds ignore the extra records
+    // and new builds read old payloads as zero-era (scalar fallback), with no
+    // format-version bump.
+    uint32_t n_version_era;
     // v3: block height at which the consensus version's rules begin to bind (0 =
     // the timestamp boundary of the decree, the pre-v3 behaviour). v1/v2 payloads
     // end before this field; the loader validates the size per format version.
@@ -855,6 +864,7 @@ static int s_esbocs_state_dump(void *a_ctx, uint64_t a_net_id, dap_string_t *a_o
         .check_signs_structure = l_pvt->check_signs_structure ? 1u : 0u,
         .n_emergency_addrs = l_n,
         .n_minval_era = (uint32_t)l_pvt->minval_era_cnt,
+        .n_version_era = (uint32_t)l_pvt->version_era_cnt,
         .consensus_version_height = l_pvt->consensus_version_height
     };
     int l_ret = 0;
@@ -876,6 +886,16 @@ static int s_esbocs_state_dump(void *a_ctx, uint64_t a_net_id, dap_string_t *a_o
         // be applied to the whole chain on the next replay.
         for (size_t i = 0; l_ret == 0 && i < l_pvt->minval_era_cnt; ++i) {
             if (!dap_string_append_len(a_out, (const char *)&l_pvt->minval_era[i], sizeof(s_esbocs_minval_era_t))) {
+                l_ret = -2;
+                break;
+            }
+        }
+        // Version-era history: without it a restart collapses multiple version
+        // transitions into the scalar latest version, applying the newest rules
+        // to blocks that were produced under an older version.
+        for (size_t i = 0; l_ret == 0 && i < l_pvt->version_era_cnt; ++i) {
+            if (!dap_string_append_len(a_out, (const char *)&l_pvt->version_era[i],
+                                       sizeof(dap_chain_protocol_version_era_t))) {
                 l_ret = -2;
                 break;
             }
@@ -909,8 +929,14 @@ static int s_esbocs_state_load(void *a_ctx, const uint8_t *a_data, size_t a_size
     // that now holds the era count belongs to the old reserved field. Treat the
     // dumped value as a single era from ts 0 - the same behaviour that version had,
     // made explicit.
-    if (l_hdr.version == DAP_CHAIN_ESBOCS_STATE_FORMAT_V1)
+    if (l_hdr.version == DAP_CHAIN_ESBOCS_STATE_FORMAT_V1) {
         l_hdr.n_minval_era = 0;
+        l_hdr.n_version_era = 0;
+    }
+    // v2 payloads end the header after the old reserved2 word; never trust it as
+    // an era count there (only v3+ writers filled it).
+    if (l_hdr.version < DAP_CHAIN_ESBOCS_STATE_FORMAT_V3)
+        l_hdr.n_version_era = 0;
     if (!l_hdr.net_id)
         return 0;   // a writer that did not know its net: nothing to attribute this to
     // The load callback carries no net id - the header does. Resolving the net
@@ -927,9 +953,12 @@ static int s_esbocs_state_load(void *a_ctx, const uint8_t *a_data, size_t a_size
         return -4;
     if ((uint64_t)l_hdr.n_emergency_addrs * sizeof(s_esbocs_emergency_rec_t)
             + (uint64_t)l_hdr.n_minval_era * sizeof(s_esbocs_minval_era_t)
+            + (uint64_t)l_hdr.n_version_era * sizeof(dap_chain_protocol_version_era_t)
             > a_size - l_hdr_size)
         return -4;
     if (l_hdr.n_minval_era > DAP_CHAIN_ESBOCS_MINVAL_ERA_MAX)
+        return -4;
+    if (l_hdr.n_version_era > DAP_CHAIN_ESBOCS_VERSION_ERA_MAX)
         return -4;
     // Monotonic fields: never move the version back or the strict-era boundary
     // forward, whatever the file says - a stale snapshot must not loosen rules
@@ -988,16 +1017,67 @@ static int s_esbocs_state_load(void *a_ctx, const uint8_t *a_data, size_t a_size
         if (l_pvt->minval_era_cnt)
             l_pvt->minval_era[0].ts_effective = 0;
     }
+    // Consensus version-era history. Merge monotonically through the same
+    // helper the decree path uses: a stale snapshot cannot rewrite a boundary
+    // forward or duplicate an entry, and older snapshots without the field
+    // simply fall back to the scalar version/boundary restored above.
+    for (uint32_t i = 0; i < l_hdr.n_version_era; ++i) {
+        dap_chain_protocol_version_era_t l_ve;
+        memcpy(&l_ve, l_ptr, sizeof(l_ve));
+        l_ptr += sizeof(l_ve);
+        if (l_ve.version >= dap_chain_protocol_min_version())
+            s_esbocs_version_era_note_locked(l_pvt, l_ve.version, l_ve.height, l_ve.since);
+    }
     pthread_rwlock_unlock(&l_pvt->state_lock);
     log_it(L_NOTICE, "Consensus state: restored consensus_version %" DAP_UINT64_FORMAT_U
-           " (since ts %" DAP_UINT64_FORMAT_U ", from block %" DAP_UINT64_FORMAT_U "), min_validators %u (%u era(s)), check_signs %s, "
-           "emergency validators %u (+%zu added)",
+           " (since ts %" DAP_UINT64_FORMAT_U ", from block %" DAP_UINT64_FORMAT_U ", %u version era(s)), "
+           "min_validators %u (%u era(s)), check_signs %s, emergency validators %u (+%zu added)",
            l_pvt->consensus_version, l_pvt->consensus_version_since, l_pvt->consensus_version_height,
-           l_pvt->min_validators_count,
+           (unsigned)l_pvt->version_era_cnt, l_pvt->min_validators_count,
            (unsigned)l_pvt->minval_era_cnt,
            l_pvt->check_signs_structure ? "on" : "off", l_hdr.n_emergency_addrs, l_added);
     return 0;
 }
+
+#ifdef DAP_LEDGER_TEST
+int dap_chain_esbocs_test_init_chain(dap_chain_t *a_chain)
+{
+    if (!a_chain || !a_chain->_inheritor)
+        return -1;
+    dap_chain_cs_blocks_t *l_blocks = DAP_CHAIN_CS_BLOCKS(a_chain);
+    if (!l_blocks)
+        return -2;
+    if (l_blocks->_inheritor)
+        return 0;   // already initialized
+    dap_chain_esbocs_t *l_esbocs = DAP_NEW_Z_RET_VAL_IF_FAIL(dap_chain_esbocs_t, -3);
+    dap_chain_esbocs_pvt_t *l_pvt = DAP_NEW_Z_RET_VAL_IF_FAIL(dap_chain_esbocs_pvt_t, -4, l_esbocs);
+    pthread_rwlock_init(&l_pvt->state_lock, NULL);
+    l_pvt->min_validators_count = 1;
+    l_pvt->start_validators_min = 1;
+    atomic_store(&l_pvt->empty_block_every_times, DAP_CHAIN_ESBOCS_EMPTY_BLOCK_PERIOD_DEFAULT);
+    l_esbocs->_pvt = l_pvt;
+    l_esbocs->blocks = l_blocks;
+    l_esbocs->chain = a_chain;
+    l_blocks->_inheritor = l_esbocs;
+    l_blocks->callback_delete = s_callback_delete;
+    l_blocks->callback_block_verify = s_callback_block_verify;
+    l_blocks->callback_block_sign = s_callback_block_sign;
+    return 0;
+}
+
+int dap_chain_esbocs_test_state_dump(dap_chain_t *a_chain, dap_string_t *a_out)
+{
+    if (!a_chain || !a_out)
+        return -1;
+    return s_esbocs_state_dump(NULL, a_chain->net_id.uint64, a_out);
+}
+
+int dap_chain_esbocs_test_state_load(dap_chain_t *a_chain, const uint8_t *a_data, size_t a_size)
+{
+    (void)a_chain;
+    return s_esbocs_state_load(NULL, a_data, a_size);
+}
+#endif
 
 static int s_callback_new(dap_chain_t *a_chain, dap_config_t *a_chain_cfg)
 {
@@ -1370,18 +1450,29 @@ static void s_mempool_notifier(dap_store_obj_t *a_obj, void *a_arg)
            l_session->chain->net_name, l_session->chain->name);
 }
 
-bool dap_chain_esbocs_get_autocollect_status(dap_chain_net_id_t a_net_id)
+const char *dap_chain_esbocs_get_autocollect_status_reason(dap_chain_net_id_t a_net_id)
 {
-    bool l_ret = false;
+    const char *l_ret = "consensus session is not started (network is loading/offline or validator is not configured)";
     pthread_rwlock_rdlock(&s_session_items_lock);
     dap_chain_esbocs_session_t *l_session = s_session_items_find_by_net_id_unsafe(a_net_id);
-    if (l_session && l_session->esbocs && l_session->esbocs->_pvt &&
-            PVT(l_session->esbocs)->block_sign_pkey &&
-            PVT(l_session->esbocs)->collecting_addr &&
-            !dap_chain_addr_is_blank(PVT(l_session->esbocs)->collecting_addr))
-        l_ret = true;
+    if (l_session) {
+        if (!l_session->esbocs || !l_session->esbocs->_pvt)
+            l_ret = "ESBOCS consensus state is not initialized";
+        else if (!PVT(l_session->esbocs)->block_sign_pkey)
+            l_ret = "validator signing certificate is not loaded ([esbocs] blocks-sign-cert)";
+        else if (!PVT(l_session->esbocs)->collecting_addr ||
+                 dap_chain_addr_is_blank(PVT(l_session->esbocs)->collecting_addr))
+            l_ret = "payout address is not configured ([esbocs] fee_addr)";
+        else
+            l_ret = "active";
+    }
     pthread_rwlock_unlock(&s_session_items_lock);
     return l_ret;
+}
+
+bool dap_chain_esbocs_get_autocollect_status(dap_chain_net_id_t a_net_id)
+{
+    return !dap_strcmp(dap_chain_esbocs_get_autocollect_status_reason(a_net_id), "active");
 }
 
 static int s_callback_created(dap_chain_t *a_chain, dap_config_t *a_chain_net_cfg)
@@ -1468,10 +1559,18 @@ static int s_callback_created(dap_chain_t *a_chain, dap_config_t *a_chain_net_cf
     dap_chain_addr_t l_my_signing_addr;
     dap_chain_addr_fill_from_key(&l_my_signing_addr, l_esbocs_pvt->blocks_sign_key, a_chain->net_id);
     if (!l_esbocs_pvt->poa_mode) {
-        if (dap_chain_net_srv_stake_key_delegated(&l_my_signing_addr) != 1) {
+        int l_key_state = dap_chain_net_srv_stake_key_delegated(&l_my_signing_addr);
+        bool l_auto_lift = s_esbocs_auto_lift_enabled(a_chain);
+        if (l_key_state != 1 && !(l_auto_lift && l_key_state == -1)) {
             log_it(L_WARNING, "Signing key is not delegated or its stake is not active. Switch off validator mode");
             dap_list_free_full(l_validators, NULL);
             return -6;
+        }
+        if (l_key_state == -1) {
+            log_it(L_NOTICE, "Pre-decree consensus era: starting validator session with an inactive delegated stake; "
+                   "the validator will be lifted automatically after it syncs until the directive penalty rule is in force "
+                   "(consensus version %" DAP_UINT64_FORMAT_U ")",
+                   dap_chain_protocol_rule_version(DAP_CHAIN_RULE_DIRECTIVE_PENALTY_LIFT));
         }
     } else {
         if (!s_validator_check(&l_my_signing_addr, l_esbocs_pvt->poa_validators)) {
@@ -1491,7 +1590,7 @@ static int s_callback_created(dap_chain_t *a_chain, dap_config_t *a_chain_net_cf
                                                       l_sync_group, ESBOCS_PENALTY_TTL, true,
                                                       DAP_GDB_MEMBER_ROLE_NOBODY, DAP_CLUSTER_TYPE_AUTONOMIC);
     dap_link_manager_add_net_associate(l_net->pub.id.uint64, l_session->db_cluster->links_cluster);
-    if (dap_global_db_cluster_add_notify_callback(l_session->db_cluster, s_db_change_notifier, l_session))
+    if (dap_global_db_cluster_add_notify_callback(l_session->db_cluster, s_db_change_notifier, NULL))
         log_it(L_WARNING, "Can't register penalty DB change notifier for net %s", l_net->pub.name);
     if (dap_config_get_item_bool_default(a_chain_net_cfg, DAP_CHAIN_ESBOCS_CS_TYPE_STR, "penalty_clear_on_start", false))
         dap_global_db_erase_table_sync(l_sync_group);
@@ -1871,13 +1970,13 @@ static int s_esbocs_set_consensus_version_apply(dap_chain_t *a_chain, uint64_t a
     // thread reading version >= 2 with since still 0 would treat the whole
     // chain (history included) as strict for that race window.
     pthread_rwlock_wrlock(&l_esbocs_pvt->state_lock);
-    if (a_version >= 2 && a_since
+    if (a_version >= dap_chain_protocol_min_version() && a_since
             && (!l_esbocs_pvt->consensus_version_since || a_since < l_esbocs_pvt->consensus_version_since))
         l_esbocs_pvt->consensus_version_since = a_since;
     // Same one-way rule for the height boundary, and it is written before the
     // version for the same reason as above: a verifier that sees version >= 2
     // with a height still 0 would judge the whole chain strictly for that window.
-    if (a_version >= 2 && a_height
+    if (a_version >= dap_chain_protocol_min_version() && a_height
             && (!l_esbocs_pvt->consensus_version_height || a_height < l_esbocs_pvt->consensus_version_height))
         l_esbocs_pvt->consensus_version_height = a_height;
     if (a_version > l_esbocs_pvt->consensus_version)
@@ -1890,7 +1989,7 @@ static int s_esbocs_set_consensus_version_apply(dap_chain_t *a_chain, uint64_t a
            l_esbocs_pvt->consensus_version_height ? "from block" : "since ts",
            l_esbocs_pvt->consensus_version_height ? l_esbocs_pvt->consensus_version_height
                                                   : l_esbocs_pvt->consensus_version_since,
-           a_version >= 2 ? ", committee metadata required, active-stake signers enforced" : "");
+           a_version >= dap_chain_protocol_min_version() ? ", committee metadata required, active-stake signers enforced" : "");
     return 0;
 }
 
@@ -1923,8 +2022,17 @@ int dap_chain_esbocs_remove_consensus_version(dap_chain_t *a_chain, uint64_t a_v
         l_removed = true;
         break;
     }
-    if (l_removed)
+    if (l_removed) {
         s_esbocs_version_recompute_locked(l_pvt);
+    } else if (!l_pvt->version_era_cnt && l_pvt->consensus_version == a_version) {
+        // A snapshot written before version eras were persisted restored only
+        // the scalar fields. Reverting the decree must still drop them - but
+        // only when no era history exists to recompute from.
+        l_pvt->consensus_version = 0;
+        l_pvt->consensus_version_height = 0;
+        l_pvt->consensus_version_since = 0;
+        l_removed = true;
+    }
     pthread_rwlock_unlock(&l_pvt->state_lock);
     if (l_removed)
         log_it(L_NOTICE, "Consensus version %" DAP_UINT64_FORMAT_U " transition removed on chain %s "
@@ -1937,41 +2045,6 @@ int dap_chain_esbocs_set_consensus_version(dap_chain_t *a_chain, uint64_t a_vers
 {
     // Decrees created before the height field existed keep the timestamp boundary.
     return dap_chain_esbocs_set_consensus_version_at(a_chain, a_version, 0, a_decree_ts);
-}
-
-// Does the strict era bind at this block height? The single place every rule that
-// changes between the legacy (5.7) behaviour and the new one asks. A network that
-// declares itself legacy ([esbocs] legacy_5_7_mode) stays lenient until a decree
-// carries an activation HEIGHT - its timestamp boundary is ignored, because the
-// point of the mode is to wait for a coordinated switch.
-// [esbocs] legacy_5_7_mode, cached per chain: the era predicate runs for every
-// datum the replay rejects and for every block it verifies, and a config-tree walk
-// per call is not worth it. The config is static while the node runs.
-static bool s_esbocs_legacy_mode(dap_chain_t *a_chain)
-{
-    static dap_chain_t *s_flag_chain;
-    static bool s_flag_value;
-    if (s_flag_chain == a_chain)
-        return s_flag_value;
-    // A node without the distro config must not silently fall into the strict
-    // era: the shipped main.cfg sets legacy_5_7_mode=true, and a node that has
-    // no value at all gets the same legacy behaviour plus a loud notice, so
-    // the difference between it and the fleet is visible in the log. The
-    // strict era is entered by a decree (with an activation height), never by
-    // a missing config line.
-    bool l_value = true;
-    bool l_configured = a_chain && a_chain->config
-            && dap_config_get_item_type(a_chain->config, "esbocs", "legacy_5_7_mode")
-                    != DAP_CONFIG_ITEM_UNKNOWN;
-    if (l_configured)
-        l_value = dap_config_get_item_bool_default(a_chain->config, "esbocs", "legacy_5_7_mode", true);
-    else
-        log_it(L_WARNING, "esbocs: legacy_5_7_mode is not set for chain %s - assuming legacy (5.7)"
-               " rules; set it explicitly (the strict era is entered by a decree)", 
-               a_chain ? a_chain->name : "?");
-    s_flag_value = l_value;
-    s_flag_chain = a_chain;
-    return l_value;
 }
 
 uint64_t dap_chain_esbocs_get_consensus_version(dap_chain_t *a_chain)
@@ -1990,22 +2063,33 @@ uint64_t dap_chain_esbocs_get_consensus_version(dap_chain_t *a_chain)
 // snapshot restored only the scalars) the scalar fields answer exactly as before,
 // so this adds no verdict change by itself - it is the selector a later version 3
 // needs in order to have its own boundary.
-uint64_t dap_chain_esbocs_version_in_force_at(dap_chain_t *a_chain, uint64_t a_height)
+uint64_t dap_chain_esbocs_version_in_force_at_position(dap_chain_t *a_chain, uint64_t a_height,
+        uint64_t a_block_ts)
 {
-    if (!a_chain || !a_chain->_inheritor)
+    if (!a_chain || !a_chain->_inheritor || !a_chain->_pvt)
+        return 0;
+    // The helper is public and may be called with a chain of another consensus
+    // (none/dag): never cast its inheritor to blocks/esbocs in that case.
+    const char *l_cs_type = dap_chain_get_cs_type(a_chain);
+    if (!l_cs_type || dap_strcmp(l_cs_type, DAP_CHAIN_ESBOCS_CS_TYPE_STR))
         return 0;
     dap_chain_cs_blocks_t *l_blocks = DAP_CHAIN_CS_BLOCKS(a_chain);
     dap_chain_esbocs_t *l_esbocs = DAP_CHAIN_ESBOCS(l_blocks);
     if (!l_esbocs || !l_esbocs->_pvt)
         return 0;
     dap_chain_esbocs_pvt_t *l_pvt = PVT(l_esbocs);
-    bool l_legacy_mode = s_esbocs_legacy_mode(a_chain);
-    uint64_t l_at = a_height ? a_height : (uint64_t)a_chain->callback_count_atom(a_chain);
-    dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
-    dap_time_t l_now = (l_net && l_net->pub.ledger)
-            ? dap_ledger_get_blockchain_time(l_net->pub.ledger) : dap_time_now();
+    uint64_t l_at = a_height ? a_height : (uint64_t)(a_chain->callback_count_atom
+            ? a_chain->callback_count_atom(a_chain) : 0);
+    uint64_t l_now = a_block_ts;
+    if (!l_now) {
+        dap_chain_net_t *l_net = dap_chain_net_by_id(a_chain->net_id);
+        l_now = (uint64_t)((l_net && l_net->pub.ledger)
+                ? dap_ledger_get_blockchain_time(l_net->pub.ledger) : dap_time_now());
+    }
     pthread_rwlock_rdlock(&l_pvt->state_lock);
     size_t l_cnt = l_pvt->version_era_cnt;
+    if (l_cnt > DAP_CHAIN_ESBOCS_VERSION_ERA_MAX)
+        l_cnt = DAP_CHAIN_ESBOCS_VERSION_ERA_MAX;
     s_esbocs_version_era_t l_eras[DAP_CHAIN_ESBOCS_VERSION_ERA_MAX];
     if (l_cnt)
         memcpy(l_eras, l_pvt->version_era, l_cnt * sizeof(l_eras[0]));
@@ -2013,30 +2097,39 @@ uint64_t dap_chain_esbocs_version_in_force_at(dap_chain_t *a_chain, uint64_t a_h
     uint64_t l_height = l_pvt->consensus_version_height;
     uint64_t l_since = l_pvt->consensus_version_since;
     pthread_rwlock_unlock(&l_pvt->state_lock);
-    if (!l_cnt)
-        return dap_chain_esbocs_era_decision(l_version, l_height, l_since, l_legacy_mode, l_at, (uint64_t)l_now)
-                ? l_version : 0;
-    uint64_t l_applicable = 0;
-    for (size_t i = 0; i < l_cnt; ++i) {
-        const s_esbocs_version_era_t *l_e = &l_eras[i];
-        bool l_reached = l_e->height
-                ? l_at >= l_e->height
-                : (!l_legacy_mode && l_e->since && (uint64_t)l_now >= l_e->since);
-        if (l_reached && l_e->version > l_applicable)
-            l_applicable = l_e->version;
-    }
-    return l_applicable;
+    return dap_chain_protocol_version_in_force_at(l_version, l_height, l_since,
+            l_eras, l_cnt, l_at, l_now);
 }
 
-bool dap_chain_esbocs_new_rules_in_force_at(dap_chain_t *a_chain, uint64_t a_height)
+uint64_t dap_chain_esbocs_version_in_force_at(dap_chain_t *a_chain, uint64_t a_height)
 {
-    if (!a_chain || !a_chain->_inheritor)
+    return dap_chain_esbocs_version_in_force_at_position(a_chain, a_height, 0);
+}
+
+bool dap_chain_esbocs_rule_in_force_at_position(dap_chain_t *a_chain, dap_chain_protocol_rule_t a_rule,
+        uint64_t a_height, uint64_t a_block_ts)
+{
+    if (!a_chain)
         return false;
-    dap_chain_cs_blocks_t *l_blocks = DAP_CHAIN_CS_BLOCKS(a_chain);
-    dap_chain_esbocs_t *l_esbocs = DAP_CHAIN_ESBOCS(l_blocks);
-    if (!l_esbocs || !l_esbocs->_pvt)
-        return false;
-    return dap_chain_esbocs_version_in_force_at(a_chain, a_height) >= 2;
+    return dap_chain_protocol_rule_in_version(a_rule,
+            dap_chain_esbocs_version_in_force_at_position(a_chain, a_height, a_block_ts));
+}
+
+bool dap_chain_esbocs_rule_in_force_at(dap_chain_t *a_chain, dap_chain_protocol_rule_t a_rule, uint64_t a_height)
+{
+    return dap_chain_esbocs_rule_in_force_at_position(a_chain, a_rule, a_height, 0);
+}
+
+// Pre-decree simplification: before the penalty-directive rule is in force a
+// delegated validator that comes back online is lifted automatically instead of
+// waiting for a LIFT directive vote (which in practice rarely reaches 2/3 of
+// all validators and left a routine restart with a 72h penalty). The same rule
+// table that turns on the corrected penalty path turns this branch off.
+static bool s_esbocs_auto_lift_enabled(dap_chain_t *a_chain)
+{
+    return a_chain && dap_chain_protocol_penalty_auto_lift(
+            dap_chain_esbocs_rule_in_force_at(a_chain,
+                DAP_CHAIN_RULE_DIRECTIVE_PENALTY_LIFT, 0));
 }
 
 
@@ -2594,14 +2687,28 @@ static void s_db_calc_sync_hash(dap_chain_esbocs_session_t *a_session)
 }
 
 // Penalty-group updates arrive asynchronously (local directive applies and
-// replicated GlobalDB sync). Invalidate the cached hash so the next START_SYNC
-// recalculates it instead of advertising a stale db_hash that peers reject.
+// replicated GlobalDB sync). Bump the process-wide generation so the next
+// START_SYNC for each session recalculates its hash instead of advertising a
+// stale db_hash that peers reject. No session pointer is kept in the callback
+// argument, so a notification queued during net reload cannot use freed memory.
 static void s_db_change_notifier(dap_store_obj_t *a_obj, void *a_arg)
 {
     (void)a_obj;
-    dap_chain_esbocs_session_t *l_session = (dap_chain_esbocs_session_t *)a_arg;
-    if (l_session)
-        l_session->is_actual_hash = false;
+    (void)a_arg;
+    atomic_fetch_add_explicit(&s_penalty_db_generation, 1, memory_order_release);
+}
+
+static bool s_session_penalty_hash_refresh_needed(dap_chain_esbocs_session_t *a_session)
+{
+    uint64_t l_gen = atomic_load_explicit(&s_penalty_db_generation, memory_order_acquire);
+    return !a_session->is_actual_hash || a_session->penalty_db_gen_seen != l_gen;
+}
+
+static void s_session_penalty_hash_recalc(dap_chain_esbocs_session_t *a_session)
+{
+    uint64_t l_gen = atomic_load_explicit(&s_penalty_db_generation, memory_order_acquire);
+    s_db_calc_sync_hash(a_session);
+    a_session->penalty_db_gen_seen = l_gen;
 }
 
 static void s_session_send_startsync_hash(dap_chain_esbocs_session_t *a_session, dap_chain_hash_fast_t *a_last_block_hash,
@@ -2624,8 +2731,8 @@ static void s_session_send_startsync_with_unknown_version(dap_chain_esbocs_sessi
         a_session->ts_round_sync_start = dap_time_now();
     if (!dap_hash_fast_compare(&l_last_block_hash, &a_session->cur_round.last_block_hash))
         return;
-    if (!a_session->is_actual_hash)
-        s_db_calc_sync_hash(a_session);
+    if (s_session_penalty_hash_refresh_needed(a_session))
+        s_session_penalty_hash_recalc(a_session);
     if (PVT(a_session->esbocs)->debug) {
         dap_string_t *l_addr_list = dap_string_new("");
         for (dap_list_t *it = a_session->cur_round.validators_list; it; it = it->next)
@@ -2684,18 +2791,30 @@ static void s_session_check_sync_complete(dap_chain_esbocs_session_t *a_session)
                              a_session->cur_round.validators_synced_count,
                              a_session->cur_round.validators_rejected_count);
             s_session_state_change(a_session, DAP_CHAIN_ESBOCS_SESSION_STATE_WAIT_PROC, dap_time_now());
+        } else if (l_round_skip) {
+            // Not a quorum failure: the 9-validator round committee simply does
+            // not include this node (every active validator outside the random
+            // committee skips the round). Keep this distinct from the real
+            // "not enough synced" case below.
+            debug_if(PVT(a_session->esbocs)->debug, L_MSG,
+                     "net:%s, chain:%s, round:%"DAP_UINT64_FORMAT_U", attempt:%hhu."
+                     " All validators decided (%hu synced, %hu rejected; min %hu);"
+                     " local signer is not in this round's validators list, round skipped",
+                         a_session->chain->net_name, a_session->chain->name,
+                             a_session->cur_round.id, a_session->cur_round.attempt_num,
+                             a_session->cur_round.validators_synced_count,
+                             a_session->cur_round.validators_rejected_count,
+                             PVT(a_session->esbocs)->min_validators_count);
+            return;
         } else {
             debug_if(PVT(a_session->esbocs)->debug, L_MSG,
                      "net:%s, chain:%s, round:%"DAP_UINT64_FORMAT_U", attempt:%hhu."
-                     " All validators decided but not enough synced (%hu/%hu, %hu rejected)%s",
+                     " All validators decided but not enough synced (%hu/%hu, %hu rejected)",
                          a_session->chain->net_name, a_session->chain->name,
                              a_session->cur_round.id, a_session->cur_round.attempt_num,
                              a_session->cur_round.validators_synced_count,
                              PVT(a_session->esbocs)->min_validators_count,
-                             a_session->cur_round.validators_rejected_count,
-                             l_round_skip ? ", round skipped" : "");
-            if (l_round_skip)
-                return;
+                             a_session->cur_round.validators_rejected_count);
             a_session->sync_failed = true;
             s_session_sync_backoff_increase(a_session, "all_decided_not_enough_synced");
             s_session_try_round_new(a_session);
@@ -3152,16 +3271,14 @@ static bool s_session_directive_ready(dap_chain_esbocs_session_t *a_session, boo
             return true;
         }
         if (l_item->miss_count == 0 && l_key_state == -1) {
+            if (s_esbocs_auto_lift_enabled(a_session->chain))
+                continue; // pre-v2 era lifts an online validator in mark_online, without a vote
             *a_kick = false;
             *a_signing_addr = l_item->signing_addr;
             return true;
         }
     }
-    if (l_item) {
-        *a_signing_addr = l_item->signing_addr;
-        return true;
-    } else
-        return false;
+    return false;
 }
 
 static dap_chain_esbocs_directive_t* s_session_directive_compose(dap_chain_esbocs_session_t *a_session, bool a_kick, dap_chain_addr_t *a_signing_addr) {
@@ -3837,7 +3954,36 @@ void s_session_validator_mark_online(dap_chain_esbocs_session_t *a_session, dap_
 
     dap_chain_esbocs_penalty_item_t *l_item = NULL;
     HASH_FIND(hh, a_session->penalty, a_signing_addr, sizeof(*a_signing_addr), l_item);
-    bool l_inactive = dap_chain_net_srv_stake_key_delegated(a_signing_addr) == -1;
+    int l_key_state = dap_chain_net_srv_stake_key_delegated(a_signing_addr);
+    bool l_inactive = l_key_state == -1;
+    if (l_inactive && l_list && s_esbocs_auto_lift_enabled(a_session->chain)) {
+        // Pre-v2 simplification: an accepted START_SYNC from a delegated but
+        // inactive key is enough to lift it - clear the replicated penalty
+        // record and reactivate the stake entry immediately. Consensus version
+        // 2+ disables this branch and keeps the directive vote/72h penalty.
+        char *l_penalty_group = s_get_penalty_group(a_session->chain->net_id);
+        char *l_key_str = dap_strdup(dap_chain_addr_to_str_static(a_signing_addr));
+        int l_del_rc = (l_penalty_group && l_key_str)
+                ? dap_global_db_del_sync(l_penalty_group, l_key_str)
+                : DAP_GLOBAL_DB_RC_ERROR;
+        if (l_del_rc == 0 || l_del_rc == DAP_GLOBAL_DB_RC_NOT_FOUND) {
+            if (dap_chain_net_srv_stake_mark_validator_active(a_signing_addr, true))
+                log_it(L_WARNING, "Pre-consensus-v2 era: can't reactivate validator %s in stake registry",
+                       dap_chain_addr_to_str_static(a_signing_addr));
+            log_it(L_NOTICE, "Pre-consensus-v2 era: automatically lifted validator %s after successful sync",
+                   dap_chain_addr_to_str_static(a_signing_addr));
+            if (l_item) {
+                HASH_DEL(a_session->penalty, l_item);
+                DAP_DELETE(l_item);
+                l_item = NULL;
+            }
+            l_inactive = false;
+        } else {
+            log_it(L_WARNING, "Pre-consensus-v2 era: can't remove penalty record for validator %s (error %d), keeping it for the next sync",
+                   dap_chain_addr_to_str_static(a_signing_addr), l_del_rc);
+        }
+        DAP_DEL_MULTY(l_penalty_group, l_key_str);
+    }
     if (l_inactive && !l_item) {
         log_it(L_DEBUG, "Validator %s not in penalty list, but currently disabled", dap_chain_hash_fast_to_str_static(&a_signing_addr->data.hash_fast));
         l_item = DAP_NEW_Z_RET_IF_FAIL(dap_chain_esbocs_penalty_item_t);
@@ -4333,10 +4479,11 @@ static void s_session_packet_in(dap_chain_esbocs_session_t *a_session, dap_chain
         // one kick last the whole ESBOCS_PENALTY_TTL - the kicked node is
         // delegated but inactive (-1), so every peer dropped its messages and
         // the counter never moved (a routine 10-25 min reload cost 72h of
-        // penalty). 5.7 accepted any delegated key; the legacy networks need
-        // that back until the whole network moves to the strict era. Inactive
-        // keys stay out of candidate selection (get_validators(only_active)),
-        // so this changes liveness bookkeeping only, not who produces blocks.
+        // penalty). In the pre-v2 era any delegated key is accepted (5.7
+        // compatibility); consensus version 2+ activates the corrected active-
+        // stake requirement. Inactive keys stay out of candidate selection
+        // (get_validators(only_active)), so this changes liveness bookkeeping
+        // only, not who produces blocks.
         {
             // PoA networks have no stake records at all (s_callback_new only
             // delegates the auth certs into the stake service when !poa_mode),
@@ -4348,9 +4495,13 @@ static void s_session_packet_in(dap_chain_esbocs_session_t *a_session, dap_chain
                 break;
             }
             int l_key_state = dap_chain_net_srv_stake_key_delegated(&l_signing_addr);
-            l_not_in_list = s_esbocs_legacy_mode(l_session->chain)
-                    ? (l_key_state == 0)        // 5.7: reject only non-delegated keys
-                    : (l_key_state != 1);       // strict era: an active stake only
+            // Pre-v2 era keeps the 5.7 rule (any delegated key, including an
+            // inactive one, may announce START_SYNC); consensus version 2+
+            // requires an active delegated stake.
+            l_not_in_list = !dap_chain_protocol_start_sync_key_accepted(
+                    dap_chain_esbocs_rule_in_force_at(l_session->chain,
+                                        DAP_CHAIN_RULE_STRICT_START_SYNC, 0),
+                    l_key_state);
         }
         break;
     case DAP_CHAIN_ESBOCS_MSG_TYPE_DIRECTIVE:
@@ -4383,8 +4534,8 @@ static void s_session_packet_in(dap_chain_esbocs_session_t *a_session, dap_chain
                                     " Receive START_SYNC: from validator:%s, sync attempt %"DAP_UINT64_FORMAT_U,
                                         l_session->chain->net_name, l_session->chain->name, l_message_round_id,
                                             l_validator_addr_str, l_sync_attempt);
-        if (!l_session->is_actual_hash)
-            s_db_calc_sync_hash(l_session);
+        if (s_session_penalty_hash_refresh_needed(l_session))
+            s_session_penalty_hash_recalc(l_session);
         dap_global_db_driver_hash_t l_msg_hash = s_sync_params_db_hash_get(l_message_data);
         dap_global_db_driver_hash_t l_session_hash = l_message_version == DAP_CHAIN_ESBOCS_PROTOCOL_VERSION_LEGACY ?
                 l_session->db_hash_legacy : l_session->db_hash;
@@ -5050,16 +5201,18 @@ static int s_callback_block_verify(dap_chain_cs_blocks_t *a_blocks, dap_chain_bl
     // A decree may carry an activation HEIGHT; it wins over the timestamp boundary
     // because it binds at the same chain position on every node, while the decree's
     // creation time judges blocks produced before the decree was even anchored.
-    // A network that declares itself legacy ([esbocs] legacy_5_7_mode) waits for the
-    // height: it ignores the timestamp boundary of a version decree entirely.
-    bool l_legacy_mode = s_esbocs_legacy_mode(a_blocks->chain);
-    bool l_strict_era = dap_chain_esbocs_era_decision(l_esbocs_pvt->consensus_version,
-            l_esbocs_pvt->consensus_version_height, l_esbocs_pvt->consensus_version_since,
-            l_legacy_mode, a_block_num, l_block_ts)
-            || (l_esbocs_pvt->require_signs_meta_since && l_block_ts >= l_esbocs_pvt->require_signs_meta_since);
-    // In the strict era a block without the committee metadata is forbidden outright
-    // (emergency blocks are exempt: they carry the EMERGENCY metadata by design)
-    if (l_esbocs_pvt->consensus_version >= 2 && l_strict_era && !l_meta_present && !l_block_is_emergency) {
+    // Versioned protocol rules: each check asks the rule table at the block's
+    // own position; a height boundary from the decree binds at that block and
+    // older timestamp-only decrees keep their timestamp boundary.
+    bool l_meta_rule = dap_chain_esbocs_rule_in_force_at_position(a_blocks->chain,
+                                            DAP_CHAIN_RULE_COMMITTEE_METADATA, a_block_num, l_block_ts);
+    bool l_signers_rule = dap_chain_esbocs_rule_in_force_at_position(a_blocks->chain,
+                                            DAP_CHAIN_RULE_ACTIVE_STAKE_SIGNERS, a_block_num, l_block_ts);
+    bool l_meta_cutoff = l_esbocs_pvt->require_signs_meta_since
+            && l_block_ts >= l_esbocs_pvt->require_signs_meta_since;
+    // In the corrected era a block without the committee metadata is forbidden
+    // outright (emergency blocks are exempt: they carry the EMERGENCY metadata).
+    if (l_meta_rule && !l_meta_present && !l_block_is_emergency) {
         log_it(L_ERROR, "Block %s created at %"DAP_UINT64_FORMAT_U" carries no committee metadata: "
                         "forbidden by consensus version %"DAP_UINT64_FORMAT_U" decree",
                 dap_hash_fast_to_str_static(a_block_hash), l_block_ts,
@@ -5069,7 +5222,7 @@ static int s_callback_block_verify(dap_chain_cs_blocks_t *a_blocks, dap_chain_bl
             DAP_DELETE(l_block);
         return -5;
     }
-    bool l_signs_check_required = l_strict_era;
+    bool l_signs_check_required = l_signers_rule || l_meta_cutoff;
     for (size_t i = 0; i < l_signs_count; i++) {
         dap_sign_t *l_sign = l_signs[i];
         dap_chain_addr_t l_signing_addr = { .net_id = a_blocks->chain->net_id };
@@ -5526,14 +5679,16 @@ static int s_cli_esbocs(int a_argc, char **a_argv, void **a_str_reply, int a_ver
                 return -DAP_CHAIN_NODE_CLI_COM_ESBOCS_CHECKING_ERR;
             }
             uint64_t l_version = strtoull(l_version_str, NULL, 10);
-            if (l_version < 2) {
+            if (l_version < dap_chain_protocol_min_version()) {
                 dap_json_rpc_error_add(*a_json_arr_reply, DAP_CHAIN_NODE_CLI_COM_ESBOCS_CHECKING_ERR,
-                                       "Consensus version must be >= 2 (version 1 is the pre-decree era)");
+                                       "Consensus version must be >= %" DAP_UINT64_FORMAT_U
+                                       " (version 1 is the pre-decree era)",
+                                       dap_chain_protocol_min_version());
                 json_object_put(json_obj_out);
                 return -DAP_CHAIN_NODE_CLI_COM_ESBOCS_CHECKING_ERR;
             }
-            // Activation point. A height is required for the strict era: a decree
-            // without one keeps the legacy timestamp boundary, and the point of this
+            // Activation point. A height is required for the corrected era: a decree
+            // without one keeps the older timestamp boundary, and the point of this
             // command is a switch every node reaches at the same chain position.
             // -activate_block: absolute height (must be ahead of the chain).
             // -activate_in:    interval from now, converted through the measured
@@ -5618,13 +5773,13 @@ static int s_cli_esbocs(int a_argc, char **a_argv, void **a_str_reply, int a_ver
             json_object_object_add(json_obj_out, "Consensus version is",
                                    json_object_new_uint64(l_esbocs_pvt->consensus_version));
             json_object_object_add(json_obj_out, "Strict era",
-                                   json_object_new_string(l_esbocs_pvt->consensus_version >= 2 ? "enabled" : "not enabled"));
+                                   json_object_new_string(l_esbocs_pvt->consensus_version >= dap_chain_protocol_min_version() ? "enabled" : "not enabled"));
             json_object_object_add(json_obj_out, "Strict era since",
                                    json_object_new_uint64(l_esbocs_pvt->consensus_version_since));
             json_object_object_add(json_obj_out, "Strict era from block",
                                    json_object_new_uint64(l_esbocs_pvt->consensus_version_height));
-            json_object_object_add(json_obj_out, "Legacy 5.7 mode",
-                                   json_object_new_string(s_esbocs_legacy_mode(l_chain) ? "enabled" : "disabled"));
+            json_object_object_add(json_obj_out, "Consensus version in force",
+                                   json_object_new_uint64(dap_chain_esbocs_version_in_force_at(l_chain, 0)));
             json_object_array_add(*a_json_arr_reply, json_obj_out);
         }
     } break;

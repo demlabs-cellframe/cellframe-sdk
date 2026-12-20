@@ -373,9 +373,13 @@ static bool s_snapshot_append(dap_string_t *a_out, const void *a_data, size_t a_
 // accepted in between landed in the header but not in the section - a 1-9
 // block gap on a live chain - and the next start refused the snapshot ("no
 // block index reaches it"). The tip is captured once before the sections are
-// dumped and used for both; a save that finds the block cache behind the
-// captured tip lowers the captured value to the last indexed block instead of
-// dropping the section.
+// dumped and used for both; a blocks_index that cannot reach the captured tip
+// is omitted (never re-anchored) and a save that sees the tip move afterwards
+// is discarded without touching the previous file. `captured` distinguishes
+// "no tip existed at capture" from "capture failed/outside a save": inside a
+// save the live tip is never read as a fallback, so a block arriving on an
+// empty chain during the dump also discards the mixed attempt.
+static _Thread_local bool s_snapshot_tip_captured;
 static _Thread_local bool s_snapshot_tip_valid;
 static _Thread_local uint64_t s_snapshot_tip_num;
 static _Thread_local dap_chain_hash_fast_t s_snapshot_tip_hash;
@@ -394,28 +398,32 @@ static dap_chain_t *s_snapshot_esbocs_chain(dap_ledger_t *a_ledger)
 
 static void s_snapshot_tip_capture(dap_ledger_t *a_ledger)
 {
+    s_snapshot_tip_captured = true;
     s_snapshot_tip_valid = false;
     s_snapshot_tip_num = 0;
     memset(&s_snapshot_tip_hash, 0, sizeof(s_snapshot_tip_hash));
     dap_chain_t *l_chain = s_snapshot_esbocs_chain(a_ledger);
-    if (l_chain && dap_chain_cs_blocks_get_tip(l_chain, &s_snapshot_tip_num, &s_snapshot_tip_hash)
-            && s_snapshot_tip_num)
+    if (l_chain && dap_chain_cs_blocks_get_tip(l_chain, &s_snapshot_tip_num, &s_snapshot_tip_hash))
         s_snapshot_tip_valid = true;
 }
 
 static void s_snapshot_tip_clear(void)
 {
+    s_snapshot_tip_captured = false;
     s_snapshot_tip_valid = false;
     s_snapshot_tip_num = 0;
     memset(&s_snapshot_tip_hash, 0, sizeof(s_snapshot_tip_hash));
 }
 
 // Canonical value for this save; a caller outside a save (none today) falls
-// back to the live tip.
+// back to the live tip. During a save a failed/empty capture stays "no tip"
+// instead of picking up blocks that arrived after the state was read.
 static bool s_snapshot_tip_get(dap_chain_t *a_chain, uint64_t *a_num,
                                dap_chain_hash_fast_t *a_hash)
 {
-    if (s_snapshot_tip_valid) {
+    if (s_snapshot_tip_captured) {
+        if (!s_snapshot_tip_valid)
+            return false;
         *a_num = s_snapshot_tip_num;
         *a_hash = s_snapshot_tip_hash;
         return true;
@@ -423,13 +431,6 @@ static bool s_snapshot_tip_get(dap_chain_t *a_chain, uint64_t *a_num,
     return a_chain && dap_chain_cs_blocks_get_tip(a_chain, a_num, a_hash);
 }
 
-static void s_snapshot_tip_set(uint64_t a_num, const dap_chain_hash_fast_t *a_hash)
-{
-    if (!s_snapshot_tip_valid || !a_num || !a_hash)
-        return;
-    s_snapshot_tip_num = a_num;
-    s_snapshot_tip_hash = *a_hash;
-}
 // Cache writers used when a restored record was missing from GlobalDB.
 static void s_ledger_emission_cache_update(dap_ledger_t *a_ledger, dap_ledger_token_emission_item_t *a_emission_item);
 void s_ledger_stake_lock_cache_update(dap_ledger_t *a_ledger, dap_ledger_stake_lock_item_t *a_stake_lock_item);
@@ -891,11 +892,10 @@ static bool s_hal_item_in_scope(dap_ledger_t *a_ledger, const dap_ledger_hal_ite
     // THAT chain". Honouring the scope is one of the new rules: the legacy era
     // treated every list of the net as global, which is what the entries in the
     // existing configs were written against.
-    if (!a_ledger || !dap_chain_net_new_rules_in_force(a_ledger->net, dap_chain_net_replay_block_num()))
-        return true;
-    if (!t_hal_scope_chain_id || !a_item->chain_id)
-        return true;
-    return a_item->chain_id == t_hal_scope_chain_id;
+    bool l_rule_in_force = a_ledger && dap_chain_net_protocol_rule_in_force_at(a_ledger->net,
+                DAP_CHAIN_RULE_HAL_CHAIN_SCOPE, dap_chain_net_replay_block_num());
+    return dap_chain_protocol_hal_scope_matches(l_rule_in_force,
+            t_hal_scope_chain_id, a_item->chain_id);
 }
 
 static bool s_hal_contains(dap_ledger_t *a_ledger, dap_ledger_hal_item_t *a_items, const dap_hash_fast_t *a_hash)
@@ -988,14 +988,14 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
         l_tsd = (dap_tsd_t *)((byte_t *)l_tsd + l_tsd_size);
         l_tsd_size = dap_tsd_size(l_tsd);
         if (l_offset + l_tsd_size > a_tsd_total_size || l_offset + l_tsd_size < l_offset) {
-            log_it(L_WARNING, "Wrong TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+            log_it(L_WARNING, "Wrong TSD section size %"DAP_UINT64_FORMAT_U" (payload %"DAP_UINT64_FORMAT_U"), exiting TSD parse", l_tsd_size, (uint64_t)l_tsd->size);
             return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
         }
         switch (l_tsd->type) {
         // set flags
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_SET_FLAGS: {
             if (l_tsd->size != sizeof(uint16_t)) {
-                log_it(L_WARNING, "Wrong SET_FLAGS TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong SET_FLAGS TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             if (!a_apply)
@@ -1006,7 +1006,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
         // unset flags
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_UNSET_FLAGS: {
             if (l_tsd->size != sizeof(uint16_t)) {
-                log_it(L_WARNING, "Wrong UNSET_FLAGS TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong UNSET_FLAGS TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             if (!a_apply)
@@ -1017,7 +1017,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
         // set total supply
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TOTAL_SUPPLY: { // 256
             if (l_tsd->size != sizeof(uint256_t)) {
-                log_it(L_WARNING, "Wrong TOTAL_SUPPLY TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong TOTAL_SUPPLY TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             if (!a_item_apply_to) {
@@ -1044,7 +1044,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
         // Allowed tx receiver addres list add, remove or clear
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TX_RECEIVER_ALLOWED_ADD: {
             if (l_tsd->size != sizeof(dap_chain_addr_t)) {
-                log_it(L_WARNING, "Wrong TX_RECEIVER_ALLOWED_ADD TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong TX_RECEIVER_ALLOWED_ADD TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             // Check if its correct
@@ -1083,7 +1083,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
 
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TX_RECEIVER_ALLOWED_REMOVE: {
             if (l_tsd->size != sizeof(dap_chain_addr_t)) {
-                log_it(L_WARNING, "Wrong TX_RECEIVER_ALLOWED_REMOVE TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong TX_RECEIVER_ALLOWED_REMOVE TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             // Check if its correct
@@ -1128,7 +1128,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
 
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TX_RECEIVER_ALLOWED_CLEAR: {
             if (l_tsd->size != 0) {
-                log_it(L_WARNING, "Wrong TX_RECEIVER_ALLOWED_CLEAR TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong TX_RECEIVER_ALLOWED_CLEAR TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             DAP_DEL_Z(l_new_tx_recv_allow);
@@ -1139,7 +1139,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
         // Blocked tx receiver addres list add, remove or clear
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TX_RECEIVER_BLOCKED_ADD: {
             if (l_tsd->size != sizeof(dap_chain_addr_t)) {
-                log_it(L_WARNING, "Wrong TX_RECEIVER_BLOCKED_ADD TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong TX_RECEIVER_BLOCKED_ADD TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             // Check if its correct
@@ -1178,7 +1178,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
 
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TX_RECEIVER_BLOCKED_REMOVE: {
             if (l_tsd->size != sizeof(dap_chain_addr_t)) {
-                log_it(L_WARNING, "Wrong TX_RECEIVER_BLOCKED_REMOVE TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong TX_RECEIVER_BLOCKED_REMOVE TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             // Check if its correct
@@ -1223,7 +1223,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
 
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TX_RECEIVER_BLOCKED_CLEAR: {
             if (l_tsd->size != 0) {
-                log_it(L_WARNING, "Wrong TX_RECEIVER_BLOCKED_CLEAR TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong TX_RECEIVER_BLOCKED_CLEAR TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             DAP_DEL_Z(l_new_tx_recv_block);
@@ -1234,7 +1234,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
         // Blocked tx sender addres list add, remove or clear
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TX_SENDER_ALLOWED_ADD: {
             if (l_tsd->size != sizeof(dap_chain_addr_t)) {
-                log_it(L_WARNING, "Wrong TX_SENDER_ALLOWED_ADD TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong TX_SENDER_ALLOWED_ADD TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             // Check if its correct
@@ -1273,7 +1273,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
 
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TX_SENDER_ALLOWED_REMOVE: {
             if (l_tsd->size != sizeof(dap_chain_addr_t)) {
-                log_it(L_WARNING, "Wrong TX_SENDER_ALLOWED_REMOVE TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong TX_SENDER_ALLOWED_REMOVE TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             // Check if its correct
@@ -1319,7 +1319,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
 
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TX_SENDER_ALLOWED_CLEAR: {
             if (l_tsd->size != 0) {
-                log_it(L_WARNING, "Wrong TX_SENDER_ALLOWED_CLEAR TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong TX_SENDER_ALLOWED_CLEAR TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             DAP_DEL_Z(l_new_tx_send_allow);
@@ -1330,7 +1330,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
         // Blocked tx sender addres list add, remove or clear
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TX_SENDER_BLOCKED_ADD: {
             if (l_tsd->size != sizeof(dap_chain_addr_t)) {
-                log_it(L_WARNING, "Wrong TX_SENDER_BLOCKED_ADD TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong TX_SENDER_BLOCKED_ADD TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             // Check if its correct
@@ -1371,7 +1371,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
 
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TX_SENDER_BLOCKED_REMOVE: {
             if (l_tsd->size != sizeof(dap_chain_addr_t)) {
-                log_it(L_WARNING, "Wrong TX_SENDER_BLOCKED_REMOVE TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong TX_SENDER_BLOCKED_REMOVE TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             // Check if its correct
@@ -1416,7 +1416,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
 
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TX_SENDER_BLOCKED_CLEAR: {
             if (l_tsd->size != 0) {
-                log_it(L_WARNING, "Wrong TX_SENDER_BLOCKED_CLEAR TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong TX_SENDER_BLOCKED_CLEAR TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             DAP_DEL_Z(l_new_tx_send_block);
@@ -1433,7 +1433,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
             // (flags like BIT(16-20) don't fit in header_native_decl.flags which is uint16_t)
             if (l_tsd->size != sizeof(uint32_t)) {
                 log_it(L_WARNING, "Wrong UTXO_FLAGS TSD size %"DAP_UINT64_FORMAT_U", expected %zu", 
-                       l_tsd_size, sizeof(uint32_t));
+                       (uint64_t)l_tsd->size, sizeof(uint32_t));
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             if (!a_apply)
@@ -1463,7 +1463,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
             
             if (l_tsd->size != l_expected_size_basic && l_tsd->size != l_expected_size_extended) {
                 log_it(L_WARNING, "Wrong UTXO_BLOCKED_ADD TSD size %"DAP_UINT64_FORMAT_U", expected %zu or %zu, exiting TSD parse", 
-                       l_tsd_size, l_expected_size_basic, l_expected_size_extended);
+                       (uint64_t)l_tsd->size, l_expected_size_basic, l_expected_size_extended);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
 
@@ -1548,7 +1548,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
             
             if (l_tsd->size != l_basic_size && l_tsd->size != l_extended_size) {
                 log_it(L_WARNING, "Wrong UTXO_BLOCKED_REMOVE TSD size %"DAP_UINT64_FORMAT_U", expected %zu (basic) or %zu (extended)", 
-                       l_tsd_size, l_basic_size, l_extended_size);
+                       (uint64_t)l_tsd->size, l_basic_size, l_extended_size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
 
@@ -1598,8 +1598,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
 
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_UTXO_BLOCKED_CLEAR: {
             if (l_tsd->size != 0) {
-                log_it(L_WARNING, "Wrong UTXO_BLOCKED_CLEAR TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", 
-                       l_tsd_size);
+                log_it(L_WARNING, "Wrong UTXO_BLOCKED_CLEAR TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
 
@@ -1629,7 +1628,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
 
         case DAP_CHAIN_DATUM_TOKEN_TSD_TOKEN_DESCRIPTION: {
             if (l_tsd->size == 0 || l_tsd->data[l_tsd->size - 1] != 0) {
-                log_it(L_ERROR, "Wrong TOKEN_DESCRIPTION TSD format or size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_ERROR, "Wrong TOKEN_DESCRIPTION TSD format or size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             if (!a_apply)
@@ -1641,7 +1640,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
         // Set signs count value need to emission be valid
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TOTAL_SIGNS_VALID: {
             if (l_tsd->size != sizeof(uint16_t)) {
-                log_it(L_WARNING, "Wrong SIGNS_VALID TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong SIGNS_VALID TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             l_new_signs_valid = dap_tsd_get_scalar(l_tsd, uint16_t);
@@ -1649,7 +1648,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
 
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TOTAL_PKEYS_ADD: {
             if (l_tsd->size < sizeof(dap_pkey_t) || l_tsd->size != dap_pkey_get_size((dap_pkey_t *)l_tsd->data)) {
-                log_it(L_WARNING, "Wrong TOTAL_PKEYS_ADD TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong TOTAL_PKEYS_ADD TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             if (!l_new_pkeys && l_new_signs_total && !l_was_pkeys_copied) {
@@ -1798,7 +1797,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
 
         case DAP_CHAIN_DATUM_TOKEN_TSD_TYPE_TOTAL_PKEYS_REMOVE: {
             if (l_tsd->size != sizeof(dap_hash_t)) {
-                log_it(L_WARNING, "Wrong TOTAL_PKEYS_REMOVE TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong TOTAL_PKEYS_REMOVE TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             if (!l_new_pkeys && l_new_signs_total && !l_was_pkeys_copied) {
@@ -1866,7 +1865,7 @@ static int s_token_tsd_parse(dap_ledger_token_item_t *a_item_apply_to, dap_chain
             }
             if (l_tsd->size != sizeof(dap_chain_datum_token_tsd_delegate_from_stake_lock_t) &&
                     l_tsd->size != sizeof(dap_chain_datum_token_tsd_delegate_from_stake_lock_t) + 256 /* Legacy size */) {
-                log_it(L_WARNING, "Wrong DELEGATE_EMISSION_FROM_STAKE_LOCK TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", l_tsd_size);
+                log_it(L_WARNING, "Wrong DELEGATE_EMISSION_FROM_STAKE_LOCK TSD size %"DAP_UINT64_FORMAT_U", exiting TSD parse", (uint64_t)l_tsd->size);
                 return m_ret_cleanup(DAP_LEDGER_CHECK_INVALID_SIZE);
             }
             dap_chain_datum_token_tsd_delegate_from_stake_lock_t *l_delegate = dap_tsd_get_object(l_tsd, dap_chain_datum_token_tsd_delegate_from_stake_lock_t);
@@ -3829,24 +3828,14 @@ static int s_snapshot_blocks_index_dump(void *a_ctx, uint64_t a_net_id, dap_stri
     }
     const dap_chain_cs_blocks_index_rec_t *l_last =
             l_n ? (const dap_chain_cs_blocks_index_rec_t *)l_body->str + (l_n - 1) : NULL;
-    if (l_last && l_tip_ok && s_snapshot_tip_valid
-            && (l_last->num != l_tip_num
-                || memcmp(l_last->hash, &l_tip_hash, sizeof(l_tip_hash)))) {
-        // The block cache ends below the captured tip or reports another hash
-        // (a fork switch while the payload was assembled): anchor the section
-        // and the header at the last indexed block so they still agree. The
-        // blocks above it are re-applied by the next start.
-        dap_chain_hash_fast_t l_last_hash;
-        memcpy(&l_last_hash, l_last->hash, sizeof(l_last_hash));
-        log_it(L_NOTICE, "Ledger snapshot: block index ends at block %" DAP_UINT64_FORMAT_U
-               ", captured tip was %" DAP_UINT64_FORMAT_U " - anchoring at the indexed block",
-               l_last->num, l_tip_num);
-        l_tip_num = l_last->num;
-        l_tip_hash = l_last_hash;
-        s_snapshot_tip_set(l_tip_num, &l_tip_hash);
-    }
-    if (!l_last || !l_tip_ok || l_last->num != l_tip_num
-            || memcmp(l_last->hash, &l_tip_hash, sizeof(l_tip_hash))) {
+    // Never move the snapshot anchor down to the last indexed block: the ledger
+    // state was dumped at the captured tip, so a lower anchor would claim a
+    // coverage the state does not match (and the post-dump tip check below
+    // would discard the whole save anyway). Omit the section instead and keep
+    // the captured tip as the header anchor; a start without it rebuilds the
+    // block index by the normal scan.
+    if (!l_last || !l_tip_ok || !dap_chain_cs_blocks_tip_matches(l_last->num, l_last->hash,
+                                                                l_tip_num, &l_tip_hash)) {
         log_it(L_WARNING, "Ledger snapshot: the block index covers %zu record(s) up to block %"
                DAP_UINT64_FORMAT_U ", the chain tip is %" DAP_UINT64_FORMAT_U " - the snapshot is"
                " written without the section (a partial index cannot restore a start)",
@@ -4892,6 +4881,14 @@ bool dap_ledger_snapshot_mode(dap_ledger_t *a_ledger)
     return a_ledger && PVT(a_ledger)->snapshot_mode;
 }
 
+#ifdef DAP_LEDGER_TEST
+void dap_ledger_test_snapshot_mode_set(dap_ledger_t *a_ledger, bool a_enable)
+{
+    if (a_ledger && PVT(a_ledger))
+        PVT(a_ledger)->snapshot_mode = a_enable;
+}
+#endif
+
 bool dap_ledger_snapshot_is_full(dap_ledger_t *a_ledger)
 {
     return a_ledger && PVT(a_ledger)->snapshot_full;
@@ -5164,6 +5161,15 @@ static int s_ledger_snapshot_save_impl(dap_ledger_t *a_ledger, bool a_shutdown)
     int l_ret = 0;
     uint64_t l_n_wallet_outs = 0;
 
+    // One tip reading for the whole save: the transaction/balance dumps, the
+    // service sections and the header anchor must all describe the same point
+    // of the chain (the save-time race fixed in 5.8-47). Captured before any
+    // state is dumped; after all sections the live tip is compared with it and
+    // a mixed-state save is discarded instead of written. The whole save is
+    // serialized by s_snapshot_save_lock; this guards against blocks applied
+    // asynchronously by the sync thread during the dumps.
+    s_snapshot_tip_capture(a_ledger);
+
     // Atom links come from the chain-state index (no block reads): the snapshot
     // stores where each restored transaction's datum lives.
     dap_chain_t *l_link_chain = NULL;
@@ -5261,9 +5267,6 @@ static int s_ledger_snapshot_save_impl(dap_ledger_t *a_ledger, bool a_shutdown)
     uint32_t l_n_sections = 0;
     bool l_full_state = false;
     if (!l_ret) {
-        // One tip reading for the whole save: the blocks_index section and the
-        // header anchor must name the same block (the save-time race).
-        s_snapshot_tip_capture(a_ledger);
         dap_ledger_snapshot_section_desc_t l_descs[DAP_LEDGER_SNAPSHOT_MAX_SECTIONS] = {};
         s_snapshot_buf_t l_sections_buf = {};
         pthread_mutex_lock(&s_snapshot_sections_lock);
@@ -5337,6 +5340,32 @@ static int s_ledger_snapshot_save_impl(dap_ledger_t *a_ledger, bool a_shutdown)
         DAP_DELETE(l_path);
         DAP_DELETE(l_tmp_path);
         return l_ret;
+    }
+
+    // Sections are dumped one by one, each under its own lock; a block applied
+    // between them leaves the transaction/balance part from one height and the
+    // service sections from another. The next start then restores the mixed
+    // state under the captured anchor and rejects real transactions as already
+    // applied / reward already claimed. Compare the live tip with the captured
+    // one and drop the file if it moved.
+    if (s_snapshot_tip_captured) {
+        uint64_t l_now_num = 0;
+        dap_chain_hash_fast_t l_now_hash = {};
+        dap_chain_t *l_chain = s_snapshot_esbocs_chain(a_ledger);
+        bool l_now_valid = l_chain && dap_chain_cs_blocks_get_tip(l_chain, &l_now_num, &l_now_hash);
+        if (!dap_chain_cs_blocks_tip_state_matches(s_snapshot_tip_valid, s_snapshot_tip_num,
+                    &s_snapshot_tip_hash, l_now_valid, l_now_num, &l_now_hash)) {
+            log_it(L_WARNING, "Ledger snapshot: chain tip moved during save (%"
+                   DAP_UINT64_FORMAT_U "%s -> %" DAP_UINT64_FORMAT_U "%s), discarding this"
+                   " snapshot attempt; the state will be saved on the next interval",
+                   s_snapshot_tip_num, s_snapshot_tip_valid ? "" : " (none)",
+                   l_now_num, l_now_valid ? "" : " (none)");
+            s_snapshot_tip_clear();
+            DAP_DEL_Z(l_buf.data);
+            DAP_DELETE(l_path);
+            DAP_DELETE(l_tmp_path);
+            return 0;
+        }
     }
 
     dap_ledger_snapshot_header_t l_header = {};
@@ -9171,8 +9200,10 @@ static int s_tx_cache_check(dap_ledger_t *a_ledger,
         // Backbone, the CPUNK/QEVM distribution among them. So the count check is
         // one of the new rules: the strict era enforces it, the legacy era keeps the
         // rule the block was produced under (the loop below, over the input tickers).
-        bool l_strict_sums = dap_chain_net_new_rules_in_force(a_ledger->net, dap_chain_net_replay_block_num());
-        if ( l_strict_sums && HASH_COUNT(l_values_from_prev_tx) != HASH_COUNT(l_values_from_cur_tx) ) {
+        bool l_strict_sums = dap_chain_net_protocol_rule_in_force_at(a_ledger->net,
+                DAP_CHAIN_RULE_STRICT_SUMS, dap_chain_net_replay_block_num());
+        if (!dap_chain_protocol_strict_sums_tickers_match(l_strict_sums,
+                    HASH_COUNT(l_values_from_prev_tx), HASH_COUNT(l_values_from_cur_tx))) {
             log_it(L_ERROR, "[%s] Token tickers IN and OUT mismatch: %u != %u",
                             dap_chain_hash_fast_to_str_static(a_tx_hash),
                             HASH_COUNT(l_values_from_prev_tx), HASH_COUNT(l_values_from_cur_tx));

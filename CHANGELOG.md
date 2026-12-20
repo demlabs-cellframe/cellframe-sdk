@@ -185,9 +185,12 @@ Additional guarantees:
 
 ### Consensus rules switch by decree, not by rebuild
 
-- **A transition mode** (`legacy_5_7_mode`) keeps the 5.7 acceptance rules
-  while the network is still mixed. The strict rules return by decree at a
-  chosen block height, so the switch is one moment for the whole network
+- **Consensus versioning** is the single switch: consensus version `0`/`1`
+  (no version decree) keeps the 5.7-compatible acceptance rules, and version
+  `2`+ activates the corrected checks at the decree's activation height. Each
+  versioned change is declared in the shared rule table `dap_chain_protocol.h`
+  with its introduction version and queried by semantic rule name. There is no
+  separate legacy-mode config; the switch is one moment for the whole network
   instead of each operator's upgrade date.
 
 - **The decree carries an activation height** (`-activate_in` or
@@ -196,9 +199,13 @@ Additional guarantees:
   roll back. The boundary comes from the decree, never from data inside
   blocks being verified.
 
-- **The consensus state persists.** The version, its boundary and the
-  activation height are saved as state (not re-derived from decree history)
-  and survive restarts from cache.
+- **The consensus state persists.** The version, its boundary, the activation
+  height and the full per-version era history are saved as state (not
+  re-derived from decree history) and survive restarts from cache; an older
+  snapshot without the history falls back to the scalar version/boundary.
+  Rule checks are pure per-rule helpers covered by the pre-v2/v2 decision
+  matrix unit test, and the integration test drives the real state snapshot
+  round-trip.
 
 ### RPC answers from a cache
 

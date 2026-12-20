@@ -88,6 +88,7 @@
 #include "dap_chain_net_anchor.h"
 #include "dap_chain_net_decree.h"
 #include "dap_chain_net_balancer.h"
+#include "dap_chain_node.h"
 #include "dap_chain_node_client.h"
 #include "dap_chain_node_cli_cmd.h"
 #include "dap_notify_srv.h"
@@ -270,6 +271,11 @@ struct chain_sync_context {
   * @struct dap_chain_net_pvt
   * @details Private part of chain_net dap object
   */
+typedef struct s_net_seed_health {
+    _Atomic uint32_t fail_count;
+    _Atomic dap_time_t retry_after;
+} s_net_seed_health_t;
+
 typedef struct dap_chain_net_pvt{
     pthread_t proc_tid;
     dap_chain_node_role_t node_role;
@@ -287,6 +293,8 @@ typedef struct dap_chain_net_pvt{
     
     uint16_t seed_nodes_count;
     struct request_link_info **seed_nodes_hosts;
+    s_net_seed_health_t *seed_nodes_health;   // per-seed balancer failure cooldown
+    dap_time_t root_nonroot_request_time;     // last time a root node asked for one non-root peer
 
     struct chain_sync_context sync_context;
     bool sync_strict_packet_validation;// true: strict net/chain/cell sync packet checks
@@ -565,24 +573,93 @@ DAP_STATIC_INLINE struct request_link_info *s_net_resolve_host(const char *a_add
     return l_ret;
 }
 
-static struct request_link_info *s_balancer_link_from_cfg(dap_chain_net_t *a_net)
+static const char *s_net_seed_host_str(dap_chain_net_t *a_net, uint16_t a_idx, uint16_t a_count)
 {
-    uint16_t l_idx;
-    switch (PVT(a_net)->seed_nodes_count) {
-    case 0: return log_it(L_ERROR, "No available links in net %s! Add them in net config", a_net->pub.name), NULL;
-    case 1:
-        l_idx = 0;
-    break;
-    default:
-        l_idx = dap_random_uint16() % PVT(a_net)->seed_nodes_count;
-    break;
+    uint16_t l_count = 0;
+    const char **l_hosts = dap_config_get_array_str(a_net->pub.config, "general", "seed_nodes_hosts", &l_count);
+    if (!l_hosts || l_count != a_count) {
+        // s_nodes_hosts_init() falls back to bootstrap_hosts when seed_nodes_hosts is absent.
+        l_hosts = dap_config_get_array_str(a_net->pub.config, "general", "bootstrap_hosts", &l_count);
     }
-    if ( !PVT(a_net)->seed_nodes_hosts[l_idx] ) {
-        // Unresolved before? Let's try again
-        const char **l_seed_nodes_hosts = dap_config_get_array_str(a_net->pub.config, "general", "seed_nodes_hosts", NULL);
-        PVT(a_net)->seed_nodes_hosts[l_idx] = s_net_resolve_host(l_seed_nodes_hosts[l_idx]);
+    return (l_hosts && a_idx < l_count) ? l_hosts[a_idx] : NULL;
+}
+
+static void s_net_seed_health_fail(s_net_seed_health_t *a_health)
+{
+    if (!a_health)
+        return;
+    uint32_t l_fail = atomic_load_explicit(&a_health->fail_count, memory_order_relaxed) + 1;
+    atomic_store_explicit(&a_health->fail_count, l_fail, memory_order_relaxed);
+    uint32_t l_shift = l_fail > 1 ? l_fail - 1 : 0;
+    if (l_shift > 5)
+        l_shift = 5;
+    uint64_t l_delay = 60ULL << l_shift;   // 60s, 120s, 240s, 480s, 960s, 1800s cap
+    if (l_delay > 1800)
+        l_delay = 1800;
+    atomic_store_explicit(&a_health->retry_after, dap_time_now() + (dap_time_t)l_delay,
+                          memory_order_release);
+}
+
+int dap_chain_net_balancer_seed_pick(dap_chain_net_t *a_net, uint16_t *a_index,
+                                     const char **a_host, uint16_t *a_port)
+{
+    if (!a_net)
+        return -1;
+    dap_chain_net_pvt_t *l_net_pvt = PVT(a_net);
+    uint16_t l_count = l_net_pvt->seed_nodes_count;
+    if (!l_count || !l_net_pvt->seed_nodes_hosts)
+        return -1;
+    dap_time_t l_now = dap_time_now();
+    uint16_t l_start = l_count > 1 ? (uint16_t)(dap_random_uint16() % l_count) : 0;
+    for (uint16_t l_off = 0; l_off < l_count; ++l_off) {
+        uint16_t l_idx = (l_start + l_off) % l_count;
+        if (l_net_pvt->seed_nodes_health) {
+            dap_time_t l_retry = atomic_load_explicit(&l_net_pvt->seed_nodes_health[l_idx].retry_after,
+                                                      memory_order_acquire);
+            if (l_retry > l_now)
+                continue;   // recently failed/blocked seed: try another one first
+        }
+        if (!l_net_pvt->seed_nodes_hosts[l_idx]) {
+            const char *l_seed_str = s_net_seed_host_str(a_net, l_idx, l_count);
+            if (l_seed_str)
+                l_net_pvt->seed_nodes_hosts[l_idx] = s_net_resolve_host(l_seed_str);
+        }
+        struct request_link_info *l_info = l_net_pvt->seed_nodes_hosts[l_idx];
+        if (l_info && l_info->addr[0] && l_info->port) {
+            if (a_index)
+                *a_index = l_idx;
+            if (a_host)
+                *a_host = l_info->addr;
+            if (a_port)
+                *a_port = l_info->port;
+            return 0;
+        }
+        if (l_net_pvt->seed_nodes_health) {
+            s_net_seed_health_fail(&l_net_pvt->seed_nodes_health[l_idx]);
+            log_it(L_DEBUG, "Balancer seed #%u cannot be resolved in net %s; cooling it down",
+                   l_idx, a_net->pub.name);
+        }
     }
-    return PVT(a_net)->seed_nodes_hosts[l_idx];
+    return -2; // every configured seed is cooling down or unresolvable right now
+}
+
+void dap_chain_net_balancer_seed_report(dap_chain_net_t *a_net, uint16_t a_index, bool a_success)
+{
+    if (!a_net)
+        return;
+    dap_chain_net_pvt_t *l_net_pvt = PVT(a_net);
+    if (!l_net_pvt->seed_nodes_health || a_index >= l_net_pvt->seed_nodes_count)
+        return;
+    s_net_seed_health_t *l_health = &l_net_pvt->seed_nodes_health[a_index];
+    if (a_success) {
+        atomic_store_explicit(&l_health->fail_count, 0, memory_order_relaxed);
+        atomic_store_explicit(&l_health->retry_after, 0, memory_order_release);
+        return;
+    }
+    s_net_seed_health_fail(l_health);
+    log_it(L_DEBUG, "Balancer seed #%u failed in net %s; cooling down (%u failure(s))",
+           a_index, a_net->pub.name,
+           atomic_load_explicit(&l_health->fail_count, memory_order_relaxed));
 }
 
 dap_chain_node_info_t *dap_chain_net_get_my_node_info(dap_chain_net_t *a_net)
@@ -601,6 +678,22 @@ dap_stream_node_addr_t *dap_chain_net_get_authorized_nodes(dap_chain_net_t *a_ne
 {
     dap_return_val_if_fail(a_net, false);
     return dap_cluster_get_all_members_addrs(PVT(a_net)->nodes_cluster->role_cluster, a_nodes_count, DAP_GDB_MEMBER_ROLE_ROOT);
+}
+
+// Is the address listed as an authorized root in any chain config? Zerochain's
+// authorized_nodes_addrs is the canonical root list; other chains are checked
+// too so a network with a root list on another chain is still filtered.
+static bool s_net_addr_is_authorized_root(dap_chain_net_t *a_net, const dap_stream_node_addr_t *a_addr)
+{
+    if (!a_net || !a_addr)
+        return false;
+    for (dap_chain_t *l_chain = a_net->pub.chains; l_chain; l_chain = l_chain->next) {
+        for (uint16_t i = 0; i < l_chain->authorized_nodes_count; ++i) {
+            if (l_chain->authorized_nodes_addrs[i].uint64 == a_addr->uint64)
+                return true;
+        }
+    }
+    return false;
 }
 
 int dap_chain_net_link_add(dap_chain_net_t *a_net, dap_stream_node_addr_t *a_addr, const char *a_host, uint16_t a_port)
@@ -709,6 +802,37 @@ static void s_link_manager_callback_error(dap_link_t *a_link, uint64_t a_net_id,
  * @param a_link_node_info node parameters
  * @return list of dap_chain_node_info_t
  */
+static int s_net_schedule_balancer_request(dap_chain_net_t *a_net, bool a_force_extra)
+{
+    uint16_t l_seed_index = UINT16_MAX;
+    const char *l_seed_host = NULL;
+    uint16_t l_seed_port = 0;
+    int l_pick = dap_chain_net_balancer_seed_pick(a_net, &l_seed_index, &l_seed_host, &l_seed_port);
+    if (l_pick) {
+        if (l_pick == -1)
+            log_it(L_ERROR, "No available links in net %s! Add them in net config", a_net->pub.name);
+        else
+            log_it(L_DEBUG, "All balancer seeds are cooling down in net %s, skipping request", a_net->pub.name);
+        return l_pick == -1 ? -5 : 0;
+    }
+    dap_balancer_link_request_t *l_arg = DAP_NEW_Z(dap_balancer_link_request_t);
+    if (!l_arg)
+        return -4;
+    l_arg->net = a_net;
+    l_arg->host_addr = l_seed_host;
+    l_arg->host_port = l_seed_port;
+    l_arg->seed_index = l_seed_index;
+    l_arg->force_extra = a_force_extra;
+    l_arg->type = PVT(a_net)->balancer_type;
+    dap_worker_t *l_worker = dap_worker_get_auto();
+    if (!l_worker) {
+        DAP_DELETE(l_arg);
+        return -5;
+    }
+    dap_worker_exec_callback_on(l_worker, dap_chain_net_balancer_request, l_arg);
+    return 0;
+}
+
 int s_link_manager_link_request(uint64_t a_net_id)
 {
 // sanity check
@@ -720,16 +844,7 @@ int s_link_manager_link_request(uint64_t a_net_id)
         return -2;
     if (l_net_pvt->state == NET_STATE_LINKS_PREPARE)
         s_net_control_event_emit_async(l_net, DAP_CHAIN_NET_CONTROL_EVENT_LINKS_CONNECTING, 0);
-    struct request_link_info *l_balancer_link = s_balancer_link_from_cfg(l_net);
-    if (!l_balancer_link)
-        return log_it(L_ERROR, "Can't process balancer link %s request in net %s", 
-                        dap_chain_net_balancer_type_to_str(PVT(l_net)->balancer_type), l_net->pub.name), -5;
-    dap_balancer_link_request_t *l_arg = DAP_NEW_Z(dap_balancer_link_request_t);
-    l_arg->net = l_net;
-    l_arg->host_addr = (const char*)l_balancer_link->addr;
-    l_arg->host_port = l_balancer_link->port;
-    l_arg->type = PVT(l_net)->balancer_type;
-    return dap_worker_exec_callback_on(dap_worker_get_auto(), dap_chain_net_balancer_request, l_arg), 0;
+    return s_net_schedule_balancer_request(l_net, false);
 }
 
 static int s_link_manager_link_count_changed()
@@ -748,8 +863,8 @@ struct request_link_info *s_get_permanent_link_info(dap_chain_net_t *a_net, dap_
     for (uint16_t i = 0; i < l_net_pvt->permanent_links_addrs_count; ++i) {
         if (l_net_pvt->permanent_links_addrs[i].uint64 == a_address->uint64 &&
             i < l_net_pvt->permanent_links_hosts_count &&
-            i < l_net_pvt->permanent_links_hosts[i]->addr[0] && 
-            i < l_net_pvt->permanent_links_hosts[i]->port)
+            l_net_pvt->permanent_links_hosts[i] && l_net_pvt->permanent_links_hosts[i]->addr[0] &&
+            l_net_pvt->permanent_links_hosts[i]->port)
             return l_net_pvt->permanent_links_hosts[i];
     }
     return NULL;
@@ -2177,6 +2292,7 @@ void dap_chain_net_delete(dap_chain_net_t *a_net)
     dap_global_db_cluster_delete(l_net_pvt->nodes_states);
     dap_global_db_cluster_delete(l_net_pvt->common_orders);
 
+    DAP_DEL_Z(l_net_pvt->seed_nodes_health);
     DAP_DELETE(l_net_pvt->node_info);
     if (a_net->pub.ledger) {
         dap_ledger_purge(a_net->pub.ledger, true);
@@ -2331,6 +2447,14 @@ int s_net_init(const char *a_net_name, const char *a_path, uint16_t a_acl_idx)
     }
     if (!l_net_pvt->seed_nodes_count)
         log_it(L_WARNING, "Can't read seed nodes addresses, work with local balancer only");
+    if (l_net_pvt->seed_nodes_count) {
+        l_net_pvt->seed_nodes_health = DAP_NEW_Z_COUNT(s_net_seed_health_t, l_net_pvt->seed_nodes_count);
+        if (!l_net_pvt->seed_nodes_health) {
+            dap_chain_net_delete(l_net);
+            dap_config_close(l_cfg);
+            return -4;
+        }
+    }
 
     // Get list chains name for enabled debug mode
     bool is_esbocs_debug = dap_config_get_item_bool_default(l_cfg, "esbocs", "consensus_debug", false);
@@ -4152,8 +4276,8 @@ DAP_INLINE bool dap_chain_net_get_load_mode(dap_chain_net_t * a_net)
     return PVT(a_net)->state == NET_STATE_LOADING;
 }
 
-// The net's consensus chain: the ESBOCS one. A net without ESBOCS has no legacy
-// era concept at all, so the new rules apply there unconditionally.
+// The net's consensus chain: the ESBOCS one. A net without ESBOCS has no
+// consensus-version history, so the corrected rules apply unconditionally.
 static dap_chain_t *s_net_esbocs_chain(dap_chain_net_t *a_net)
 {
     if (!a_net)
@@ -4166,26 +4290,23 @@ static dap_chain_t *s_net_esbocs_chain(dap_chain_net_t *a_net)
     return NULL;
 }
 
-bool dap_chain_net_new_rules_in_force(dap_chain_net_t *a_net, uint64_t a_block_num)
+uint64_t dap_chain_net_protocol_version_in_force_at(dap_chain_net_t *a_net, uint64_t a_block_num)
 {
+    if (!a_net)
+        return 0; // no network context: no versioned rules are known to be in force
     dap_chain_t *l_chain = s_net_esbocs_chain(a_net);
     if (!l_chain)
-        return true;
-    return dap_chain_esbocs_new_rules_in_force_at(l_chain, a_block_num);
+        return UINT64_MAX; // no versioned consensus: all versioned rules apply
+    return dap_chain_esbocs_version_in_force_at(l_chain, a_block_num);
 }
 
-// [esbocs] legacy_5_7_mode of the net's consensus chain: the net runs alongside
-// 5.7 peers and must judge history by their rules until an activation height
-// arrives. Matches s_esbocs_legacy_mode's fallback: an unset option still means
-// legacy rules (the strict era is entered by a decree, not by a missing key).
-bool dap_chain_net_legacy_5_7_mode(dap_chain_net_t *a_net)
+bool dap_chain_net_protocol_rule_in_force_at(dap_chain_net_t *a_net,
+        dap_chain_protocol_rule_t a_rule, uint64_t a_block_num)
 {
-    dap_chain_t *l_chain = s_net_esbocs_chain(a_net);
-    if (!l_chain || !l_chain->config)
+    const dap_chain_protocol_rule_info_t *l_info = dap_chain_protocol_rule_info(a_rule);
+    if (!a_net || !l_info)
         return false;
-    if (dap_config_get_item_type(l_chain->config, "esbocs", "legacy_5_7_mode") == DAP_CONFIG_ITEM_UNKNOWN)
-        return true;
-    return dap_config_get_item_bool_default(l_chain->config, "esbocs", "legacy_5_7_mode", true);
+    return dap_chain_net_protocol_version_in_force_at(a_net, a_block_num) >= l_info->version;
 }
 
 uint64_t dap_chain_net_consensus_version(dap_chain_net_t *a_net)
@@ -4661,12 +4782,12 @@ static DAP_INLINE void s_net_control_event_apply(dap_chain_net_t *a_net, dap_cha
     switch (a_event) {
     case DAP_CHAIN_NET_CONTROL_EVENT_LINK_CONNECTED:
         if (a_net_pvt->state == NET_STATE_LINKS_CONNECTING &&
-                dap_link_manager_established_uplinks_count(a_net->pub.id.uint64) >= dap_link_manager_required_links_count(a_net->pub.id.uint64))
+                dap_link_manager_established_links_count(a_net->pub.id.uint64) >= dap_link_manager_required_links_count(a_net->pub.id.uint64))
             a_net_pvt->state = NET_STATE_LINKS_ESTABLISHED;
         break;
     case DAP_CHAIN_NET_CONTROL_EVENT_LINKS_COUNT_CHANGED:
         UNUSED(a_links_count);
-        if (dap_link_manager_established_uplinks_count(a_net->pub.id.uint64) < dap_link_manager_required_links_count(a_net->pub.id.uint64) &&
+        if (dap_link_manager_established_links_count(a_net->pub.id.uint64) < dap_link_manager_required_links_count(a_net->pub.id.uint64) &&
                 a_net_pvt->state != NET_STATE_OFFLINE) {
             a_net_pvt->state = NET_STATE_LINKS_PREPARE;
             if (a_owner_context)
@@ -5499,6 +5620,59 @@ static dap_chain_t *s_switch_sync_chain(dap_chain_net_t *a_net)
     return NULL;
 }
 
+// Root nodes must still have at least one ordinary peer: they need mainchain
+// blocks/data from masters/full nodes, while ordinary nodes are no longer
+// allowed to keep static links to every root. A root node therefore pulls a
+// single non-root peer (preferring the local GDB node list, which avoids
+// hitting any root balancer) when none is linked yet.
+static void s_net_maybe_request_nonroot_peer(dap_chain_net_t *a_net)
+{
+    dap_chain_net_pvt_t *l_net_pvt = PVT(a_net);
+    if (!dap_chain_node_role_is_root(l_net_pvt->node_role))
+        return;
+    dap_chain_net_state_t l_state = atomic_load_explicit(&l_net_pvt->state, memory_order_relaxed);
+    if (l_state != NET_STATE_LINKS_ESTABLISHED && l_state != NET_STATE_SYNC_CHAINS &&
+            l_state != NET_STATE_ONLINE)
+        return;
+    dap_time_t l_now = dap_time_now();
+    if (l_net_pvt->root_nonroot_request_time &&
+            l_now < l_net_pvt->root_nonroot_request_time + 60)
+        return;
+    size_t l_uplinks = 0, l_downlinks = 0;
+    dap_stream_node_addr_t *l_links = dap_link_manager_get_net_links_addrs(a_net->pub.id.uint64,
+            &l_uplinks, &l_downlinks, true);
+    bool l_has_nonroot = false;
+    for (size_t i = 0; l_links && i < l_uplinks + l_downlinks; ++i) {
+        if (!s_net_addr_is_authorized_root(a_net, l_links + i)) {
+            l_has_nonroot = true;
+            break;
+        }
+    }
+    DAP_DELETE(l_links);
+    if (l_has_nonroot) {
+        l_net_pvt->root_nonroot_request_time = 0;
+        return;
+    }
+    l_net_pvt->root_nonroot_request_time = l_now;
+    // Only ask when a non-root candidate is actually known in the node list:
+    // a root-only network should not generate futile balancer requests.
+    dap_list_t *l_nodes = dap_chain_node_get_states_list_sort(a_net, NULL, 0);
+    bool l_has_candidate = false;
+    for (dap_list_t *l_it = l_nodes; l_it; l_it = l_it->next) {
+        dap_chain_node_states_info_t *l_state_info = l_it->data;
+        if (l_state_info && !dap_chain_node_role_is_root(l_state_info->role)) {
+            l_has_candidate = true;
+            break;
+        }
+    }
+    dap_list_free_full(l_nodes, NULL);
+    if (!l_has_candidate)
+        return;
+    log_it(L_DEBUG, "Root node in net %s has no non-root peer; requesting one extra peer",
+           a_net->pub.name);
+    s_net_schedule_balancer_request(a_net, true);
+}
+
 static void s_sync_timer_callback(void *a_arg)
 {
     dap_chain_net_t *l_net = a_arg;
@@ -5506,6 +5680,7 @@ static void s_sync_timer_callback(void *a_arg)
     s_sync_heavy_ops_retry_pending(l_net);
     if (l_net_pvt->state_target == NET_STATE_OFFLINE) // if offline no need sync
         return;
+    s_net_maybe_request_nonroot_peer(l_net);
     dap_time_t l_now = dap_time_now();
     dap_chain_sync_state_t l_state_forming = CHAIN_SYNC_STATE_IDLE;
     dap_chain_net_sync_restart_reason_t l_restart_reason = DAP_CHAIN_NET_SYNC_RESTART_REASON_UNSPECIFIED;
@@ -5702,15 +5877,40 @@ int dap_chain_net_state_go_to(dap_chain_net_t *a_net, dap_chain_net_state_t a_ne
         dap_chain_esbocs_stop_timer(a_net->pub.id);
     } else if (PVT(a_net)->state == NET_STATE_OFFLINE) {
         dap_link_manager_set_net_condition(a_net->pub.id.uint64, true);
-        uint16_t l_permalink_hosts_count = 0;
-        dap_config_get_array_str(a_net->pub.config, "general", "permanent_nodes_hosts", &l_permalink_hosts_count);
+        dap_chain_net_pvt_t *l_net_pvt = PVT(a_net);
+        bool l_local_is_root = dap_chain_node_role_is_root(l_net_pvt->node_role);
+        bool l_has_nonroot_permanent = false;
+        for (uint16_t i = 0; i < l_net_pvt->permanent_links_addrs_count; ++i) {
+            dap_stream_node_addr_t *l_addr = l_net_pvt->permanent_links_addrs + i;
+            if (l_addr->uint64 == g_node_addr.uint64)
+                continue;
+            if (!s_net_addr_is_authorized_root(a_net, l_addr)) {
+                l_has_nonroot_permanent = true;
+                break;
+            }
+        }
         bool l_links_added = false;
-        for (uint16_t i = 0; i < PVT(a_net)->permanent_links_addrs_count; ++i) {
-            if (dap_chain_net_link_add(a_net, PVT(a_net)->permanent_links_addrs + i, 
-                i < PVT(a_net)->permanent_links_hosts_count ? (PVT(a_net)->permanent_links_hosts[i])->addr : NULL,
-                i < PVT(a_net)->permanent_links_hosts_count ? (PVT(a_net)->permanent_links_hosts[i])->port : 0)
-             ) {
-                log_it(L_ERROR, "Can't create permanent link to addr " NODE_ADDR_FP_STR, NODE_ADDR_FP_ARGS(PVT(a_net)->permanent_links_addrs + i));
+        for (uint16_t i = 0; i < l_net_pvt->permanent_links_addrs_count; ++i) {
+            dap_stream_node_addr_t *l_addr = l_net_pvt->permanent_links_addrs + i;
+            if (l_addr->uint64 == g_node_addr.uint64)
+                continue;   // never report self as a failed permanent link
+            bool l_peer_is_root = s_net_addr_is_authorized_root(a_net, l_addr);
+            if (!dap_chain_net_permanent_link_allowed(l_local_is_root, l_peer_is_root,
+                                                      l_has_nonroot_permanent)) {
+                log_it(L_INFO, "Skipping configured permanent link to root node " NODE_ADDR_FP_STR
+                       " for non-root role %s in net %s (using non-root permanent peers)",
+                       NODE_ADDR_FP_ARGS(l_addr), dap_chain_node_role_to_str(l_net_pvt->node_role),
+                       a_net->pub.name);
+                continue;
+            }
+            struct request_link_info *l_host = (i < l_net_pvt->permanent_links_hosts_count)
+                    ? l_net_pvt->permanent_links_hosts[i] : NULL;
+            int l_rc = dap_chain_net_link_add(a_net, l_addr,
+                    l_host ? l_host->addr : NULL, l_host ? l_host->port : 0);
+            if (l_rc) {
+                if (l_rc != -3)
+                    log_it(L_ERROR, "Can't create permanent link to addr " NODE_ADDR_FP_STR,
+                           NODE_ADDR_FP_ARGS(l_addr));
                 continue;
             }
             l_links_added = true;

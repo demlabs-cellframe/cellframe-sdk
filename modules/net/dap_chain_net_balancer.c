@@ -37,11 +37,10 @@ along with any CellFrame SDK based project.  If not, see <http://www.gnu.org/lic
 
 #define LOG_TAG "dap_chain_net_balancer"
 
-#define DAP_CHAIN_NET_BALANCER_REQUEST_DELAY 20 // sec
-
 typedef struct dap_balancer_request_info {
     dap_chain_net_id_t net_id;
-    dap_time_t request_time;
+    dap_time_t in_flight_since;
+    bool in_flight;              // one HTTP/DNS balancer request per net at a time
     UT_hash_handle hh;
 } dap_balancer_request_info_t;
 
@@ -181,14 +180,38 @@ static void s_balancer_link_prepare_error(dap_balancer_link_request_t *a_request
  * @param a_response_size - a response size
  * @param a_arg - callback arg (l_balancer_request)
  */
+static void s_balancer_request_finish(dap_balancer_link_request_t *a_request, bool a_seed_ok)
+{
+    if (!a_request)
+        return;
+    if (a_request->request_info) {
+        a_request->request_info->in_flight = false;
+        a_request->request_info->in_flight_since = 0;
+    }
+    if (a_request->net)
+        dap_chain_net_balancer_seed_report(a_request->net, a_request->seed_index, a_seed_ok);
+}
+
 void s_http_balancer_link_prepare_success(void *a_response,
                                           size_t a_response_size, void *a_arg, http_status_code_t a_response_code)
 {
     dap_balancer_link_request_t *l_balancer_request = (dap_balancer_link_request_t *)a_arg;
+    if (!l_balancer_request)
+        return;
+    if (a_response_code == Http_Status_NoContent) {
+        // Working balancer with no acceptable links left (all peers ignored or
+        // no non-root candidate): the seed itself is healthy.
+        log_it(L_DEBUG, "Balancer %s:%u in net %s returned no acceptable links",
+               l_balancer_request->host_addr, l_balancer_request->host_port,
+               l_balancer_request->net->pub.name);
+        s_balancer_request_finish(l_balancer_request, true);
+        DAP_DELETE(l_balancer_request);
+        return;
+    }
     if (a_response_code != 200) {
         log_it(L_ERROR, "The server responded with code %d. It is not possible to install the link to %s:%u in net %s", a_response_code, l_balancer_request->host_addr, l_balancer_request->host_port, l_balancer_request->net->pub.name);
         s_balancer_link_prepare_error(l_balancer_request, l_balancer_request->host_addr, l_balancer_request->host_port, a_response_code);
-        l_balancer_request->request_info->request_time = dap_time_now();
+        s_balancer_request_finish(l_balancer_request, false);
         DAP_DELETE(l_balancer_request);
         return;
     }
@@ -197,11 +220,11 @@ void s_http_balancer_link_prepare_success(void *a_response,
     size_t l_response_size_need = sizeof(dap_chain_net_links_t) + (sizeof(dap_link_info_t) * l_balancer_request->required_links_count);
     if (a_response_size < sizeof(dap_chain_net_links_t) + sizeof(dap_link_info_t) || a_response_size > l_response_size_need) {
         log_it(L_ERROR, "Invalid balancer response size %zu (expected %zu) in net %s from %s:%u", a_response_size, l_response_size_need, l_balancer_request->net->pub.name, l_balancer_request->host_addr, l_balancer_request->host_port);
-        l_balancer_request->request_info->request_time = dap_time_now();
+        s_balancer_request_finish(l_balancer_request, false);
     } else {
         log_it(L_INFO, "Valid balancer response from %s:%u in net %s with %"DAP_UINT64_FORMAT_U" links", l_balancer_request->host_addr, l_balancer_request->host_port, l_balancer_request->net->pub.name, l_link_full_node_list->count_node);
         s_balancer_link_prepare_success(l_balancer_request->net, l_link_full_node_list, l_balancer_request->host_addr, l_balancer_request->host_port);
-        l_balancer_request->request_info->request_time = 0;
+        s_balancer_request_finish(l_balancer_request, true);
     }
     DAP_DELETE(l_balancer_request);
 }
@@ -215,8 +238,10 @@ void s_http_balancer_link_prepare_success(void *a_response,
 static void s_http_balancer_link_prepare_error(int a_errno, void *a_arg)
 {
     dap_balancer_link_request_t *l_balancer_request = (dap_balancer_link_request_t *)a_arg;
+    if (!l_balancer_request)
+        return;
     s_balancer_link_prepare_error(l_balancer_request, l_balancer_request->host_addr, l_balancer_request->host_port, a_errno);
-    l_balancer_request->request_info->request_time = dap_time_now();
+    s_balancer_request_finish(l_balancer_request, false);
     DAP_DELETE(l_balancer_request);
 }
 
@@ -469,15 +494,29 @@ void dap_chain_net_balancer_request(void *a_arg)
         l_item->net_id = l_arg->net->pub.id;
         HASH_ADD(hh, s_request_info_items, net_id, sizeof(l_item->net_id), l_item);
     }
-    if (l_item->request_time + DAP_CHAIN_NET_BALANCER_REQUEST_DELAY > dap_time_now()) {
-        log_it(L_DEBUG, "Who understands life, he is in no hurry. Dear %s, please wait few seconds", l_arg->net->pub.name);
-        DAP_DELETE(a_arg);
-        return;
+    // At most one balancer request per net in flight: without this the link
+    // manager timer could launch a new HTTP request on every tick while the
+    // previous one is still timing out against a dead/blocked seed.
+    if (l_item->in_flight) {
+        dap_time_t l_now = dap_time_now();
+        if (!l_item->in_flight_since || (l_now > l_item->in_flight_since
+                && l_now - l_item->in_flight_since > 120)) {
+            log_it(L_WARNING, "Balancer request for net %s has been in flight for over 120s, resetting state",
+                   l_arg->net->pub.name);
+            l_item->in_flight = false;
+            l_item->in_flight_since = 0;
+        } else {
+            log_it(L_DEBUG, "Balancer request already in flight for net %s", l_arg->net->pub.name);
+            DAP_DELETE(a_arg);
+            return;
+        }
     }
 // preparing to request
     size_t
         l_ignored_addrs_size = 0,
         l_required_links_count = dap_link_manager_needed_links_count(l_arg->net->pub.id.uint64);
+    if (!l_required_links_count && l_arg->force_extra)
+        l_required_links_count = 1;   // root node pulls one ordinary peer to keep non-root data flowing
     if (!l_required_links_count) {
         DAP_DELETE(a_arg);
         return;
@@ -526,10 +565,15 @@ void dap_chain_net_balancer_request(void *a_arg)
                                                 (int)l_required_links_count,
                                                 l_arg->net->pub.name,
                                                 l_ignored_addrs_str ? l_ignored_addrs_str : "");
-        if (! dap_client_http_request(l_arg->worker, l_arg->host_addr, l_arg->host_port, "GET", "text/text",
-                                      l_request, NULL, 0, NULL, s_http_balancer_link_prepare_success, 
-                                      s_http_balancer_link_prepare_error, l_arg, NULL) )
+        l_item->in_flight = true;
+        l_item->in_flight_since = dap_time_now();
+        if (!dap_client_http_request(l_arg->worker, l_arg->host_addr, l_arg->host_port, "GET", "text/text",
+                                      l_request, NULL, 0, NULL, s_http_balancer_link_prepare_success,
+                                      s_http_balancer_link_prepare_error, l_arg, NULL)) {
             log_it(L_ERROR, "Can't process balancer link %s request in net %s", l_bal_type, l_net_name);
+            s_balancer_request_finish(l_arg, false);
+            DAP_DELETE(l_arg);
+        }
         DAP_DEL_MULTY(l_ignored_addrs_str, l_request);
     } else {
         l_arg->host_port = DNS_LISTEN_PORT;
@@ -541,6 +585,7 @@ void dap_chain_net_balancer_request(void *a_arg)
                                             s_dns_balancer_link_prepare_success,
                                             s_dns_balancer_link_prepare_error,
                                             l_balancer_request); */
+        DAP_DELETE(l_arg);
     }
 }
 

@@ -28,8 +28,12 @@ along with any CellFrame SDK based project.  If not, see <http://www.gnu.org/lic
 #include "dap_chain_net_balancer.h"
 #include "dap_client.h"
 #include "dap_client_http.h"
+#include "dap_net.h"
+#include "rand/dap_rand.h"
 
 #define LOG_TAG "dap_chain_net_node_list"
+
+static void s_node_list_request_deinit(struct node_link_request *a_node_list_request);
 
 enum RetCode {
     ADD_OK = 1,
@@ -126,13 +130,21 @@ void dap_chain_net_node_check_http_issue_link(dap_http_simple_t *a_http_simple, 
     uint8_t l_response = ERR_UNKNOWN;
     switch (l_issue_method) {
     case 'a': {
-        uint8_t l_host_size = (uint8_t)dap_strlen(a_http_simple->es_hostaddr) + 1;
+        size_t l_host_len = dap_strlen(a_http_simple->es_hostaddr);
+        if (l_host_len > UINT8_MAX) {
+            log_it(L_ERROR, "Host name too long in node-list add request (%zu bytes)", l_host_len);
+            *l_return_code = Http_Status_BadRequest;
+            DAP_DELETE(l_key);
+            return;
+        }
+        size_t l_host_size = l_host_len + 1;
         l_node_info = DAP_NEW_STACK_SIZE(dap_chain_node_info_t, sizeof(dap_chain_node_info_t) + l_host_size);
         *l_node_info = (dap_chain_node_info_t) {
             .address.uint64 = addr,
             .ext_port = port,
-            .ext_host_len = dap_strncpy(l_node_info->ext_host, a_http_simple->es_hostaddr, l_host_size) - l_node_info->ext_host
+            .ext_host_len = (uint8_t)l_host_len
         };
+        dap_strncpy(l_node_info->ext_host, a_http_simple->es_hostaddr, l_host_size);
         l_response = !dap_chain_net_balancer_handshake(l_node_info, l_net)
             ? s_dap_chain_net_node_list_add(l_net, l_node_info)
             : ( log_it(L_DEBUG, "Can't do handshake with %s [ %s : %u ]", l_key, l_node_info->ext_host, l_node_info->ext_port), ERR_HANDSHAKE );
@@ -169,38 +181,65 @@ static void s_net_node_link_prepare_success(void *a_response, size_t a_response_
                                             http_status_code_t http_status_code) {
     (void)http_status_code;
     struct node_link_request *l_node_list_request = (struct node_link_request *)a_arg;
+    if (!l_node_list_request)
+        return;
+    int l_response = (a_response && a_response_size >= sizeof(uint8_t))
+            ? *(uint8_t *)a_response : ERR_UNKNOWN;
+    bool l_abandoned = false;
 #ifdef DAP_OS_WINDOWS
     EnterCriticalSection(&l_node_list_request->wait_crit_sec);
-    l_node_list_request->response = *(uint8_t*)a_response;
+    l_node_list_request->response = l_response;
+    l_node_list_request->completed = true;
+    l_abandoned = l_node_list_request->abandoned;
     WakeConditionVariable(&l_node_list_request->wait_cond);
     LeaveCriticalSection(&l_node_list_request->wait_crit_sec);
 #else
     pthread_mutex_lock(&l_node_list_request->wait_mutex);
-    l_node_list_request->response = *(uint8_t*)a_response;
+    l_node_list_request->response = l_response;
+    l_node_list_request->completed = true;
+    l_abandoned = l_node_list_request->abandoned;
     pthread_cond_signal(&l_node_list_request->wait_cond);
     pthread_mutex_unlock(&l_node_list_request->wait_mutex);
 #endif
+    if (l_abandoned)
+        s_node_list_request_deinit(l_node_list_request);
 }
 
 static void s_net_node_link_prepare_error(int a_error_code, void *a_arg){
-    struct node_link_request * l_node_list_request = (struct node_link_request *)a_arg;
-    dap_chain_node_info_t *l_node_info = l_node_list_request->link_info;
-    if (!l_node_info)
-        return log_it(L_WARNING, "Link prepare error, code %d", a_error_code);
+    struct node_link_request *l_node_list_request = (struct node_link_request *)a_arg;
+    if (!l_node_list_request)
+        return;
+    int l_response = a_error_code ? a_error_code : ERR_UNKNOWN;
+    bool l_abandoned = false;
 #ifdef DAP_OS_WINDOWS
     EnterCriticalSection(&l_node_list_request->wait_crit_sec);
-    l_node_list_request->response = a_error_code;
+    l_node_list_request->response = l_response;
+#else
+    pthread_mutex_lock(&l_node_list_request->wait_mutex);
+    l_node_list_request->response = l_response;
+#endif
+    // Log before publishing completion: a waiter that sees completed may free
+    // the request as soon as the lock is dropped.
+    dap_chain_node_info_t *l_node_info = l_node_list_request->link_info;
+    if (l_node_info)
+        log_it(L_WARNING, "Link from  "NODE_ADDR_FP_STR" [ %s : %u ] prepare error with code %d",
+               NODE_ADDR_FP_ARGS_S(l_node_info->address), l_node_info->ext_host,
+               l_node_info->ext_port, a_error_code);
+    else
+        log_it(L_WARNING, "Node list HTTP request failed with code %d", a_error_code);
+#ifdef DAP_OS_WINDOWS
+    l_node_list_request->completed = true;
+    l_abandoned = l_node_list_request->abandoned;
     WakeConditionVariable(&l_node_list_request->wait_cond);
     LeaveCriticalSection(&l_node_list_request->wait_crit_sec);
 #else
-    pthread_mutex_lock(&l_node_list_request->wait_mutex);
-    l_node_list_request->response = a_error_code;
+    l_node_list_request->completed = true;
+    l_abandoned = l_node_list_request->abandoned;
     pthread_cond_signal(&l_node_list_request->wait_cond);
     pthread_mutex_unlock(&l_node_list_request->wait_mutex);
 #endif
-    log_it(L_WARNING, "Link from  "NODE_ADDR_FP_STR" [ %s : %u ] prepare error with code %d",
-           NODE_ADDR_FP_ARGS_S(l_node_info->address), l_node_info->ext_host,
-           l_node_info->ext_port, a_error_code);
+    if (l_abandoned)
+        s_node_list_request_deinit(l_node_list_request);
 }
 
 static struct node_link_request* s_node_list_request_init()
@@ -227,6 +266,8 @@ static struct node_link_request* s_node_list_request_init()
 
 static void s_node_list_request_deinit (struct node_link_request *a_node_list_request)
 {
+    if (!a_node_list_request)
+        return;
 #ifdef DAP_OS_WINDOWS
     DeleteCriticalSection(&a_node_list_request->wait_crit_sec);
 #else
@@ -234,45 +275,96 @@ static void s_node_list_request_deinit (struct node_link_request *a_node_list_re
     pthread_mutex_destroy(&a_node_list_request->wait_mutex);
 #endif
     DAP_DEL_Z(a_node_list_request->link_info);
+    DAP_DELETE(a_node_list_request);
 }
 
 static int dap_chain_net_node_list_wait(struct node_link_request *a_node_list_request, int a_timeout_ms) {
 #ifdef DAP_OS_WINDOWS
     EnterCriticalSection(&a_node_list_request->wait_crit_sec);
-    if (a_node_list_request->response)
-        return LeaveCriticalSection(&a_node_list_request->wait_crit_sec), a_node_list_request->response;
-    while (!a_node_list_request->response) {
-        if ( !SleepConditionVariableCS(&a_node_list_request->wait_cond, &a_node_list_request->wait_crit_sec, a_timeout_ms) )
-            a_node_list_request->response = GetLastError() == ERROR_TIMEOUT ? ERR_WAIT_TIMEOUT : ERR_UNKNOWN;
-    }
-    return LeaveCriticalSection(&a_node_list_request->wait_crit_sec), a_node_list_request->response;     
-#else
-    pthread_mutex_lock(&a_node_list_request->wait_mutex);
-    if(a_node_list_request->response)
-        return pthread_mutex_unlock(&a_node_list_request->wait_mutex), a_node_list_request->response;
-    struct timespec l_cond_timeout;
-#ifdef DAP_OS_DARWIN
-    l_cond_timeout = (struct timespec){ .tv_sec = a_timeout_ms / 1000 };
-#else
-    clock_gettime(CLOCK_MONOTONIC, &l_cond_timeout);
-    l_cond_timeout.tv_sec += a_timeout_ms / 1000;
-#endif
-    while (!a_node_list_request->response) {
-        switch (
-#ifdef DAP_OS_DARWIN
-            pthread_cond_timedwait_relative_np(&a_node_list_request->wait_cond, &a_node_list_request->wait_mutex, &l_cond_timeout)
-#else
-            pthread_cond_timedwait(&a_node_list_request->wait_cond, &a_node_list_request->wait_mutex, &l_cond_timeout)
-#endif
-        ) {
-        case ETIMEDOUT:
-            a_node_list_request->response = ERR_WAIT_TIMEOUT;
-        default:
-            break;
+    if (!a_node_list_request->response) {
+        ULONGLONG l_deadline = GetTickCount64() + (ULONGLONG)a_timeout_ms;
+        while (!a_node_list_request->response) {
+            ULONGLONG l_now = GetTickCount64();
+            if (l_now >= l_deadline)
+                break;
+            DWORD l_left = (DWORD)(l_deadline - l_now);
+            if (!SleepConditionVariableCS(&a_node_list_request->wait_cond, &a_node_list_request->wait_crit_sec, l_left)
+                    && GetLastError() != ERROR_TIMEOUT)
+                break;
         }
     }
-    return pthread_mutex_unlock(&a_node_list_request->wait_mutex), a_node_list_request->response;
+    int l_ret = a_node_list_request->response
+            ? a_node_list_request->response : ERR_WAIT_TIMEOUT;
+    LeaveCriticalSection(&a_node_list_request->wait_crit_sec);
+    return l_ret;
+#else
+    pthread_mutex_lock(&a_node_list_request->wait_mutex);
+    if (a_node_list_request->response) {
+        int l_ret = a_node_list_request->response;
+        pthread_mutex_unlock(&a_node_list_request->wait_mutex);
+        return l_ret;
+    }
+#ifdef DAP_OS_DARWIN
+    struct timespec l_cond_timeout = { .tv_sec = a_timeout_ms / 1000,
+            .tv_nsec = (long)(a_timeout_ms % 1000) * 1000000L };
+    int l_rc = 0;
+    while (!a_node_list_request->response && l_rc != ETIMEDOUT) {
+        l_rc = pthread_cond_timedwait_relative_np(&a_node_list_request->wait_cond,
+                &a_node_list_request->wait_mutex, &l_cond_timeout);
+    }
+#else
+    struct timespec l_cond_timeout = {};
+    clock_gettime(CLOCK_MONOTONIC, &l_cond_timeout);
+    unsigned long long l_add_ns = (unsigned long long)(a_timeout_ms % 1000) * 1000000ULL
+            + (unsigned long long)l_cond_timeout.tv_nsec;
+    l_cond_timeout.tv_sec += a_timeout_ms / 1000 + l_add_ns / 1000000000ULL;
+    l_cond_timeout.tv_nsec = (long)(l_add_ns % 1000000000ULL);
+    int l_rc = 0;
+    while (!a_node_list_request->response && l_rc != ETIMEDOUT) {
+        l_rc = pthread_cond_timedwait(&a_node_list_request->wait_cond,
+                &a_node_list_request->wait_mutex, &l_cond_timeout);
+    }
 #endif
+    int l_ret = a_node_list_request->response
+            ? a_node_list_request->response : ERR_WAIT_TIMEOUT;
+    pthread_mutex_unlock(&a_node_list_request->wait_mutex);
+    return l_ret;
+#endif
+}
+
+static void s_node_list_request_mark_not_scheduled(struct node_link_request *a_node_list_request)
+{
+#ifdef DAP_OS_WINDOWS
+    EnterCriticalSection(&a_node_list_request->wait_crit_sec);
+    a_node_list_request->completed = true;
+    LeaveCriticalSection(&a_node_list_request->wait_crit_sec);
+#else
+    pthread_mutex_lock(&a_node_list_request->wait_mutex);
+    a_node_list_request->completed = true;
+    pthread_mutex_unlock(&a_node_list_request->wait_mutex);
+#endif
+}
+
+static void s_node_list_request_release(struct node_link_request *a_node_list_request)
+{
+    if (!a_node_list_request)
+        return;
+    bool l_completed = false;
+#ifdef DAP_OS_WINDOWS
+    EnterCriticalSection(&a_node_list_request->wait_crit_sec);
+    l_completed = a_node_list_request->completed;
+    if (!l_completed)
+        a_node_list_request->abandoned = true;
+    LeaveCriticalSection(&a_node_list_request->wait_crit_sec);
+#else
+    pthread_mutex_lock(&a_node_list_request->wait_mutex);
+    l_completed = a_node_list_request->completed;
+    if (!l_completed)
+        a_node_list_request->abandoned = true;
+    pthread_mutex_unlock(&a_node_list_request->wait_mutex);
+#endif
+    if (l_completed)
+        s_node_list_request_deinit(a_node_list_request);
 }
 
 static int s_cb_node_addr_compare(dap_list_t *a_list_elem, dap_list_t *a_addr_elem) {
@@ -281,58 +373,126 @@ static int s_cb_node_addr_compare(dap_list_t *a_list_elem, dap_list_t *a_addr_el
     return l_addr->uint64 != l_link_node_info->address.uint64;
 }
 
+static int s_node_list_request_try(const char *a_host, uint16_t a_port,
+                                   const char *a_path, bool a_sync)
+{
+    if (!a_host || !*a_host || !a_port)
+        return ERR_NO_SERVER;
+    struct node_link_request *l_request = s_node_list_request_init();
+    if (!l_request) {
+        log_it(L_CRITICAL, "%s", c_error_memory_alloc);
+        return ERR_UNKNOWN;
+    }
+    int l_ret = ERR_NO_SERVER;
+    if (dap_client_http_request(dap_worker_get_auto(), a_host, a_port,
+                                "GET", "text/text", a_path, NULL, 0, NULL,
+                                s_net_node_link_prepare_success, s_net_node_link_prepare_error,
+                                l_request, NULL)) {
+        // Always wait for the callback and release the context only after it
+        // completed (a real timeout abandons it to the callback, never frees it
+        // while the HTTP client still holds the pointer).
+        (void)a_sync;
+        l_ret = dap_chain_net_node_list_wait(l_request, 8000);
+    } else {
+        // Request was never scheduled: no callback will ever run, so release()
+        // must free the context instead of handing it to a callback.
+        s_node_list_request_mark_not_scheduled(l_request);
+    }
+    s_node_list_request_release(l_request);
+    if (l_ret != ADD_OK && l_ret != ERR_EXISTS && l_ret != DELETED_OK) {
+        switch (l_ret) {
+        case ERR_NO_SERVER:
+            log_it(L_WARNING, "No server");
+            break;
+        case ERR_NOT_ADDED:
+            log_it(L_WARNING, "Didn't add your address node to node list");
+            break;
+        case ERR_HASH:
+            log_it(L_WARNING, "Can't calculate hash for your addr");
+            break;
+        case ERR_HANDSHAKE:
+            log_it(L_WARNING, "Can't do handshake for your node");
+            break;
+        default:
+            log_it(L_WARNING, "Can't process node list HTTP request via %s:%u, error %d", a_host, a_port, l_ret);
+            break;
+        }
+    }
+    return l_ret;
+}
+
+static bool s_node_list_request_ok(int a_ret)
+{
+    return a_ret == ADD_OK || a_ret == ERR_EXISTS || a_ret == DELETED_OK;
+}
+
+struct s_node_list_cfg_ctx {
+    const char *path;
+    bool sync;
+    size_t attempts;
+    int ret;
+};
+
+static bool s_node_list_request_cfg_host_cb(const char *a_host, uint16_t a_port, void *a_arg)
+{
+    struct s_node_list_cfg_ctx *l_ctx = (struct s_node_list_cfg_ctx *)a_arg;
+    ++l_ctx->attempts;
+    l_ctx->ret = s_node_list_request_try(a_host, a_port, l_ctx->path, l_ctx->sync);
+    return s_node_list_request_ok(l_ctx->ret);
+}
+
 int dap_chain_net_node_list_request(dap_chain_net_t *a_net, uint16_t a_port, bool a_sync, char a_cmd)
 {
     if (!a_net)
         return -1;
-    
-    struct node_link_request *l_link_node_request = s_node_list_request_init();
-    if (!l_link_node_request)
-        return log_it(L_CRITICAL, "%s", c_error_memory_alloc), -4;
 
     char *l_request = dap_strdup_printf( "%s/%s?version=1,method=%c,addr=%"DAP_UINT64_FORMAT_U",port=%hu,net=%s",
                                          DAP_UPLINK_PATH_NODE_LIST, DAP_NODE_LIST_URI_HASH, a_cmd,
                                          g_node_addr.uint64, a_port, a_net->pub.name );
     int l_ret = ERR_NO_SERVER;
+    bool l_success = false;
+    size_t l_attempts = 0;
     size_t l_seeds_count = 0;
     dap_stream_node_addr_t *l_seeds_addrs = dap_chain_net_get_authorized_nodes(a_net, &l_seeds_count);
-    for (size_t i = 0; i < l_seeds_count; ++i) {
+    // Spread announcements across the root set instead of every node always
+    // knocking on the same first root. If that root is down/blocked, the loop
+    // continues through the remaining roots in the rotated order.
+    size_t l_start = l_seeds_count ? (size_t)(dap_random_uint16() % l_seeds_count) : 0;
+    for (size_t l_off = 0; l_off < l_seeds_count; ++l_off) {
+        size_t i = (l_start + l_off) % l_seeds_count;
         dap_chain_node_info_t *l_remote = dap_chain_node_info_read(a_net, l_seeds_addrs + i);
         if (!l_remote)
             continue;
-        if ( dap_client_http_request(dap_worker_get_auto(), l_remote->ext_host, l_remote->ext_port,
-                                    "GET", "text/text", l_request, NULL, 0, NULL,
-                                    s_net_node_link_prepare_success, s_net_node_link_prepare_error,
-                                    l_link_node_request, NULL) )
-        {
-            l_ret = a_sync ? dap_chain_net_node_list_wait(l_link_node_request, 8000) : ADD_OK;
-        }
+        ++l_attempts;
+        l_ret = s_node_list_request_try(l_remote->ext_host, l_remote->ext_port, l_request, a_sync);
         DAP_DELETE(l_remote);
-        if (l_ret == ADD_OK || l_ret == ERR_EXISTS || l_ret == DELETED_OK)
+        if (s_node_list_request_ok(l_ret)) {
+            l_success = true;
             break;
-        else {
-            l_link_node_request->response = 0;
-            switch (l_ret) {
-            case ERR_NO_SERVER:
-                log_it(L_WARNING, "No server");
-                break;
-            case ERR_NOT_ADDED:
-                log_it(L_WARNING, "Didn't add your addres node to node list");
-                break;
-            case ERR_HASH:
-                log_it(L_WARNING, "Can't calculate hash for your addr");
-                break;
-            case ERR_HANDSHAKE:
-                log_it(L_WARNING, "Can't do handshake for your node");
-                break;
-            default:
-                log_it(L_WARNING, "Can't process node list HTTP request, error %d", l_ret);
-                break;
-            }
         }
     }
+    if (!l_success && !l_seeds_count)
+        log_it(L_NOTICE, "Node list request for net %s: no authorized root nodes in GlobalDB; trying configured permanent/seed hosts",
+               a_net->pub.name);
+    if (!l_success) {
+        // Fallback: the node may know no root nodes in GlobalDB (fresh node or
+        // a root list not replicated yet), but the network config still carries
+        // bootstrap/permanent hosts that serve the node-list endpoint. Try them
+        // before giving up with "No server".
+        struct s_node_list_cfg_ctx l_ctx = {
+            .path = l_request, .sync = a_sync, .attempts = l_attempts, .ret = l_ret
+        };
+        l_success = dap_chain_net_node_list_for_each_configured_host(a_net,
+                s_node_list_request_cfg_host_cb, &l_ctx);
+        l_attempts = l_ctx.attempts;
+        l_ret = l_ctx.ret;
+    }
+    if (!l_attempts) {
+        l_ret = ERR_NO_SERVER;
+        log_it(L_WARNING, "Node list request failed for net %s: no authorized root nodes in GlobalDB and no configured permanent/seed hosts",
+               a_net->pub.name);
+    }
     DAP_DEL_MULTY(l_request, l_seeds_addrs);
-    s_node_list_request_deinit(l_link_node_request);
     return l_ret;
 }
 
@@ -347,7 +507,10 @@ dap_chain_node_info_t* dap_chain_node_list_ip_check(dap_chain_node_info_t *a_nod
     if (!l_objs)
         return NULL;
     for (size_t i = 0; i < l_count; i++) {
-        if(!dap_strcmp(a_node_info->ext_host, ((dap_chain_node_info_t*)l_objs[i].value)->ext_host)) {
+        if (!dap_chain_node_info_record_valid(l_objs[i].value, l_objs[i].value_len))
+            continue;
+        dap_chain_node_info_t *l_node_info = (dap_chain_node_info_t *)l_objs[i].value;
+        if(!dap_strcmp(a_node_info->ext_host, l_node_info->ext_host)) {
             dap_chain_node_info_t* l_info = DAP_DUP_SIZE( l_objs[i].value, l_objs[i].value_len);
             dap_global_db_objs_delete(l_objs, l_count);
             return l_info;

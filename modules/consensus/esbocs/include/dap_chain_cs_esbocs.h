@@ -29,6 +29,7 @@ along with any CellFrame SDK based project.  If not, see <http://www.gnu.org/lic
 #include "dap_chain_block.h"
 #include "dap_chain_cs_blocks.h"
 #include "dap_global_db_driver.h"
+#include "dap_chain_protocol.h"
 
 #define DAP_STREAM_CH_ESBOCS_ID                     'E'
 
@@ -241,6 +242,7 @@ typedef struct dap_chain_esbocs_session {
     uint8_t state, old_state;
     uint8_t sync_backoff_level;
     bool round_fast_forward, sync_failed, round_setup_in_progress, is_actual_hash;
+    uint64_t penalty_db_gen_seen;   // global penalty-GroupDB change generation consumed by this session
     bool committee_retry_fast_forward;
     dap_time_t committee_retry_at;
     // Zero is stopped; the low bit records first successful timer delivery.
@@ -315,6 +317,8 @@ void dap_chain_esbocs_start_timer(dap_chain_net_id_t a_net_id);
 dap_pkey_t *dap_chain_esbocs_get_sign_pkey(dap_chain_net_id_t a_net_id);
 uint256_t dap_chain_esbocs_get_fee(dap_chain_net_id_t a_net_id);
 bool dap_chain_esbocs_get_autocollect_status(dap_chain_net_id_t a_net_id);
+// Human-readable reason behind dap_chain_esbocs_get_autocollect_status().
+const char *dap_chain_esbocs_get_autocollect_status_reason(dap_chain_net_id_t a_net_id);
 // Store eligible candidates; return a mask of the stored FEE/REWARD types, or -1 on a storage/read failure.
 int dap_chain_esbocs_add_block_collect(dap_chain_block_cache_t *a_block_cache,
                                        dap_chain_esbocs_block_collect_t *a_block_collect_params,
@@ -349,12 +353,12 @@ int dap_chain_esbocs_set_signs_struct_check(dap_chain_t *a_chain, bool a_enable)
 
 /**
  * @brief dap_chain_esbocs_set_consensus_version
- *        Apply a consensus-version decree: version 2+ enforces the strict
- *        verification era from the decree timestamp onwards — blocks without
- *        committee metadata are rejected outright and every signer must hold
- *        an active delegated stake. Older blocks keep the lenient semantics.
+ *        Apply a consensus-version decree: rule versions from
+ *        dap_chain_protocol.h bind from the decree boundary onwards (strict
+ *        signer/metadata checks, fixed ledger/voting/HAL/reward rules).
+ *        Older blocks keep the pre-decree semantics.
  * @param a_chain Chain the decree applies to
- * @param a_version Consensus version from the decree (>= 2 enables the era)
+ * @param a_version Consensus version from the decree (>= the first rule version)
  * @param a_decree_ts ts_created of the decree datum: the strict-era boundary
  * @return 0 on success
  */
@@ -372,44 +376,41 @@ int dap_chain_esbocs_remove_consensus_version(dap_chain_t *a_chain, uint64_t a_v
 int dap_chain_esbocs_set_consensus_version_at(dap_chain_t *a_chain, uint64_t a_version,
                                               uint64_t a_activate_height, uint64_t a_decree_ts);
 /**
- * @brief Does the strict (new-rules) era bind at this block height?
+ * @brief Is a versioned protocol rule in force at this chain position?
  *
- * The single predicate for every rule that differs between the legacy 5.7
- * behaviour and the new one. Honours, in order: a block-height boundary from a
- * decree, the legacy-mode config switch ([esbocs] legacy_5_7_mode, which makes the
- * node ignore timestamp boundaries and wait for a height one), and finally the
- * timestamp boundary of pre-height decrees. @p a_height = 0 means "no block
- * context" (mempool, zerochain event): the current chain position is used.
+ * Resolves the consensus version in force at @p a_height and compares it with
+ * the rule's introduction version from dap_chain_protocol.h. The rule table is
+ * the single place a protocol change and its version are declared.
+ * @p a_height = 0 means "no block context" (mempool, zerochain event): the
+ * current chain position is used.
  */
-bool dap_chain_esbocs_new_rules_in_force_at(dap_chain_t *a_chain, uint64_t a_height);
-// Applicable rule version at a chain position (0 = pre-decree era).
+bool dap_chain_esbocs_rule_in_force_at(dap_chain_t *a_chain, dap_chain_protocol_rule_t a_rule, uint64_t a_height);
+// Position-aware variant: @p a_block_ts is the block's own timestamp (0 = no
+// block context, use the current chain time). Block verification must pass the
+// block's timestamp so a timestamp-only decree judges the block by its own time.
+bool dap_chain_esbocs_rule_in_force_at_position(dap_chain_t *a_chain, dap_chain_protocol_rule_t a_rule,
+        uint64_t a_height, uint64_t a_block_ts);
+// Applicable consensus version at a chain position (0 = pre-decree era).
 uint64_t dap_chain_esbocs_version_in_force_at(dap_chain_t *a_chain, uint64_t a_height);
-/**
- * @brief The era decision itself, free of any chain state so it can be reasoned
- *        about (and tested) on its own.
- *
- * @param a_version           applied consensus version (0/1 = no version decree)
- * @param a_height            block-height boundary from the decree (0 = none)
- * @param a_ts_boundary       timestamp boundary of pre-height decrees (0 = whole chain)
- * @param a_legacy_mode       [esbocs] legacy_5_7_mode: ignore timestamp boundaries
- * @param a_block_num         height of the block being judged (0 = no block context)
- * @param a_block_ts          its timestamp, or the chain's current time
- */
+uint64_t dap_chain_esbocs_version_in_force_at_position(dap_chain_t *a_chain, uint64_t a_height,
+        uint64_t a_block_ts);
+// Compatibility wrapper around the pure helper in dap_chain_protocol.h.
 DAP_STATIC_INLINE bool dap_chain_esbocs_era_decision(uint64_t a_version, uint64_t a_height,
-        uint64_t a_ts_boundary, bool a_legacy_mode, uint64_t a_block_num, uint64_t a_block_ts)
+        uint64_t a_ts_boundary, uint64_t a_block_num, uint64_t a_block_ts)
 {
-    if (a_version < 2)
-        return false;
-    // A height boundary wins: it binds at the same chain position everywhere, while a
-    // decree's creation time judges blocks produced before it was even anchored.
-    if (a_height)
-        return a_block_num >= a_height;
-    // The legacy-mode network waits for the height: the timestamp boundary of an older
-    // decree is exactly what it is told to ignore.
-    if (a_legacy_mode)
-        return false;
-    return !a_ts_boundary || a_block_ts >= a_ts_boundary;
+    return dap_chain_protocol_era_decision(a_version, a_height, a_ts_boundary,
+            a_block_num, a_block_ts);
 }
+
+#ifdef DAP_LEDGER_TEST
+// Test-only constructor: attach a minimal ESBOCS private state to a chain
+// whose "blocks" consensus was already created by s_callback_new (which returns
+// early in test builds). Lets integration tests exercise the real version-era
+// restore and rule queries without a full configured network.
+int dap_chain_esbocs_test_init_chain(dap_chain_t *a_chain);
+int dap_chain_esbocs_test_state_dump(dap_chain_t *a_chain, dap_string_t *a_out);
+int dap_chain_esbocs_test_state_load(dap_chain_t *a_chain, const uint8_t *a_data, size_t a_size);
+#endif
 /* Format versions of the esbocs_state snapshot payload, and the header size each
  * one starts with. The header grew twice, and a payload keeps the layout of the
  * version that wrote it: reading a v1 file with the v2/v3 size shifts the record

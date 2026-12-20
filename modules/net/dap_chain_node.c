@@ -222,7 +222,7 @@ void s_node_list_autoclean_callback(dap_store_obj_t *a_obj, void *a_arg) {
     dap_return_if_fail(l_net);
     
     dap_chain_node_info_t *l_node_info = (dap_chain_node_info_t*)a_obj->value;
-    if (!l_node_info || a_obj->value_len < sizeof(dap_chain_node_info_t)) {
+    if (!dap_chain_node_info_record_valid(a_obj->value, a_obj->value_len)) {
         log_it(L_ERROR, "Invalid node info for key %s", a_obj->key);
         return;
     }
@@ -236,25 +236,46 @@ void s_node_list_autoclean_callback(dap_store_obj_t *a_obj, void *a_arg) {
     DAP_DELETE(l_gdb_group);
     dap_chain_node_net_states_info_t *l_node_info_states = NULL;
     if (l_node_info_states_data) {
-        if ( (l_data_size - sizeof(dap_chain_node_net_states_info_t)) % sizeof(dap_chain_node_addr_t) ) {
-            if ( (l_data_size - sizeof(dap_chain_node_net_states_info_v1_t)) % sizeof(dap_chain_node_addr_t) ) {
+        bool l_is_current = l_data_size >= sizeof(dap_chain_node_net_states_info_t)
+                && !((l_data_size - sizeof(dap_chain_node_net_states_info_t))
+                    % sizeof(dap_chain_node_addr_t));
+        bool l_is_v1 = !l_is_current && l_data_size >= sizeof(dap_chain_node_net_states_info_v1_t)
+                && !((l_data_size - sizeof(dap_chain_node_net_states_info_v1_t))
+                    % sizeof(dap_chain_node_addr_t));
+        if (l_is_current) {
+            l_node_info_states = (dap_chain_node_net_states_info_t*)l_node_info_states_data;
+            l_node_info_states_data = NULL; // ownership moved to l_node_info_states
+        } else if (l_is_v1) {
+            dap_chain_node_net_states_info_v1_t *l_info_old =
+                    (dap_chain_node_net_states_info_v1_t*)l_node_info_states_data;
+            size_t l_actual_links = (l_data_size - sizeof(*l_info_old))
+                    / sizeof(dap_chain_node_addr_t);
+            size_t l_declared_links = (size_t)l_info_old->uplinks_count
+                    + (size_t)l_info_old->downlinks_count;
+            if (l_declared_links > l_actual_links) {
                 DAP_DELETE(l_node_info_states_data);
-                log_it(L_ERROR, "Irrelevant size of node %s info", a_obj->key);
+                log_it(L_ERROR, "Node %s states info declares %zu links but carries %zu",
+                       a_obj->key, l_declared_links, l_actual_links);
                 return;
             }
-            dap_chain_node_net_states_info_v1_t *l_info_old = (dap_chain_node_net_states_info_v1_t*)l_node_info_states_data;
-            l_node_info_states = DAP_NEW_Z_SIZE( dap_chain_node_net_states_info_t, sizeof(dap_chain_node_net_states_info_t) 
-                                        + (l_info_old->uplinks_count + l_info_old->downlinks_count) * sizeof(dap_chain_node_addr_t) );
+            l_node_info_states = DAP_NEW_Z_SIZE(dap_chain_node_net_states_info_t,
+                    sizeof(dap_chain_node_net_states_info_t)
+                    + l_declared_links * sizeof(dap_chain_node_addr_t));
             if (!l_node_info_states) {
                 DAP_DELETE(l_node_info_states_data);
                 log_it(L_CRITICAL, "%s", c_error_memory_alloc);
                 return;
             }
             l_node_info_states->version_info = 1;
-            memcpy( (byte_t*)l_node_info_states + node_info_v1_shift, l_info_old, l_data_size );
+            memcpy((byte_t*)l_node_info_states + node_info_v1_shift, l_info_old,
+                   sizeof(*l_info_old) + l_declared_links * sizeof(dap_chain_node_addr_t));
             DAP_DELETE(l_node_info_states_data);
-        } else
-            l_node_info_states = (dap_chain_node_net_states_info_t*)l_node_info_states_data;
+        } else {
+            DAP_DELETE(l_node_info_states_data);
+            log_it(L_ERROR, "Irrelevant size of node %s info (%zu bytes)",
+                   a_obj->key, l_data_size);
+            return;
+        }
     }
 
     // check is node active for last two hours
@@ -398,9 +419,9 @@ dap_chain_node_info_t* dap_chain_node_info_read(dap_chain_net_t *a_net, dap_chai
         log_it(L_NOTICE, "Node with address %s not found in base of %s network", dap_stream_node_addr_to_str_static(*a_address), a_net->pub.name);
         return NULL;
     }
-    size_t l_node_info_size_calced = dap_chain_node_info_get_size(l_node_info);
-    if (l_node_info_size_calced != l_node_info_size) {
-        log_it(L_ERROR, "Bad node \"%s\" record size, %zu != %zu", dap_stream_node_addr_to_str_static(*a_address), l_node_info_size_calced, l_node_info_size);
+    if (!dap_chain_node_info_record_exact_valid(l_node_info, l_node_info_size)) {
+        log_it(L_ERROR, "Malformed node \"%s\" record (size %zu)",
+               dap_stream_node_addr_to_str_static(*a_address), l_node_info_size);
         DAP_DELETE(l_node_info);
         return NULL;
     }
@@ -595,22 +616,34 @@ bool dap_chain_node_mempool_autoproc_init()
  * @param a_second - pointer to second 
  * @return a_first < a_second -1, a_first > a_second 1, a_first = a_second 0
  */
+int dap_chain_node_states_info_compare(const dap_chain_node_states_info_t *a_first,
+                                       const dap_chain_node_states_info_t *a_second)
+{
+  if (!a_first || !a_second)
+    return a_first ? 1 : a_second ? -1 : 0;
+  // Role preference comes first: a fresh root entry point must not outrank an
+  // ordinary peer, otherwise every balancer response keeps pushing clients to
+  // the root tier.
+  bool l_first_root = dap_chain_node_role_is_root(a_first->role);
+  bool l_second_root = dap_chain_node_role_is_root(a_second->role);
+  if (l_first_root != l_second_root)
+    return l_first_root ? 1 : -1;
+
+  if(a_first->timestamp > a_second->timestamp && a_first->timestamp - a_second->timestamp > s_cmp_delta_timestamp) return -1;
+  if(a_second->timestamp > a_first->timestamp && a_second->timestamp - a_first->timestamp > s_cmp_delta_timestamp) return 1;
+  if(a_first->events_count > a_second->events_count && a_first->events_count - a_second->events_count > s_cmp_delta_event) return -1;
+  if(a_second->events_count > a_first->events_count && a_second->events_count - a_first->events_count > s_cmp_delta_event) return 1;
+  if(a_first->atoms_count > a_second->atoms_count && a_first->atoms_count - a_second->atoms_count > s_cmp_delta_atom) return -1;
+  if(a_second->atoms_count > a_first->atoms_count && a_second->atoms_count - a_first->atoms_count > s_cmp_delta_atom) return 1;
+  if(a_first->downlinks_count < a_second->downlinks_count) return -1;
+  if(a_second->downlinks_count < a_first->downlinks_count) return 1;
+  return 0;
+}
+
 static int s_node_states_info_cmp(dap_list_t *a_first, dap_list_t *a_second)
 {
-  dap_chain_node_states_info_t *a = (dap_chain_node_states_info_t *)a_first->data;
-  dap_chain_node_states_info_t *b = (dap_chain_node_states_info_t *)a_second->data;
-
-  if(a->timestamp > b->timestamp && a->timestamp - b->timestamp > s_cmp_delta_timestamp) return -1;
-  if(b->timestamp > a->timestamp && b->timestamp - a->timestamp > s_cmp_delta_timestamp) return 1;
-  if(a->events_count > b->events_count && a->events_count - b->events_count > s_cmp_delta_event) return -1;
-  if(b->events_count > a->events_count && b->events_count - a->events_count > s_cmp_delta_event) return 1;
-  if(a->atoms_count > b->atoms_count && a->atoms_count - b->atoms_count > s_cmp_delta_atom) return -1;
-  if(b->atoms_count > a->atoms_count && b->atoms_count - a->atoms_count > s_cmp_delta_atom) return 1;
-  if(a->role.enums == NODE_ROLE_ROOT) return 1;
-  if(b->role.enums == NODE_ROLE_ROOT) return -1;
-  if(a->downlinks_count < b->downlinks_count) return -1;
-  if(b->downlinks_count < a->downlinks_count) return 1;
-  return 0;
+  return dap_chain_node_states_info_compare((dap_chain_node_states_info_t *)a_first->data,
+                                            (dap_chain_node_states_info_t *)a_second->data);
 }
 
 /**
@@ -626,22 +659,23 @@ dap_list_t *dap_chain_node_get_states_list_sort(dap_chain_net_t *a_net, dap_chai
     size_t l_node_count = 0;
     dap_global_db_obj_t *l_objs = dap_global_db_get_all_sync(a_net->pub.gdb_nodes, &l_node_count);
     if (!l_node_count || !l_objs) {        
-        log_it(L_ERROR, "Node list in net %s is empty", a_net->pub.name);
+        log_it(L_DEBUG, "Node list in net %s is empty", a_net->pub.name);
         return NULL;
     }
     char *l_gdb_group = dap_strdup_printf("%s%s", a_net->pub.gdb_groups_prefix, s_states_group);
     dap_list_t *l_ret = NULL;
     for (size_t i = 0; i < l_node_count; ++i) {
-        if (!l_objs[i].value) {
-            log_it(L_ERROR, "Invalid record, key %s", l_objs[i].key);
+        if (!dap_chain_node_info_record_valid(l_objs[i].value, l_objs[i].value_len)) {
+            log_it(L_ERROR, "Invalid or malformed node record, key %s", l_objs[i].key);
             continue;
         }
+        dap_chain_node_info_t *l_record = (dap_chain_node_info_t *)l_objs[i].value;
         bool l_ignored = false;
         for(size_t j = 0; !l_ignored && j < a_ignored_count; ++j) {
-            l_ignored = a_ignored[j].uint64 == ((dap_chain_node_info_t*)(l_objs + i)->value)->address.uint64;
+            l_ignored = a_ignored[j].uint64 == l_record->address.uint64;
         }
         if (l_ignored) {
-            debug_if(s_debug_more, L_DEBUG, "Link to "NODE_ADDR_FP_STR" ignored", NODE_ADDR_FP_ARGS_S(((dap_chain_node_info_t*)(l_objs + i)->value)->address));
+            debug_if(s_debug_more, L_DEBUG, "Link to "NODE_ADDR_FP_STR" ignored", NODE_ADDR_FP_ARGS_S(l_record->address));
             continue;
         }
         dap_chain_node_states_info_t *l_item = DAP_NEW_Z(dap_chain_node_states_info_t);
@@ -649,9 +683,9 @@ dap_list_t *dap_chain_node_get_states_list_sort(dap_chain_net_t *a_net, dap_chai
             log_it(L_ERROR, "%s", c_error_memory_alloc);
             break;
         }
-        l_item->link_info.node_addr.uint64 = ((dap_chain_node_info_t*)(l_objs + i)->value)->address.uint64;
-        l_item->link_info.uplink_port = ((dap_chain_node_info_t*)(l_objs + i)->value)->ext_port;
-        dap_strncpy(l_item->link_info.uplink_addr, ((dap_chain_node_info_t*)(l_objs + i)->value)->ext_host, sizeof(l_item->link_info.uplink_addr) - 1);
+        l_item->link_info.node_addr.uint64 = l_record->address.uint64;
+        l_item->link_info.uplink_port = l_record->ext_port;
+        dap_strncpy(l_item->link_info.uplink_addr, l_record->ext_host, sizeof(l_item->link_info.uplink_addr) - 1);
 
         dap_nanotime_t l_state_timestamp = 0;
         size_t l_data_size = 0;
@@ -661,20 +695,46 @@ dap_list_t *dap_chain_node_get_states_list_sort(dap_chain_net_t *a_net, dap_chai
             debug_if(s_debug_more, L_DEBUG, "Can't find state about %s node, apply low priority", l_objs[i].key);
             l_item->downlinks_count = (uint32_t)(-1);
         } else {
-            if ( (l_data_size - sizeof(dap_chain_node_net_states_info_t)) % sizeof(dap_chain_node_addr_t) ) {
-                if ( (l_data_size - sizeof(dap_chain_node_net_states_info_v1_t)) % sizeof(dap_chain_node_addr_t) ) {
-                    log_it(L_ERROR, "Irrelevant size of node %s info, ignore it", l_objs[i].key);
+            bool l_is_current = l_data_size >= sizeof(dap_chain_node_net_states_info_t)
+                    && !((l_data_size - sizeof(dap_chain_node_net_states_info_t))
+                        % sizeof(dap_chain_node_addr_t));
+            bool l_is_v1 = !l_is_current
+                    && l_data_size >= sizeof(dap_chain_node_net_states_info_v1_t)
+                    && !((l_data_size - sizeof(dap_chain_node_net_states_info_v1_t))
+                        % sizeof(dap_chain_node_addr_t));
+            if (!l_is_current && !l_is_v1) {
+                log_it(L_ERROR, "Irrelevant size of node %s info, ignore it", l_objs[i].key);
+                DAP_DEL_MULTY(l_node_info_data, l_item);
+                continue;
+            }
+            if (l_is_current) {
+                l_node_info = (dap_chain_node_net_states_info_t*)l_node_info_data;
+            } else {
+                dap_chain_node_net_states_info_v1_t *l_info_old =
+                        (dap_chain_node_net_states_info_v1_t*)l_node_info_data;
+                size_t l_actual_links = (l_data_size - sizeof(*l_info_old))
+                        / sizeof(dap_chain_node_addr_t);
+                size_t l_declared_links = (size_t)l_info_old->uplinks_count
+                        + (size_t)l_info_old->downlinks_count;
+                if (l_declared_links > l_actual_links) {
+                    log_it(L_ERROR, "Node %s states info declares %zu links but carries %zu, ignore it",
+                           l_objs[i].key, l_declared_links, l_actual_links);
                     DAP_DEL_MULTY(l_node_info_data, l_item);
                     continue;
                 }
-                dap_chain_node_net_states_info_v1_t *l_info_old = (dap_chain_node_net_states_info_v1_t*)l_node_info_data;
-                l_node_info = DAP_NEW_Z_SIZE( dap_chain_node_net_states_info_t, sizeof(dap_chain_node_net_states_info_t) 
-                                            + (l_info_old->uplinks_count + l_info_old->downlinks_count) * sizeof(dap_chain_node_addr_t) );
+                l_node_info = DAP_NEW_Z_SIZE(dap_chain_node_net_states_info_t,
+                        sizeof(dap_chain_node_net_states_info_t)
+                        + l_declared_links * sizeof(dap_chain_node_addr_t));
+                if (!l_node_info) {
+                    log_it(L_CRITICAL, "%s", c_error_memory_alloc);
+                    DAP_DEL_MULTY(l_node_info_data, l_item);
+                    continue;
+                }
                 l_node_info->version_info = 1;
-                memcpy( (byte_t*)l_node_info + node_info_v1_shift, l_info_old, l_data_size );
+                memcpy((byte_t*)l_node_info + node_info_v1_shift, l_info_old,
+                       sizeof(*l_info_old) + l_declared_links * sizeof(dap_chain_node_addr_t));
                 DAP_DELETE(l_node_info_data);
-            } else
-                l_node_info = (dap_chain_node_net_states_info_t*)l_node_info_data;
+            }
             l_item->role.enums = l_node_info->role.enums;
             l_item->atoms_count = l_node_info->info_v1.atoms_count;
             l_item->events_count = l_node_info->info_v1.events_count;

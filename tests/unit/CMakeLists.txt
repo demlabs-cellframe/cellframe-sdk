@@ -347,8 +347,8 @@ set_tests_properties(esbocs_interval_unit PROPERTIES
     LABELS "unit;esbocs;consensus;regression"
 )
 
-# Consensus-era decision: the single answer every legacy-vs-new rule asks. Pure
-# function, so every branch is pinned without a live consensus chain
+# Consensus-era decision: the single answer every pre-v2-vs-corrected-check rule
+# asks. Pure function, so every branch is pinned without a live consensus chain
 # (see esbocs_era_unit_test.c).
 add_executable(esbocs_era_unit_test
     esbocs_era_unit_test.c
@@ -395,4 +395,55 @@ add_test(NAME esbocs_state_unit COMMAND esbocs_state_unit_test)
 set_tests_properties(esbocs_state_unit PROPERTIES
     TIMEOUT 60
     LABELS "unit;esbocs;consensus;regression"
+)
+
+
+# Universal versioned protocol rule table: table contract, pre-v2-vs-v2 rule
+# activation, scalar fallback and multi-era selection (see protocol_rule_unit_test.c).
+add_executable(protocol_rule_unit_test
+    protocol_rule_unit_test.c
+)
+
+target_include_directories(protocol_rule_unit_test PRIVATE
+    ${CELLFRAME_TEST_INCLUDES}
+)
+
+target_link_libraries(protocol_rule_unit_test
+    dap_test
+    dap_core
+    dap_crypto
+    dap_chain_common
+)
+
+add_test(NAME protocol_rule_unit COMMAND protocol_rule_unit_test)
+
+set_tests_properties(protocol_rule_unit PROPERTIES
+    TIMEOUT 60
+    LABELS "unit;protocol;consensus;regression"
+)
+
+# Node-record validation, snapshot-tip hash match and configured bootstrap host
+# iteration: the pure helpers behind the node-list hardening and snapshot race
+# fix (see node_info_record_unit_test.c).
+add_executable(node_info_record_unit_test
+    node_info_record_unit_test.c
+)
+
+target_include_directories(node_info_record_unit_test PRIVATE
+    ${CELLFRAME_TEST_INCLUDES}
+)
+
+target_link_libraries(node_info_record_unit_test
+    dap_test
+    dap_core
+    dap_crypto
+    dap_io
+    dap_chain_common
+)
+
+add_test(NAME node_info_record_unit COMMAND node_info_record_unit_test)
+
+set_tests_properties(node_info_record_unit PROPERTIES
+    TIMEOUT 60
+    LABELS "unit;node-list;snapshot;regression"
 )

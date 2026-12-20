@@ -49,6 +49,8 @@ typedef struct dap_balancer_link_request {
     dap_chain_net_t *net;
     dap_worker_t *worker;
     uint16_t required_links_count;
+    uint16_t seed_index;      // selected seed in net's seed_nodes_hosts/health arrays
+    bool force_extra;         // root node asks for one extra (prefer non-root) peer even when links_required is met
     dap_balancer_request_info_t *request_info;
     dap_balancer_type_t type;
 } dap_balancer_link_request_t;

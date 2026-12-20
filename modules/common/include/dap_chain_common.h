@@ -93,6 +93,14 @@ DAP_STATIC_INLINE const char *dap_chain_node_role_to_str(dap_chain_node_role_t a
     }
 }
 
+// Root/root_master nodes are the DAG-PoA seed/consensus tier. Ordinary nodes
+// should reach them only as a last resort: they are shared entry points and
+// must not receive a static link from every peer in the network.
+DAP_STATIC_INLINE bool dap_chain_node_role_is_root(dap_chain_node_role_t a_node_role)
+{
+    return a_node_role.enums == NODE_ROLE_ROOT || a_node_role.enums == NODE_ROLE_ROOT_MASTER;
+}
+
 typedef dap_stream_node_addr_t dap_chain_node_addr_t;
 #define dap_chain_node_addr_str_check dap_stream_node_addr_str_check
 #define dap_chain_node_addr_from_str dap_stream_node_addr_from_str

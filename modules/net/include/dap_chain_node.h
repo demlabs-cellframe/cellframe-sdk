@@ -79,6 +79,26 @@ DAP_STATIC_INLINE size_t dap_chain_node_info_get_size(dap_chain_node_info_t *a_n
 {
     return !a_node_info ? 0 : sizeof(dap_chain_node_info_t) + a_node_info->ext_host_len + 1;
 }
+/**
+ * Validate an untrusted node-info record before reading ext_host from it.
+ * Checks the fixed header, that the declared host length fits in the buffer,
+ * and that the host is NUL-terminated at ext_host_len.
+ */
+DAP_STATIC_INLINE bool dap_chain_node_info_record_valid(const void *a_data, size_t a_size)
+{
+    if (!a_data || a_size < sizeof(dap_chain_node_info_t))
+        return false;
+    const dap_chain_node_info_t *l_info = (const dap_chain_node_info_t *)a_data;
+    size_t l_need = sizeof(dap_chain_node_info_t) + (size_t)l_info->ext_host_len + 1;
+    return a_size >= l_need && l_info->ext_host[l_info->ext_host_len] == '\0';
+}
+// Same contract plus exact record size: what dap_chain_node_info_read() stores.
+DAP_STATIC_INLINE bool dap_chain_node_info_record_exact_valid(const void *a_data, size_t a_size)
+{
+    if (!dap_chain_node_info_record_valid(a_data, a_size))
+        return false;
+    return dap_chain_node_info_get_size((dap_chain_node_info_t *)a_data) == a_size;
+}
 dap_chain_node_addr_t * dap_chain_node_alias_find(dap_chain_net_t * l_net,const char *alias);
 bool dap_chain_node_alias_register(dap_chain_net_t *a_net, const char *a_alias, dap_chain_node_addr_t *a_addr);
 bool dap_chain_node_alias_delete(dap_chain_net_t * l_net,const char *alias);
@@ -95,6 +115,11 @@ void dap_chain_node_mempool_process_all(dap_chain_t *a_chain, bool a_force);
 bool dap_chain_node_mempool_autoproc_init();
 inline static void dap_chain_node_mempool_autoproc_deinit() {}
 dap_list_t *dap_chain_node_get_states_list_sort(dap_chain_net_t *a_net, dap_chain_node_addr_t *a_ignored, size_t a_ignored_count);
+// Peer ranking used by balancer/local link selection: ordinary nodes are
+// preferred over root/root_master entry points (roots sort last regardless of
+// freshness counters), then newer/more complete/less loaded peers win.
+int dap_chain_node_states_info_compare(const dap_chain_node_states_info_t *a_first,
+                                       const dap_chain_node_states_info_t *a_second);
 dap_string_t *dap_chain_node_states_info_read(dap_chain_net_t *a_net, dap_stream_node_addr_t a_addr);
 
 #ifdef __cplusplus

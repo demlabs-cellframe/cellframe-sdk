@@ -2016,8 +2016,10 @@ static int s_cli_blocks(int a_argc, char ** a_argv, void **a_str_reply, int a_ve
                 json_object* json_obj_out = json_object_new_object();
                 dap_cli_cmd_reply_add(a_json_arr_reply, json_obj_out);
                 bool l_status = dap_chain_esbocs_get_autocollect_status(l_net->pub.id);
-                char *l_val = dap_strdup_printf("for network %s is %s\n", l_net->pub.name,
-                                                l_status ? "active" : "inactive cause of the network config or consensus starting problems");
+                const char *l_reason = dap_chain_esbocs_get_autocollect_status_reason(l_net->pub.id);
+                char *l_val = l_status
+                        ? dap_strdup_printf("for network %s is active\n", l_net->pub.name)
+                        : dap_strdup_printf("for network %s is inactive: %s\n", l_net->pub.name, l_reason);
                 json_object_object_add(json_obj_out, a_version == 1 ? "Autocollect status" : "autocollect_status", json_object_new_string(l_val));
                 DAP_DELETE(l_val);
                 if (!l_status)
@@ -5440,19 +5442,16 @@ static bool s_callback_calc_reward(dap_chain_t *a_chain, dap_hash_fast_t *a_bloc
     dap_time_t l_cur_time = dap_max(l_block->hdr.ts_created, DAP_REWARD_INIT_TIMESTAMP);
     if ( l_block_time > l_cur_time ) {
         dap_time_t l_time_diff = l_block_time - l_cur_time;
-        // The cap is one of the new rules: it binds only once the net's consensus
-        // era says so. Until then (and for every network that has not adopted a
-        // version decree) the historical uncapped rule applies, which is what the
-        // claims already in the chain expect. The release date stays as the fallback
-        // boundary for nets that run the strict rules without a decree -- but not
-        // on a net that runs the legacy era ([esbocs] legacy_5_7_mode): its 5.7
-        // peers never cap, and their reward claims after 2026-09-24 were accepted
-        // uncapped. Capping here makes this replay reject them (sum ins != outs)
-        // and forks the ledger.
-        bool l_cap = dap_chain_net_consensus_version(l_net) >= 2
-                ? dap_chain_net_new_rules_in_force(l_net, l_claimed_num)
-                : (l_block_time >= DAP_REWARD_TIMEDIFF_CAP_SINCE
-                   && !dap_chain_net_legacy_5_7_mode(l_net));
+        // The cap is one of the corrected checks: it binds once the net's
+        // consensus version 2+ era is in force. Before that (including a chain
+        // that has not adopted a version decree) the historical uncapped rule
+        // applies, which is what the claims already in the chain and the 5.7
+        // peers expect. The release date stays as the lower historical bound for
+        // networks without ESBOCS versioning (and for any historical blocks).
+        bool l_cap = dap_chain_protocol_reward_time_cap_applies(
+                dap_chain_net_protocol_rule_in_force_at(l_net,
+                    DAP_CHAIN_RULE_REWARD_TIME_CAP, l_claimed_num),
+                l_block_time, DAP_REWARD_TIMEDIFF_CAP_SINCE);
         if (l_cap) {
             dap_time_t l_time_diff_cap = s_block_timediff_unit_size * DAP_REWARD_TIMEDIFF_CAP_UNITS;
             if ( l_time_diff > l_time_diff_cap )
