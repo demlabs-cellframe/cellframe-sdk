@@ -89,6 +89,7 @@ static inline void s_cell_load_hint_clear(void)
 #include "dap_strfuncs.h"
 #include "dap_file_utils.h"
 #ifdef DAP_OS_WINDOWS
+#include <windows.h>
 #include <winternl.h>
 #include <sys/stat.h> // fstat/S_ISREG for the cell file identity check
 #else
@@ -102,7 +103,83 @@ static inline void s_cell_load_hint_clear(void)
 #define DAP_CHAIN_CELL_FILE_SIGNATURE 0xfa340bef153eba48
 #define DAP_CHAIN_CELL_FILE_TYPE_RAW 0
 #define DAP_CHAIN_CELL_FILE_TYPE_COMPRESSED 1
-#define DAP_MAPPED_VOLUME_LIMIT ( 1 << 28 ) // 256 MB for now, may be should be configurable?
+// Chain-cell mmap window sizes. The loader maps one window (a "volume") at a
+// time and the lazy body reader maps its own grid windows; both used to be
+// hard-coded (256 MiB loader volume, 64 MiB lazy-read grid). On small hosts
+// (<= 4 GiB RAM) those mappings are much larger than the address-space and
+// memory budget allows, so the automatic default there is 32 MiB for both.
+// Operators can override the size in cellframe-node.cfg: [ledger]
+// mapped_window_mb=<MiB>, power of two, 32..1024.
+#define DAP_CELL_MAPPED_WINDOW_DEFAULT_HIGH ( 256u << 20 ) // 256 MiB
+#define DAP_CELL_MAPPED_WINDOW_DEFAULT_LOW  (  32u << 20 ) // 32 MiB on <= 4 GiB RAM
+#define DAP_CELL_READ_WINDOW_DEFAULT_HIGH   (  64u << 20 ) // 64 MiB
+#define DAP_CELL_READ_WINDOW_DEFAULT_LOW    (  32u << 20 ) // 32 MiB on <= 4 GiB RAM
+#define DAP_CELL_LOW_MEMORY_LIMIT           (   4ULL << 30 ) // 4 GiB
+
+static size_t s_mapped_volume_limit;
+static size_t s_cell_read_window_size;
+
+static uint64_t s_cell_total_ram_bytes(void)
+{
+#ifdef DAP_OS_WINDOWS
+    MEMORYSTATUSEX l_mem = { .dwLength = sizeof(l_mem) };
+    if ( GlobalMemoryStatusEx(&l_mem) )
+        return l_mem.ullTotalPhys;
+#else
+#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+    long l_pages = sysconf(_SC_PHYS_PAGES);
+    long l_page_size = sysconf(_SC_PAGESIZE);
+    if ( l_pages > 0 && l_page_size > 0 )
+        return (uint64_t)l_pages * (uint64_t)l_page_size;
+#endif
+#endif
+    return 0;
+}
+
+static bool s_cell_is_power_of_two(size_t a_value)
+{
+    return a_value && !(a_value & (a_value - 1));
+}
+
+static void s_cell_window_limits_setup(void)
+{
+    if ( s_mapped_volume_limit )
+        return;
+    uint64_t l_ram = s_cell_total_ram_bytes();
+    bool l_low_mem = l_ram && l_ram <= DAP_CELL_LOW_MEMORY_LIMIT;
+    // A loader volume must hold the largest atom plus the page offset of the
+    // atom start; otherwise a single large block cannot be mapped in full.
+    size_t l_min_window = 1;
+    while ( l_min_window < (size_t)DAP_CHAIN_ATOM_MAX_SIZE + 4096 )
+        l_min_window <<= 1;
+    size_t l_vol = l_low_mem ? DAP_CELL_MAPPED_WINDOW_DEFAULT_LOW : DAP_CELL_MAPPED_WINDOW_DEFAULT_HIGH;
+    size_t l_read = l_low_mem ? DAP_CELL_READ_WINDOW_DEFAULT_LOW : DAP_CELL_READ_WINDOW_DEFAULT_HIGH;
+    bool l_cfg_used = false;
+    uint64_t l_cfg_mb = g_config
+            ? dap_config_get_item_uint64_default(g_config, "ledger", "mapped_window_mb", 0) : 0;
+    if ( l_cfg_mb ) {
+        uint64_t l_cfg = l_cfg_mb << 20;
+        if ( l_cfg_mb > 1024 || l_cfg > SIZE_MAX || !s_cell_is_power_of_two((size_t)l_cfg)
+                || (size_t)l_cfg < l_min_window ) {
+            log_it(L_WARNING, "ledger:mapped_window_mb=%" DAP_UINT64_FORMAT_U
+                   " is invalid (power of two required, %zu..1024 MiB); using automatic window size",
+                   l_cfg_mb, l_min_window >> 20);
+        } else {
+            l_vol = l_read = (size_t)l_cfg;
+            l_cfg_used = true;
+        }
+    }
+    if ( l_vol < l_min_window )
+        l_vol = l_min_window;
+    if ( l_read < l_min_window )
+        l_read = l_min_window;
+    s_cell_read_window_size = l_read;
+    s_mapped_volume_limit = l_vol;
+    log_it(L_INFO, "Chain cell mmap window: volume %zu MiB, lazy read %zu MiB (%s, RAM %" DAP_UINT64_FORMAT_U " MiB)",
+           l_vol >> 20, l_read >> 20,
+           l_cfg_used ? "configured" : l_low_mem ? "low-memory auto" : "default",
+           l_ram >> 20);
+}
 /**
   * @struct dap_chain_cell_file_header
   */
@@ -188,6 +265,7 @@ static bool s_debug_more = false;
 int dap_chain_cell_init(void)
 {
     s_debug_more = dap_config_get_item_bool_default(g_config, "chain", "debug_more", false);
+    s_cell_window_limits_setup();
 #ifdef DAP_OS_WINDOWS
     if ( dap_config_get_item_bool_default(g_config, "ledger", "mapped", true) ) {
         HMODULE ntdll = GetModuleHandle("ntdll.dll");
@@ -234,6 +312,7 @@ DAP_STATIC_INLINE int s_cell_file_write_header(dap_chain_cell_t *a_cell)
 }
 
 DAP_STATIC_INLINE int s_cell_map_new_volume(dap_chain_cell_t *a_cell, size_t a_fpos, bool a_load) {
+    s_cell_window_limits_setup();
 #ifdef DAP_OS_WINDOWS
     HANDLE hSection = NULL;
     if ( !a_fpos ) {
@@ -253,7 +332,7 @@ DAP_STATIC_INLINE int s_cell_map_new_volume(dap_chain_cell_t *a_cell, size_t a_f
         a_cell->map_range_bounds = dap_list_append(a_cell->map_range_bounds, hSection);
     }
 #endif
-    size_t  l_map_size      = dap_page_roundup(DAP_MAPPED_VOLUME_LIMIT),
+    size_t  l_map_size      = dap_page_roundup(s_mapped_volume_limit),
 #ifdef DAP_OS_WINDOWS
             l_volume_start  = a_fpos ? dap_64k_rounddown(a_fpos)    : 0,
 #else               
@@ -291,14 +370,14 @@ DAP_STATIC_INLINE int s_cell_map_new_volume(dap_chain_cell_t *a_cell, size_t a_f
     a_cell->map_range_bounds = dap_list_append(a_cell->map_range_bounds, a_cell->map_end = a_cell->map + l_map_size);
 #ifndef DAP_OS_WINDOWS
     // The volume's FILE position, kept beside its mapping: volumes are opened at
-    // dap_page_rounddown(current position) while an atom straddles the 256 MB
+    // dap_page_rounddown(current position) while an atom straddles the window
     // boundary, so consecutive mappings OVERLAP in the file and a volume's file
     // start cannot be derived from the pointer list by summing lengths. Consumers
     // that map file offsets to volume bytes (dap_chain_cell_volume_view,
     // dap_chain_cell_volumes_trim_upto) read this third element of the triple.
     // dap_list_append() silently drops a NULL datum, and the first volume
     // starts at file offset 0: storing the offset as a plain pointer lost that
-    // triple, so a range in the first 256 MB never matched volume_view and every
+    // triple, so a range in the first window never matched volume_view and every
     // body there was copied instead of served in place. The +1 keeps a zero
     // start representable; the readers subtract it back.
     a_cell->map_range_bounds = dap_list_append(a_cell->map_range_bounds,
@@ -347,14 +426,16 @@ int dap_chain_cell_map_window_force(dap_chain_cell_t *a_cell, size_t a_file_pos)
 // one being switched to), leaving the mapping and every pointer into it valid.
 static void s_cell_read_win_advise_others(dap_chain_cell_t *a_cell, const void *a_keep);
 
-#define DAP_CELL_READ_WINDOW (64u << 20)
-// Windows start on a fixed 64 MB grid and carry up to one maximum atom of extra
-// coverage, so random body lookups (previous-tx peek, tx_history, wallet pass)
-// reuse the same grid slot instead of creating a new mapping at every offset.
-// Previously a 20 h wallet/tx_history pass created 34k windows and walked/advised
-// all of them on every access, stalling lazy reads for hours behind read_map_mutex.
+// Windows start on a fixed power-of-two grid (configured/auto size) and carry up
+// to one maximum atom of extra coverage, so random body lookups (previous-tx
+// peek, tx_history, wallet pass) reuse the same grid slot instead of creating a
+// new mapping at every offset. Previously a 20 h wallet/tx_history pass created
+// 34k windows and walked/advised all of them on every access, stalling lazy
+// reads for hours behind read_map_mutex.
 static int s_cell_read_map_window(dap_chain_cell_t *a_cell, size_t a_fpos)
 {
+    s_cell_window_limits_setup();
+    size_t l_window = s_cell_read_window_size;
     // A private read-only descriptor: the shared file_storage stream is seeked
     // and written by the loader/append path, so touching it here would race with
     // the loader (and its ftello would report the loader's position, not ours).
@@ -370,7 +451,7 @@ static int s_cell_read_map_window(dap_chain_cell_t *a_cell, size_t a_fpos)
     if (fstat(a_cell->read_fd, &l_st) || l_st.st_size <= 0)
         return -1;
     size_t l_file_size = (size_t)l_st.st_size;
-    size_t l_start = a_fpos & ~((size_t)DAP_CELL_READ_WINDOW - 1);
+    size_t l_start = a_fpos & ~(l_window - 1);
     if (l_start >= l_file_size)
         return -1;
     dap_chain_cell_read_win_t *l_existing = NULL;
@@ -381,7 +462,7 @@ static int s_cell_read_map_window(dap_chain_cell_t *a_cell, size_t a_fpos)
         a_cell->read_map_size = l_existing->len;
         return 0;
     }
-    size_t l_need = (size_t)DAP_CELL_READ_WINDOW + (size_t)DAP_CHAIN_ATOM_MAX_SIZE;
+    size_t l_need = l_window + (size_t)DAP_CHAIN_ATOM_MAX_SIZE;
     size_t l_len = l_file_size - l_start;
     if (l_len > l_need)
         l_len = l_need;
@@ -430,7 +511,8 @@ static const uint8_t *s_cell_read_win_lookup(dap_chain_cell_t *a_cell, size_t a_
     if (a_cell->read_map && a_file_offset >= a_cell->read_map_start &&
             a_file_offset + a_size <= a_cell->read_map_start + a_cell->read_map_size)
         return (const uint8_t *)a_cell->read_map + (a_file_offset - a_cell->read_map_start);
-    size_t l_key = a_file_offset & ~((size_t)DAP_CELL_READ_WINDOW - 1);
+    s_cell_window_limits_setup();
+    size_t l_key = a_file_offset & ~(s_cell_read_window_size - 1);
     dap_chain_cell_read_win_t *l_w = NULL;
     HASH_FIND(hh, a_cell->read_windows_hash, &l_key, sizeof(l_key), l_w);
     if (!l_w || a_file_offset < l_w->file_start ||
@@ -593,7 +675,8 @@ const uint8_t *dap_chain_cell_last_atom_view(dap_chain_cell_t *a_cell, size_t a_
 }
 
 /* Loader volumes and residency.
- * The mapped loader maps a 256 MB volume per window and never unmaps the older
+ * The mapped loader maps one configured/auto-sized volume per window (256 MiB
+ * default, 32 MiB on <=4 GiB hosts) and never unmaps the older
  * ones (map_range_bounds keeps every base/end pair for the cell's lifetime), so
  * a full scan of a 20 GB cell file leaves ~78 windows mapped. Mapping is cheap;
  * what costs RAM is that every atom of every block was touched during the scan,
@@ -614,7 +697,7 @@ const uint8_t *dap_chain_cell_last_atom_view(dap_chain_cell_t *a_cell, size_t a_
 // Core of the residency sweep. a_keep_ptr: the volume holding this address is
 // skipped (a caller walking that range is about to touch it again). a_upto: only
 // pages below this absolute file position are advised away (0 = the whole
-// mapping); the loader maps a full 256 MB volume even for a shorter file, and a
+// mapping); the loader maps a full volume window even for a shorter file, and a
 // page past EOF must never be dropped - touching it afterwards is a SIGBUS.
 static void s_cell_volumes_trim_common(dap_chain_cell_t *a_cell, const void *a_keep_ptr, size_t a_upto)
 {
@@ -661,7 +744,7 @@ void dap_chain_cell_volumes_trim(dap_chain_cell_t *a_cell, const void *a_keep_pt
 }
 
 // Same sweep, bounded by the file's end: used right after a load pass, where the
-// mappings may extend past EOF (the loader rounds the volume up to 256 MB).
+// mappings may extend past EOF (the loader maps the full window size).
 void dap_chain_cell_volumes_trim_upto(dap_chain_cell_t *a_cell, size_t a_upto)
 {
     s_cell_volumes_trim_common(a_cell, NULL, a_upto);
@@ -1113,7 +1196,7 @@ int dap_chain_cell_load(dap_chain_t *a_chain, dap_chain_cell_t *a_cell)
     // Dropping the pages here is what keeps a 20 GB scan from leaving ~9 GB of
     // cell mappings in RSS until the process dies (measured on cf-mm-0: 152
     // volumes / 8.68 GB). This runs AFTER the truncation above on purpose: the
-    // loader maps a full 256 MB volume even for a shorter file, so a page of the
+    // loader maps a full window even for a shorter file, so a page of the
     // last volume can lie past EOF - advising it away and then touching it would
     // SIGBUS, while pages below the final file size always re-fault from the file
     // (bodies and datums taken during the scan stay valid; only residency is
@@ -1185,7 +1268,8 @@ static int s_cell_file_atom_add(dap_chain_cell_t *a_cell, dap_chain_atom_ptr_t a
 #ifdef DAP_OS_DARWIN
     fflush(a_cell->file_storage);
     if (a_cell->chain->is_mapped) {
-        if ( MAP_FAILED == (a_cell->map = mmap(a_cell->map, dap_page_roundup(DAP_MAPPED_VOLUME_LIMIT), PROT_READ,
+        s_cell_window_limits_setup();
+        if ( MAP_FAILED == (a_cell->map = mmap(a_cell->map, dap_page_roundup(s_mapped_volume_limit), PROT_READ,
                                             MAP_PRIVATE|MAP_FIXED, fileno(a_cell->file_storage), a_cell->cur_vol_start)) ) {
             log_it(L_ERROR, "Chain cell \"%s\" 0x%016"DAP_UINT64_FORMAT_X" cannot be remapped, errno %d",
                             a_cell->file_storage_path, a_cell->id.uint64, errno);

@@ -33,7 +33,7 @@
 // is closed (a body pointer handed out earlier must stay valid).
 typedef struct dap_chain_cell_read_win {
     void *ptr;             // mapping base
-    size_t file_start;     // absolute file offset the window starts at (64 MB grid)
+    size_t file_start;     // absolute file offset the window starts at (grid = configured/auto read window)
     size_t len;            // mapped length, page rounded
     UT_hash_handle hh;     // lookup index keyed by file_start
 } dap_chain_cell_read_win_t;
@@ -134,7 +134,7 @@ const uint8_t *dap_chain_cell_load_hint_view(size_t a_file_offset, size_t a_size
 // the rest of the run. Called by whole-chain walks and after a load pass.
 void dap_chain_cell_volumes_trim(dap_chain_cell_t *a_cell, const void *a_keep_ptr);
 // Bounded variant: only pages below a_upto (an absolute file position) are
-// advised away. The loader rounds its volume up to the full 256 MB, so a
+// advised away. The loader maps the full configured/auto vol window, so a
 // mapping can extend past EOF; dropping such a page and then touching it is a
 // SIGBUS, while pages below the file size always re-fault from the file.
 void dap_chain_cell_volumes_trim_upto(dap_chain_cell_t *a_cell, size_t a_upto);
