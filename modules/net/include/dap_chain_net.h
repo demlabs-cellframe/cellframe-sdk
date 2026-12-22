@@ -129,6 +129,10 @@ typedef bool (dap_chain_datum_filter_func_t)(dap_chain_datum_t *a_datum, dap_cha
 
 int dap_chain_net_init(void);
 void dap_chain_net_deinit(void);
+/* Optional directory with per-network overlays named <net>.cfg. Applied after
+ * the base network config is opened and before the network role is parsed.
+ * Pass NULL or an empty string to disable overlays. */
+void dap_chain_net_set_config_overlay_dir(const char *a_dir);
 #ifdef DAP_LEDGER_TEST
 int dap_chain_net_test_init();
 // Test-only counterpart to the mempool cluster registration

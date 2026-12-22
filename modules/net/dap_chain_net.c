@@ -331,6 +331,15 @@ _Static_assert(offsetof(dap_chain_net_t, pvt) % _Alignof(uint64_t) == 0,
 
 static dap_chain_net_t *s_nets_by_name = NULL, *s_nets_by_id = NULL;
 static size_t s_node_list_ttl = 3600 * 2;
+static char s_net_config_overlay_dir[MAX_PATH + 1] = { '\0' };
+
+void dap_chain_net_set_config_overlay_dir(const char *a_dir)
+{
+    if (a_dir && *a_dir)
+        dap_strncpy(s_net_config_overlay_dir, a_dir, sizeof(s_net_config_overlay_dir));
+    else
+        s_net_config_overlay_dir[0] = '\0';
+}
 
 static const char *c_net_states[] = {
     [NET_STATE_LOADING]             = "NET_STATE_LOADING",
@@ -1249,6 +1258,9 @@ static void s_set_reply_text_node_status_json(dap_chain_net_t *a_net, json_objec
         return;
     json_object *l_jobj_net_name  = json_object_new_string(a_net->pub.name);
     json_object_object_add(a_json_out, "net", l_jobj_net_name);
+    const char *l_role_str = dap_chain_node_role_to_str(dap_chain_net_get_role(a_net));
+    if (l_role_str)
+        json_object_object_add(a_json_out, "node_role", json_object_new_string(l_role_str));
     dap_chain_node_addr_t l_cur_node_addr = { 0 };
     l_cur_node_addr.uint64 = dap_chain_net_get_cur_addr_int(a_net);
     json_object *l_jobj_cur_node_addr;
@@ -2412,6 +2424,19 @@ int s_net_init(const char *a_net_name, const char *a_path, uint16_t a_acl_idx)
     dap_config_t *l_cfg = dap_config_open(a_path);
     if (!l_cfg)
         return log_it(L_ERROR,"Can't open default network config %s", a_path), -1;
+
+    if (s_net_config_overlay_dir[0]) {
+        char l_overlay_path[MAX_PATH + 1] = { '\0' };
+        int l_overlay_len = snprintf(l_overlay_path, sizeof(l_overlay_path), "%s/%s.cfg",
+                                     s_net_config_overlay_dir, a_net_name);
+        if (l_overlay_len > 0 && l_overlay_len < (int)sizeof(l_overlay_path) &&
+                dap_file_test(l_overlay_path)) {
+            if (dap_config_load_overlay(l_cfg, l_overlay_path) == 0)
+                log_it(L_NOTICE, "Applied network config overlay for \"%s\": %s", a_net_name, l_overlay_path);
+            else
+                log_it(L_WARNING, "Can't apply network config overlay: %s", l_overlay_path);
+        }
+    }
 
     dap_chain_net_t *l_net = s_net_new(a_net_name, l_cfg);
     if ( !l_net )
