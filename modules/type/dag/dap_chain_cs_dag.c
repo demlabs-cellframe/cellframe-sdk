@@ -1240,6 +1240,11 @@ static int64_t s_dag_restore_index(dap_chain_t *a_chain, uint64_t *a_resume_offs
                (void *)l_cell->map, (void *)l_cell->map_end, (uint64_t)l_cell->cur_vol_start);
         return -5;
     }
+    if (l_read < l_count)
+        log_it(L_WARNING, "DAG index: replay stopped early at record %" DAP_UINT64_FORMAT_U " of %"
+               DAP_UINT64_FORMAT_U " (%s, %" DAP_UINT64_FORMAT_U " records read); the rest of the cell will be "
+               "scanned from the resume offset",
+               l_stop_at, l_count, l_why, l_read);
     // Only the header-count records were validated; anything appended after the
     // last header flush (a crash window) is not covered by the replay. Trim it so
     // the loader's tail does not append duplicate records for the same events.

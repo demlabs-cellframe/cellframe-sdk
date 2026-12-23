@@ -289,6 +289,11 @@ int dap_chain_cell_init(void)
 
 #ifndef DAP_OS_WINDOWS
 DAP_STATIC_INLINE void s_cell_reclaim_cur_volume(dap_chain_cell_t *a_cell) {
+    // Nothing to reclaim before the first volume is mapped, and a failed map
+    // must leave the cell's state intact. Calling madvise() on an unset or
+    // invalid pointer only produced a misleading "errno 22" line.
+    if (!a_cell || !a_cell->map || a_cell->map == MAP_FAILED || a_cell->map_end <= a_cell->map)
+        return;
     if (
 #ifdef MADV_PAGEOUT
     //madvise(a_cell->map, (size_t)(a_cell->map_end - a_cell->map), MADV_PAGEOUT) &&
@@ -297,6 +302,46 @@ DAP_STATIC_INLINE void s_cell_reclaim_cur_volume(dap_chain_cell_t *a_cell) {
         log_it(L_ERROR, "Unable to reclaim the previous volume, errno %d: \"%s\"", errno, dap_strerror(errno));
 }
 #endif
+
+// Mapped loading keeps every loader volume mapped for the cell's lifetime: the
+// DAG event cache, the block cache and the ledger hold raw pointers into them.
+// The total virtual address space a cell eventually consumes is therefore about
+// its own size, and on a 32-bit process (~3 GiB of user VA) a multi-gigabyte
+// cell can never be loaded that way. This helper reserves the estimated amount
+// up front (PROT_NONE anonymous chunks, no memory committed) to report the
+// problem at startup instead of failing in the middle of the index replay.
+// Returns 0 when the estimate fits, -1 otherwise.
+static int s_cell_probe_mapped_va(size_t a_need)
+{
+#ifdef DAP_OS_WINDOWS
+    (void)a_need;
+    return 0;
+#else
+    if (!a_need)
+        return 0;
+    s_cell_window_limits_setup();
+    size_t l_chunk = s_mapped_volume_limit ? s_mapped_volume_limit : (32u << 20);
+    size_t l_n = (a_need + l_chunk - 1) / l_chunk;
+    void **l_ptrs = l_n ? DAP_NEW_Z_SIZE(void *, l_n * sizeof(void *)) : NULL;
+    if (!l_ptrs)
+        return 0;   // cannot even allocate the probe list: let the loader try
+    size_t l_ok = 0;
+    int l_ret = 0;
+    for (; l_ok < l_n; ++l_ok) {
+        void *l_map = mmap(NULL, l_chunk, PROT_NONE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (l_map == MAP_FAILED) {
+            l_ret = -1;
+            break;
+        }
+        l_ptrs[l_ok] = l_map;
+    }
+    for (size_t i = 0; i < l_ok; ++i)
+        munmap(l_ptrs[i], l_chunk);
+    DAP_DELETE(l_ptrs);
+    return l_ret;
+#endif
+}
 
 DAP_STATIC_INLINE int s_cell_file_write_header(dap_chain_cell_t *a_cell)
 {
@@ -341,25 +386,40 @@ DAP_STATIC_INLINE int s_cell_map_new_volume(dap_chain_cell_t *a_cell, size_t a_f
             l_offset        = a_fpos - l_volume_start;
 #ifdef DAP_OS_WINDOWS
     hSection = (HANDLE)a_cell->map_range_bounds->data;
-    a_cell->map = NULL;
+    // Keep the previous mapping on failure: the view is mapped into a local
+    // first and only published to the cell once the call succeeded.
+    void *l_map = NULL;
     int err = 0;
     LARGE_INTEGER Offset = {
         .QuadPart = l_volume_start
     };
-    err = pfnNtMapViewOfSection(hSection, GetCurrentProcess(), (HANDLE)&a_cell->map, 0, 0, 
+    err = pfnNtMapViewOfSection(hSection, GetCurrentProcess(), (HANDLE)&l_map, 0, 0, 
                                 &Offset, &l_map_size, ViewUnmap, MEM_RESERVE, PAGE_READONLY);
     if ( !NT_SUCCESS(err) )
         // NTSTATUS is a LONG (int) here, so "%lx" mismatched its type and the CI
         // MinGW job failed the file with -Werror=format. Print it as unsigned.
         return NtClose(hSection), log_it(L_ERROR, "NtMapViewOfSection() failed, status %08X",
                                          (unsigned)err), -1;
+    a_cell->map = l_map;
 #else
     if (a_load)
         s_cell_reclaim_cur_volume(a_cell);
-    if (( a_cell->map = mmap(NULL, l_map_size, PROT_READ, MAP_PRIVATE,
-                             fileno(a_cell->file_storage), l_volume_start) ) == MAP_FAILED )
-        return log_it(L_ERROR, "Chain cell \"%s\" 0x%016"DAP_UINT64_FORMAT_X" cannot be mapped, errno %d",
-                                a_cell->file_storage_path, a_cell->id.uint64, errno), -1;
+    // Map into a local first: a failed mmap must not overwrite the cell's
+    // current volume with MAP_FAILED. Leaving MAP_FAILED in a_cell->map made
+    // every later reader (the fast-path check in dap_chain_cell_map_window,
+    // s_cell_reclaim_cur_volume's madvise) work with a bogus pointer, turning
+    // "out of address space" into a confusing errno 22 and a bogus
+    // "bad atom size" (code -4) instead of a clean mapping error.
+    void *l_map = mmap(NULL, l_map_size, PROT_READ, MAP_PRIVATE,
+                       fileno(a_cell->file_storage), l_volume_start);
+    if ( l_map == MAP_FAILED )
+        return log_it(L_ERROR, "Chain cell \"%s\" 0x%016"DAP_UINT64_FORMAT_X" cannot be mapped at offset %zu "
+                       "(window %zu MiB), errno %d: \"%s\"%s",
+                       a_cell->file_storage_path, a_cell->id.uint64, l_volume_start, l_map_size >> 20,
+                       errno, dap_strerror(errno),
+                       sizeof(void *) < 8 ? " - in mapped mode every window stays mapped, so the whole cell file "
+                       "has to fit into the 32-bit address space" : ""), -1;
+    a_cell->map = l_map;
 #ifdef DAP_OS_DARWIN
     a_cell->cur_vol_start = l_volume_start;
 #endif
@@ -1014,6 +1074,23 @@ int dap_chain_cell_load(dap_chain_t *a_chain, dap_chain_cell_t *a_cell)
         log_it(L_ERROR, "Too low chain version, backup files");
         return -4;
     }
+    if (a_chain->is_mapped) {
+        // Mapped loading needs about the whole cell size in virtual address
+        // space (every window stays mapped for the cell's lifetime). Check that
+        // up front: on a 32-bit build a multi-gigabyte cell would otherwise fail
+        // minutes into the index replay with an ENOMEM from mmap().
+        size_t l_need = ((uint64_t)l_full_size <= (uint64_t)SIZE_MAX - s_mapped_volume_limit)
+                ? (size_t)l_full_size + s_mapped_volume_limit : SIZE_MAX;
+        if (s_cell_probe_mapped_va(l_need)) {
+            log_it(L_ERROR, "Chain %s: cell file \"%s\" is %" DAP_UINT64_FORMAT_U " bytes; mapped mode keeps every "
+                   "read window mapped, so loading needs about %zu MiB of virtual address space and this process "
+                   "cannot reserve it (32-bit build or too low an address-space limit). The chain cannot be loaded "
+                   "in mapped mode on this host.",
+                   a_chain->name ? a_chain->name : "?", a_cell->file_storage_path, (uint64_t)l_full_size,
+                   l_need >> 20);
+            return DAP_CHAIN_CELL_LOAD_NO_VA;
+        }
+    }
     off_t l_pos = sizeof(l_hdr);
     if (a_chain->is_mapped && l_pos < l_full_size && dap_chain_cell_map_window(a_cell, (size_t)l_pos))
         return -2;
@@ -1032,8 +1109,15 @@ int dap_chain_cell_load(dap_chain_t *a_chain, dap_chain_cell_t *a_cell)
                    "resuming the cell at %" DAP_UINT64_FORMAT_U " (no rescan of covered blocks)",
                    a_chain->name, (long long)l_restored, l_resume);
             l_pos = (off_t)l_resume;
-            if (a_chain->is_mapped && dap_chain_cell_map_window(a_cell, (size_t)l_resume))
+            // Nothing to map when the index covers the whole file: the tail
+            // scan below is skipped and mapping at EOF would point past the
+            // data for nothing.
+            if (a_chain->is_mapped && l_pos < l_full_size
+                    && dap_chain_cell_map_window(a_cell, (size_t)l_resume)) {
+                log_it(L_ERROR, "Chain %s: cannot map cell \"%s\" at the index resume offset %" DAP_UINT64_FORMAT_U,
+                       a_chain->name, a_cell->file_storage_path, l_resume);
                 return DAP_CHAIN_RESTORE_INDEX_FAILED;
+            }
         } else if (l_full_size > l_pos)
             log_it(L_NOTICE, "Chain %s: state index not used (code %lld), scanning the cell",
                    a_chain->name, (long long)l_restored);
@@ -1049,8 +1133,14 @@ int dap_chain_cell_load(dap_chain_t *a_chain, dap_chain_cell_t *a_cell)
             // from the start of the mapping, and genesis binds a header instead
             // of the event. Restore that position here, as the pre-index loader
             // did unconditionally.
-            if (a_chain->is_mapped && dap_chain_cell_map_window(a_cell, (size_t)l_pos))
-                return -2;
+            // Only a cursor inside an already mapped window is set; no volume is
+            // forced at EOF (when the index covers the whole file that mapping
+            // would point past the data and only consume address space; the
+            // append path maps a window itself when the next atom needs one).
+            if (a_chain->is_mapped && a_cell->map
+                    && l_pos >= (off_t)a_cell->cur_vol_start
+                    && (size_t)(l_pos - (off_t)a_cell->cur_vol_start) < (size_t)(a_cell->map_end - a_cell->map))
+                a_cell->map_pos = a_cell->map + (l_pos - (off_t)a_cell->cur_vol_start);
             a_chain->load_progress = 100;
             return 0;
         }
@@ -1066,7 +1156,7 @@ int dap_chain_cell_load(dap_chain_t *a_chain, dap_chain_cell_t *a_cell)
         for (; l_full_size - l_pos >= (off_t)sizeof(l_el_size); ++q, l_pos += l_el_size + sizeof(l_el_size)) {
             if ((size_t)(a_cell->map_end - a_cell->map_pos) < sizeof(l_el_size)
                     && s_cell_map_new_volume(a_cell, l_pos, true)) {
-                l_ret = -2;
+                l_ret = DAP_CHAIN_CELL_LOAD_NO_VA;
                 break;
             }
             memcpy(&l_el_size, a_cell->map_pos, sizeof(l_el_size));

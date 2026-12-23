@@ -187,6 +187,11 @@ void dap_chain_cell_delete_all(dap_chain_t *a_chain);
 // An already applied ledger snapshot lost its index. Replaying into that
 // ledger is not equivalent to a clean scan; fail the load instead.
 #define DAP_CHAIN_RESTORE_INDEX_FAILED (-100)
+// Mapped loading keeps every loader volume mapped for the cell's lifetime, so
+// the whole cell file has to fit into the process's virtual address space. On
+// a 32-bit build (~3 GiB of user VA) a multi-gigabyte cell cannot be loaded;
+// the load fails at the start with this code instead of mid-replay.
+#define DAP_CHAIN_CELL_LOAD_NO_VA (-7)
 int dap_chain_cell_load(dap_chain_t *a_chain, dap_chain_cell_t *a_cell);
 ssize_t dap_chain_cell_file_append(dap_chain_cell_t *a_cell,const void *a_atom, size_t a_atom_size);
 DAP_STATIC_INLINE ssize_t dap_chain_cell_file_update(dap_chain_cell_t *a_cell) {
